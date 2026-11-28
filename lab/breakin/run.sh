@@ -9,6 +9,9 @@
 #      harder cases (a program run from /tmp, from /dev/shm and from memory,
 #      a script, a download tool, nested shells, a burst of 300 very short
 #      programs, and commands in an SSH login session)
+#   3b the same watcher as a locked-down systemd service, in a mount
+#      namespace of its own: does it still see everything?
+#   3c load: 20000 short programs, four at a time
 #   4  what the watcher costs: 4000 short programs with and without it
 #   5  the answers (check.py)
 # GITHUB-HOSTED RUNNERS ONLY, as root. Results: /tmp/lab-breakin/out.
@@ -105,6 +108,61 @@ sleep 1
 watch_stop
 cat "$OUT/scenario.err"
 
+say "3b. the same watcher as a locked-down systemd service (a mount namespace of its own)"
+# The service cannot see /home, /root or the real /tmp, and the whole system
+# is read-only for it. Does it still see every program, wherever it is run from?
+install -m 0755 "$WATCH" /usr/local/lib/lab-exec-watch.py
+mkdir -p /run/lab-breakin
+cat >/etc/systemd/system/lab-exec-watch.service <<'EOF'
+[Unit]
+Description=LAB exec watcher (locked down)
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/lib/lab-exec-watch.py --out /run/lab-breakin/svc.jsonl --ready /run/lab-breakin/ready --host-mounts
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+MemoryMax=200M
+ReadWritePaths=/run/lab-breakin
+EOF
+systemctl daemon-reload
+systemctl start lab-exec-watch.service
+for _ in $(seq 50); do [ -e /run/lab-breakin/ready ] && break; sleep 0.1; done
+echo "service: $(systemctl is-active lab-exec-watch.service) $([ -e /run/lab-breakin/ready ] && echo ready || echo 'NOT READY')"
+M=50
+for _ in $(seq "$M"); do
+  hit 18081 'id; uname -a; cat /etc/hostname'
+  hit 18082 'id; uname -a; cat /etc/hostname'
+done
+hit 18081 'cp /usr/bin/id /tmp/lab-id2 && /tmp/lab-id2'
+hit 18081 'cp /usr/bin/id /dev/shm/lab-id2 && /dev/shm/lab-id2'
+hit 18081 'cp /usr/bin/id /root/lab-id2 && /root/lab-id2'
+hit 18081 'cp /usr/bin/id /var/tmp/lab-id2 && /var/tmp/lab-id2'
+hit 18081 'python3 -c "import os; fd = os.memfd_create(\"lab\"); os.write(fd, open(\"/usr/bin/id\", \"rb\").read()); os.execv(\"/proc/self/fd/%d\" % fd, [\"labmem\"])"'
+sleep 1
+echo "the service's memory and CPU: $(systemctl show -p MemoryCurrent -p CPUUsageNSec lab-exec-watch.service | paste -sd' ' -)"
+systemctl stop lab-exec-watch.service
+cp /run/lab-breakin/svc.jsonl "$OUT/svc.jsonl" 2>/dev/null || echo "no svc.jsonl"
+journalctl -u lab-exec-watch.service --no-pager -o cat -n 5 | cut -c1-600
+
+say "3c. load: 4 x 5000 short programs at the same time"
+watch_start load || exit 1
+t0=$(date +%s%N)
+for _ in 1 2 3 4; do
+  ( i=0; while [ "$i" -lt 5000 ]; do /bin/true; i=$((i + 1)); done ) &
+done
+wait
+t1=$(date +%s%N)
+sleep 1
+ticks=$(awk '{ print $14 + $15 }' "/proc/$WPID/stat" 2>/dev/null)
+rss=$(awk '/^VmRSS:/ { print $2 " kB" }' "/proc/$WPID/status" 2>/dev/null)
+watch_stop
+echo "20000 programs in $(( (t1 - t0) / 1000000 )) ms; the watcher used ${ticks:-?} CPU ticks (of $(getconf CLK_TCK) per second) and ${rss:-?} of memory"
+cat "$OUT/load.err"
+
 say "4. what the watcher costs"
 bench() { local a b i; a=$(date +%s%N); i=0; while [ "$i" -lt 4000 ]; do /bin/true; i=$((i + 1)); done; b=$(date +%s%N); echo $(( (b - a) / 1000000 )); }
 without=$(bench)
@@ -115,7 +173,7 @@ watch_stop
 echo "4000 short programs: $without ms without the watcher, $with ms with it; the watcher's own CPU ticks: ${cpu0:-?} (of $(getconf CLK_TCK) per second)"
 
 say "5. the answers"
-"${PY[@]}" "$HERE/check.py" "$OUT" "$N"
+"${PY[@]}" "$HERE/check.py" "$OUT" "$N" "$M"
 rc=$?
 systemctl stop lab-webapp-root.service lab-webapp-www.service 2>/dev/null
 exit "$rc"

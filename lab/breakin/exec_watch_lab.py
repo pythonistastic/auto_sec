@@ -13,12 +13,22 @@ Two kernel sources, both read-only for the system:
     millisecond later. A notification cannot hold up or refuse anything:
     if this program dies, its marks go with it.
 
+The order matters (round 1 got it wrong on about 1% of the programs): a
+process opens its program BEFORE the kernel reports its exec. So the loop
+first takes the process messages that are there, THEN empties the fanotify
+queue, and only then works through those messages: every open that belongs
+to one of them is in the queue by then.
+
 For every exec this prints one JSON line: pid, parent, the unit (from the
 cgroup: lab-webapp-root.service, session-4.scope, ...), the program's path,
 where the path came from (fan = fanotify, proc = /proc/<pid>/exe, none),
-and the command line when it could still be read.
+what /proc/<pid>/exe said at that moment, and the command line when it
+could still be read.
 
-Usage: exec_watch_lab.py --out FILE [--ready FILE] [--seconds N]
+Usage: exec_watch_lab.py --out FILE [--ready FILE] [--seconds N] [--host-mounts]
+  --host-mounts  mark the file systems of PID 1's mount table (through
+                 /proc/1/root), for a watcher that runs in a mount namespace
+                 of its own (a sandboxed systemd service)
 Stops on SIGTERM or after N seconds, and prints its counters to stderr.
 """
 import ctypes
@@ -56,8 +66,8 @@ SO_RCVBUFFORCE = 33
 
 STOP = []
 COUNT = {"fork": 0, "exec": 0, "exit": 0, "fan": 0, "fan_overflow": 0, "nl_overflow": 0,
-         "path_fan": 0, "path_proc": 0, "path_none": 0, "unit_direct": 0, "unit_cached": 0,
-         "unit_parent": 0, "unit_none": 0, "argv": 0, "argv_none": 0}
+         "path_fan": 0, "path_proc": 0, "path_none": 0, "loader_only": 0, "unit_direct": 0, "unit_cached": 0,
+         "unit_parent": 0, "unit_none": 0, "argv": 0, "argv_none": 0, "max_pids": 0}
 
 
 def stop(_s, _f):
@@ -81,10 +91,10 @@ def fan_mark(fd, path, how):
     return errno.errorcode.get(ctypes.get_errno(), str(ctypes.get_errno()))
 
 
-def mounts():
-    """(device, mount point, file system type) of every mount, from /proc/self/mountinfo."""
+def mounts(table):
+    """(device, mount point, file system type) of every mount in a mountinfo file."""
     out = []
-    with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as fh:
+    with open(table, encoding="utf-8", errors="replace") as fh:
         for line in fh:
             f = line.split()
             if " - " not in line or len(f) < 7:
@@ -94,20 +104,21 @@ def mounts():
     return out
 
 
-def mark_all(fd):
+def mark_all(fd, host):
     """One mark per file system that can hold a program. Returns what happened, per type."""
     skip = {"proc", "sysfs", "devpts", "cgroup", "cgroup2", "securityfs", "debugfs", "tracefs", "pstore", "bpf",
             "configfs", "fusectl", "mqueue", "hugetlbfs", "autofs", "binfmt_misc", "efivarfs", "rpc_pipefs", "nsfs",
             "devtmpfs", "selinuxfs", "fuse.lxcfs", "fuse.snapfuse"}
+    table, prefix = ("/proc/1/mountinfo", "/proc/1/root") if host else ("/proc/self/mountinfo", "")
     seen, report = set(), {}
-    for dev, mp, typ in mounts():
+    for dev, mp, typ in mounts(table):
         if typ in skip or dev in seen:
             continue
         seen.add(dev)
-        err = fan_mark(fd, mp, FAN_MARK_FILESYSTEM)
+        err = fan_mark(fd, prefix + mp, FAN_MARK_FILESYSTEM)
         how = "filesystem"
         if err:
-            err2 = fan_mark(fd, mp, FAN_MARK_MOUNT)
+            err2 = fan_mark(fd, prefix + mp, FAN_MARK_MOUNT)
             how = "mount" if not err2 else "FAILED(%s,%s)" % (err, err2)
         report.setdefault(typ, {}).setdefault(how, []).append(mp)
     return report
@@ -155,6 +166,12 @@ def argv_of(pid):
     return [a.decode("utf-8", "replace")[:200] for a in raw.rstrip(b"\0").split(b"\0")][:12]
 
 
+def is_loader(path):
+    """The dynamic loader: every dynamically linked program opens it right after itself."""
+    name = os.path.basename(path)
+    return name.startswith(("ld-linux", "ld-musl", "ld64.so", "ld.so")) or (name.startswith("ld-") and name.endswith(".so"))
+
+
 def main():
     args = sys.argv[1:]
     out_path = args[args.index("--out") + 1]
@@ -165,11 +182,12 @@ def main():
     me = os.getpid()
 
     fan = fan_open()
-    marks = mark_all(fan)
+    marks = mark_all(fan, "--host-mounts" in args)
     nl = cn_open()
     parent, unit, pending = {}, {}, {}
     out = open(out_path, "w", encoding="utf-8")
     out.write(json.dumps({"start": time.time(), "marks": marks}) + "\n")
+    out.flush()
     if ready:
         with open(ready, "w") as fh:
             fh.write("ready\n")
@@ -178,21 +196,21 @@ def main():
     poll.register(nl.fileno(), select.POLLIN)
     end = time.time() + seconds if seconds else 0
 
-    while not STOP and (not end or time.time() < end):
-        poll.poll(500)
-        # 1. fanotify first: the open-for-exec comes before the exec is done.
+    def drain_fan():
         while True:
             try:
                 buf = os.read(fan, 65536)
             except BlockingIOError:
-                break
+                return
             except OSError as exc:
                 if exc.errno == errno.EAGAIN:
-                    break
+                    return
                 raise
             off = 0
             while off + META.size <= len(buf):
                 elen, _vers, _res, _mlen, mask, fd, pid = META.unpack_from(buf, off)
+                if elen < META.size:
+                    break
                 off += elen
                 if mask & FAN_Q_OVERFLOW:
                     COUNT["fan_overflow"] += 1
@@ -203,16 +221,68 @@ def main():
                         path = ""
                     os.close(fd)
                     COUNT["fan"] += 1
-                    # the first file a process opens to run is the program
-                    # (or the script); the dynamic loader comes after it
                     if path and pid != me:
                         pending.setdefault(pid, []).append(path)
-            if len(buf) < 65536:
+
+    def on_exec(tgid):
+        COUNT["exec"] += 1
+        # This exec's opens: the program (or the script and its interpreter),
+        # then the dynamic loader. What comes after the loader belongs to a
+        # later exec of the same process.
+        paths = pending.get(tgid, [])
+        take = []
+        while paths and len(take) < 4:
+            p = paths.pop(0)
+            take.append(p)
+            if is_loader(p):
                 break
-        # 2. the process connector
+        if not paths:
+            pending.pop(tgid, None)
+        try:
+            now = os.readlink("/proc/%d/exe" % tgid)
+        except OSError:
+            now = ""
+        exe = next((p for p in take if not is_loader(p)), "")
+        if exe:
+            src = "fan"
+            COUNT["path_fan"] += 1
+        elif now:
+            exe, src = now, "proc"
+            COUNT["path_proc"] += 1
+        else:
+            src = "none"
+            COUNT["path_none"] += 1
+        if take and all(is_loader(p) for p in take):
+            COUNT["loader_only"] += 1      # the program is not on a watched file system (memory, an unwatched mount)
+        u = unit_of(tgid)
+        how = "direct"
+        if not u:
+            u, how = unit.get(tgid, ""), "cached"
+        if not u:
+            p, how = parent.get(tgid), "parent"
+            hops = 0
+            while p and not u and hops < 20:
+                u = unit.get(p) or unit_of(p)
+                p = parent.get(p)
+                hops += 1
+        if u:
+            unit[tgid] = u
+        else:
+            how = "none"
+        COUNT["unit_" + how] += 1
+        argv = argv_of(tgid)
+        COUNT["argv" if argv else "argv_none"] += 1
+        out.write(json.dumps({"t": round(time.time(), 3), "pid": tgid, "ppid": parent.get(tgid, 0),
+                              "unit": u, "unit_how": how, "exe": exe, "src": src, "now": now,
+                              "opened": take, "argv": argv}) + "\n")
+
+    while not STOP and (not end or time.time() < end):
+        poll.poll(500)
+        # 1. take the process messages that are there now
+        batch = []
         while True:
             try:
-                data = nl.recv(262144)
+                batch.append(nl.recv(262144))
             except BlockingIOError:
                 break
             except OSError as exc:
@@ -222,15 +292,20 @@ def main():
                 if exc.errno == errno.EAGAIN:
                     break
                 raise
+        # 2. every open-for-exec that belongs to one of them is older than
+        #    its message: it is in the fanotify queue by now
+        drain_fan()
+        # 3. work through the messages
+        for data in batch:
             off = 0
             while off + 16 <= len(data):
                 nlen = struct.unpack_from("=I", data, off)[0]
-                if nlen < 16 + 20 + 16:
+                if nlen < 16 + 20 + 16 or off + nlen > len(data):
                     break
                 ev = off + 16 + 20
                 what, _cpu, _ts = struct.unpack_from("=IIQ", data, ev)
                 if what == EV_FORK:
-                    ppid, ptgid, cpid, ctgid = struct.unpack_from("=iiii", data, ev + 16)
+                    _ppid, ptgid, cpid, ctgid = struct.unpack_from("=iiii", data, ev + 16)
                     if cpid == ctgid:                      # a process, not a thread
                         COUNT["fork"] += 1
                         parent[ctgid] = ptgid
@@ -241,50 +316,20 @@ def main():
                                 unit[ptgid] = u
                         if u:
                             unit[ctgid] = u               # a child starts in its parent's cgroup
-                        pending.pop(ctgid, None)
                 elif what == EV_EXEC:
                     pid, tgid = struct.unpack_from("=ii", data, ev + 16)
                     if pid == tgid and tgid != me:
-                        COUNT["exec"] += 1
-                        paths = pending.pop(tgid, [])
-                        src = "fan"
-                        if paths:
-                            exe = paths[0]
-                            COUNT["path_fan"] += 1
-                        else:
-                            try:
-                                exe = os.readlink("/proc/%d/exe" % tgid)
-                                src = "proc"
-                                COUNT["path_proc"] += 1
-                            except OSError:
-                                exe, src = "", "none"
-                                COUNT["path_none"] += 1
-                        u = unit_of(tgid)
-                        how = "direct"
-                        if not u:
-                            u, how = unit.get(tgid, ""), "cached"
-                        if not u:
-                            p, how = parent.get(tgid), "parent"
-                            hops = 0
-                            while p and not u and hops < 20:
-                                u = unit.get(p) or unit_of(p)
-                                p = parent.get(p)
-                                hops += 1
-                        if u:
-                            unit[tgid] = u
-                        else:
-                            how = "none"
-                        COUNT["unit_" + how] += 1
-                        argv = argv_of(tgid)
-                        COUNT["argv" if argv else "argv_none"] += 1
-                        out.write(json.dumps({"t": round(time.time(), 3), "pid": tgid, "ppid": parent.get(tgid, 0),
-                                              "unit": u, "unit_how": how, "exe": exe, "src": src,
-                                              "opened": paths[:3], "argv": argv}) + "\n")
+                        on_exec(tgid)
                 elif what == EV_EXIT:
                     pid, tgid = struct.unpack_from("=ii", data, ev + 16)
                     if pid == tgid:
                         COUNT["exit"] += 1
+                        pending.pop(tgid, None)            # the process is gone: forget it
+                        parent.pop(tgid, None)
+                        unit.pop(tgid, None)
                 off += (nlen + 3) & ~3
+        if len(parent) + len(unit) + len(pending) > COUNT["max_pids"]:
+            COUNT["max_pids"] = len(parent) + len(unit) + len(pending)
     out.write(json.dumps({"end": time.time(), "count": COUNT}) + "\n")
     out.close()
     print("exec_watch_lab: " + json.dumps(COUNT), file=sys.stderr)
