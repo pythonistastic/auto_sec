@@ -1,0 +1,29 @@
+---
+# LAB ONLY (branch lab/**, never merged): measurements for the break-in
+# alerts on GitHub's throwaway runners. See lab/breakin/run.sh.
+name: lab-breakin
+"on":
+  push:
+    branches: ["lab/**"]
+permissions:
+  contents: read
+jobs:
+  exec-watch:
+    name: exec-watch (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Measure
+        run: sudo -n --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash lab/breakin/run.sh
+      - name: Keep the raw events
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lab-breakin-${{ matrix.os }}
+          path: /tmp/lab-breakin/out
+          if-no-files-found: ignore
