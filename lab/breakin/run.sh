@@ -151,10 +151,14 @@ journalctl -u lab-exec-watch.service --no-pager -o cat -n 5 | cut -c1-600
 say "3c. load: 4 x 5000 short programs at the same time"
 watch_start load || exit 1
 t0=$(date +%s%N)
+# Wait for the four loops only: a bare `wait` also waits for the watcher,
+# which never ends by itself (round 2 hung here until the job's time limit).
+loops=()
 for _ in 1 2 3 4; do
   ( i=0; while [ "$i" -lt 5000 ]; do /bin/true; i=$((i + 1)); done ) &
+  loops+=("$!")
 done
-wait
+wait "${loops[@]}"
 t1=$(date +%s%N)
 sleep 1
 ticks=$(awk '{ print $14 + $15 }' "/proc/$WPID/stat" 2>/dev/null)
