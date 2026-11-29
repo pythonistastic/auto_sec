@@ -1364,15 +1364,16 @@ How it is kept safe:
 
 What it costs, measured with this watcher on GitHub's Ubuntu 22.04 and
 24.04 test machines (the job `breakin-live`; a service starts 2,000
-short programs there, four at a time): 0.13 to 0.19 thousandths of a
+short programs there, four at a time): 0.12 to 0.20 thousandths of a
 second of processor time per started program, and 22 to 24 MB of
 memory. The watcher's count went up by exactly those 2,000 programs and
 the shell that started them, and the kernel lost no notice. A normal
 server starts a few programs per second, so this is far below 1% of one
 processor. The highest memory value that systemd recorded for the
 watcher in the whole test was 52 MB; the limit in its unit is 200 MB.
-An earlier lab version of the watcher saw 20,000 of 20,000 programs
-under a heavier load.
+On a real server it held 27 MB a minute after its first start. An
+earlier lab version of the watcher saw 20,000 of 20,000 programs under
+a heavier load.
 
 ### The limits, said plainly
 
@@ -1776,20 +1777,24 @@ tests/                   lab tests (no root) and live tests (CI runners only)
 - Login alerts tell you about a login. They do not stop one. If the
   server cannot reach Telegram, no message can tell you so, and whoever
   is root on the server can switch them off.
-- **Break-in alerts (0.8) are new, and have not run on a real server
-  yet.** Their lab tests run without root: the watcher's logic on
-  made-up kernel data and lab trees, the rule that hides passwords, the
-  sender, and the role's task files against lab trees on ansible-core
-  2.16 and the current one. In that lab the kernel part cannot run (it
-  needs root), so the role's tests use a stand-in for the kernel probe
-  and never start the watcher. The real watcher ran as root on GitHub's
-  Ubuntu 22.04 and 24.04 test machines (the job `breakin-live`: kernels
-  6.8 and 7.0, systemd 249 and 255, Python 3.10 and 3.12): the way up
-  from 0.7.0, a test web app with a hole that runs an intruder's
-  commands, the watched places, a login that looks around, a killed and
-  a stopped watcher, and both removals. Those machines are new and live
-  for minutes. A learning time of days, a reboot and months of running
-  were not tried there. Debian was not tried.
+- **Break-in alerts (0.8) are new.** Their lab tests run without root:
+  the watcher's logic on made-up kernel data and lab trees, the rule
+  that hides passwords, the sender, and the role's task files against
+  lab trees on ansible-core 2.16 and the current one. In that lab the
+  kernel part cannot run (it needs root), so the role's tests use a
+  stand-in for the kernel probe and never start the watcher. The real
+  watcher ran as root on GitHub's Ubuntu 22.04 and 24.04 test machines
+  (the job `breakin-live`: kernels 6.8 and 7.0, systemd 249 and 255,
+  Python 3.10 and 3.12): the way up from 0.7.0, a test web app with a
+  hole that runs an intruder's commands, the watched places, a login
+  that looks around, a killed and a stopped watcher, and both removals.
+  Those machines are new and live for minutes. On one real Ubuntu 24.04
+  server already in use (kernel 6.8, with 0.7's login alerts on it) the
+  plan, a check run and the real install ran: the kernel probe passed,
+  the watcher started, and the run's test message and the watcher's
+  first message were sent. Its learning time was not over when this was
+  written. A "something new" message, a reboot and months of running
+  have not been seen on a real server yet. Debian was not tried.
 - Break-in alerts notice a break-in after its first command, not before,
   and they do not stop it. Their other limits are listed in
   [The limits, said plainly](#the-limits-said-plainly).

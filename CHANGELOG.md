@@ -196,13 +196,18 @@ Telegram. They only tell you; they stop no program and block nothing.
   test web app with a hole that runs an intruder's commands, the
   watched places, a login that looks around, a killed and a stopped
   watcher, both removals; 165 checks on each machine. Measured there
-  while a service started 2,000 short programs: 0.13 to 0.19 ms of
+  while a service started 2,000 short programs: 0.12 to 0.20 ms of
   processor time per started program, 22 to 24 MB of memory (52 MB at
   its highest in the whole test), every program counted and no kernel
   notice lost. An earlier lab version of the watcher saw 20,000 of
   20,000 programs under a heavier load. Not tried on the runners: a
-  learning time of days, a reboot, months of running. Not on a real
-  server yet. Debian was not tried.
+  learning time of days, a reboot, months of running. On one real
+  Ubuntu 24.04 server already in use (kernel 6.8, with 0.7's login
+  alerts on it): plan only, a check run and the real install; the kernel
+  probe passed, the watcher runs, the test message and the watcher's
+  first message were sent. Its learning time was not over when this
+  was written: a "something new" message, a reboot and months of running
+  have not been seen on a real server yet. Debian was not tried.
 - Not in this release: stopping what an alert shows, judging programs
   inside containers, and servers that check each other.
 
