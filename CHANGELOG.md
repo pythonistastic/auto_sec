@@ -10,6 +10,10 @@ changes. auto_sec is a personal research project, not a production service — s
 
 ## [Unreleased]
 
+_Nothing yet._
+
+## [0.8.0] - 2026-11-30
+
 **Break-in alerts, the second part of the detection rewrite.** Opt-in per
 server (`detection_breakin: true`, which needs `detection_enabled: true`),
 off on `existing` and on `new`. Login alerts tell you when someone logs
@@ -1300,7 +1304,8 @@ Backups/restore, fwknop, app/DB/TLS roles, Telegram delivery, `active`
 mode, and non-Ubuntu-22.04 targets are shipped but **not yet validated
 end-to-end**. See [docs/RETROSPECTIVE.md](docs/RETROSPECTIVE.md).
 
-[Unreleased]: https://github.com/pythonistastic/auto_sec/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/pythonistastic/auto_sec/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/pythonistastic/auto_sec/releases/tag/v0.8.0
 [0.7.0]: https://github.com/pythonistastic/auto_sec/releases/tag/v0.7.0
 [0.6.1]: https://github.com/pythonistastic/auto_sec/releases/tag/v0.6.1
 [0.6.0]: https://github.com/pythonistastic/auto_sec/releases/tag/v0.6.0
