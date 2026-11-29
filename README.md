@@ -1204,6 +1204,9 @@ a program "new".
 - The services that install updates start new programs all the time.
   They are left out of "something new". Dangerous signs still count for
   them.
+- A job that runs less often than the learning time is long (once a
+  month, say) was not seen while the watcher learned. The first time it
+  runs afterwards it is new: one message, and then it is known.
 - What systemd itself starts for a service (the commands in its unit
   file) is learned and judged too. One case is kept apart: a start
   command that systemd runs as root, and what that process starts in
@@ -1303,6 +1306,9 @@ shown:  python3 -c "[code hidden: 66 characters; addresses in it: 203.0.113.9]"
   the second with 14.5 million tries with wrappers and quoting. What
   that found is fixed and is in the tests now. A rule like this has
   limits. They are the list above, and more may exist.
+- **Do not open an address that an alert shows.** It is most likely the
+  intruder's own server. Telegram turns it into a link, and a tap would
+  call that server from your phone.
 - If a message ever shows a secret: change that secret, and report the
   kind of command (not the secret) as an issue.
 - To see what a message would show:
@@ -1356,12 +1362,17 @@ How it is kept safe:
 - The password field of `/etc/shadow` is never kept, shown or sent (see
   SECURITY.md).
 
-What it costs, measured with the lab version on GitHub's Ubuntu 22.04
-and 24.04 test machines: about 0.15 thousandths of a second of processor
-time per started program, and 7 to 15 MB of memory. A normal server
-starts a few programs per second, so this is far below 1% of one
-processor. In that lab the watcher saw 1,900 of 1,900 programs that a
-test web app with a hole started, and 20,000 of 20,000 under load.
+What it costs, measured with this watcher on GitHub's Ubuntu 22.04 and
+24.04 test machines (the job `breakin-live`; a service starts 2,000
+short programs there, four at a time): 0.13 to 0.19 thousandths of a
+second of processor time per started program, and 22 to 24 MB of
+memory. The watcher's count went up by exactly those 2,000 programs and
+the shell that started them, and the kernel lost no notice. A normal
+server starts a few programs per second, so this is far below 1% of one
+processor. The highest memory value that systemd recorded for the
+watcher in the whole test was 52 MB; the limit in its unit is 200 MB.
+An earlier lab version of the watcher saw 20,000 of 20,000 programs
+under a heavier load.
 
 ### The limits, said plainly
 
@@ -1771,9 +1782,14 @@ tests/                   lab tests (no root) and live tests (CI runners only)
   sender, and the role's task files against lab trees on ansible-core
   2.16 and the current one. In that lab the kernel part cannot run (it
   needs root), so the role's tests use a stand-in for the kernel probe
-  and never start the watcher. The kernel part was tried with a lab
-  version of the watcher on GitHub's Ubuntu 22.04 and 24.04 test
-  machines. Debian was not tried.
+  and never start the watcher. The real watcher ran as root on GitHub's
+  Ubuntu 22.04 and 24.04 test machines (the job `breakin-live`: kernels
+  6.8 and 7.0, systemd 249 and 255, Python 3.10 and 3.12): the way up
+  from 0.7.0, a test web app with a hole that runs an intruder's
+  commands, the watched places, a login that looks around, a killed and
+  a stopped watcher, and both removals. Those machines are new and live
+  for minutes. A learning time of days, a reboot and months of running
+  were not tried there. Debian was not tried.
 - Break-in alerts notice a break-in after its first command, not before,
   and they do not stop it. Their other limits are listed in
   [The limits, said plainly](#the-limits-said-plainly).

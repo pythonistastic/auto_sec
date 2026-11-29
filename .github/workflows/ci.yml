@@ -820,9 +820,9 @@ jobs:
   # rule that hides passwords in the commands a message shows (part c),
   # and the role's new task files (part a). Parts b and c take seconds.
   # Part a now has 147 ansible-playbook runs for each ansible-core version
-  # (91 in 0.7): about 26 minutes per version on a developer machine, not
-  # measured on a runner yet. Both versions run in this one job, so the
-  # limit went from 60 to 90 minutes.
+  # (91 in 0.7): 29 to 35 minutes per version on a runner. Both versions
+  # run in this one job, so the limit went from 60 to 90 minutes. The
+  # whole job took 66 minutes on a runner (0.8).
   detection-semantics:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -917,8 +917,8 @@ jobs:
   # looks around; a killed and a stopped watcher; both removals. Before
   # the removals it prints one line of numbers, not a check: what the
   # watcher costs for 2000 short programs. Part u needs the tag v0.7.0
-  # (fetch-depth: 0). Planned for about 16 minutes on a runner (it has not
-  # run on one yet).
+  # (fetch-depth: 0). Ran green on both runners (0.8): 165 checks on each
+  # machine, in about 14 minutes.
   breakin-live:
     name: breakin-live (${{ matrix.os }})
     strategy:

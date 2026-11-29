@@ -190,12 +190,19 @@ Telegram. They only tell you; they stop no program and block nothing.
 - Where it was tested: in the lab, without root (`detection-semantics`):
   the watcher's logic on made-up kernel data and lab trees, the hiding
   rule, the sender, and the role's task files against lab trees on
-  ansible-core 2.16 and the current one. The kernel part needs root: it
-  was tried with a lab version of the watcher on GitHub's Ubuntu 22.04
-  and 24.04 test machines (1,900 of 1,900 programs of a test web app
-  with a hole seen; 20,000 of 20,000 under load; about 0.15 ms of
-  processor time per started program; 7 to 15 MB of memory). Not on a
-  real server yet. Debian was not tried.
+  ansible-core 2.16 and the current one. For real, as root, on GitHub's
+  Ubuntu 22.04 and 24.04 runners (`breakin-live`: kernels 6.8 and 7.0,
+  systemd 249 and 255, Python 3.10 and 3.12): the way up from 0.7.0, a
+  test web app with a hole that runs an intruder's commands, the
+  watched places, a login that looks around, a killed and a stopped
+  watcher, both removals; 165 checks on each machine. Measured there
+  while a service started 2,000 short programs: 0.13 to 0.19 ms of
+  processor time per started program, 22 to 24 MB of memory (52 MB at
+  its highest in the whole test), every program counted and no kernel
+  notice lost. An earlier lab version of the watcher saw 20,000 of
+  20,000 programs under a heavier load. Not tried on the runners: a
+  learning time of days, a reboot, months of running. Not on a real
+  server yet. Debian was not tried.
 - Not in this release: stopping what an alert shows, judging programs
   inside containers, and servers that check each other.
 
