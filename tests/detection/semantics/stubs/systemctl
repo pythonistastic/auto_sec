@@ -17,6 +17,20 @@
 #                        is started and each time it is asked for while active
 #   $LAB_ON_SHOW         a command run at every `show` (a file that changes
 #                        between the plan and the apply phase, for M08-1)
+#   $LAB_ROOT            the lab root. No break-in watcher runs in the lab
+#                        (it needs root): its heartbeat file under
+#                        $LAB_ROOT/var/lib/auto-sec/breakin is touched when
+#                        its unit is started and each time it is asked for
+#                        while active
+#   $LAB_BREAKIN_DOWN    when set: the break-in watcher does not come up.
+#                        Its start leaves the unit "failed" and touches no
+#                        heartbeat (for M08-7)
+#   $LAB_SD/marks        one line per unit that is started, started again or
+#                        stopped: "<verb> <unit> <age>", the age in seconds of
+#                        the mark an auto_sec run leaves while it works on the
+#                        detection units ($LAB_ROOT/run/auto-sec/detect-planned)
+#                        at that moment, or "none". While the mark is fresh,
+#                        a stopped unit sends no "the watcher was stopped"
 d=${LAB_SD:?}
 printf '%s\n' "$*" >> "$d/calls"
 cmd=${1-}
@@ -37,6 +51,12 @@ start_sender() {
   nohup ${LAB_SENDER:?} >> "$d/sender.log" 2>&1 < /dev/null &
   echo $! > "$d/sender.pid"
 }
+breakin_beat() { touch "${LAB_ROOT:-/nonexistent}/var/lib/auto-sec/breakin/watch.alive" 2>/dev/null || :; }
+mark_age() { # unit: note how old the mark of a running auto_sec run is right now
+  m=${LAB_ROOT:-/nonexistent}/run/auto-sec/detect-planned
+  if [ -e "$m" ]; then age=$(( $(date +%s) - $(stat -c %Y "$m") )); else age=none; fi
+  printf '%s %s %s\n' "$cmd" "$1" "$age" >> "$d/marks"
+}
 case $cmd in
   show)
     units=
@@ -55,19 +75,24 @@ case $cmd in
   is-active)
     st=$(state "${1-}")
     if [ "$st" = active ] && [ "${1-}" = auto-sec-login-watch.service ]; then touch "${LAB_BEATS:?}/watch.alive"; fi
+    if [ "$st" = active ] && [ "${1-}" = auto-sec-breakin-watch.service ]; then breakin_beat; fi
     echo "$st"
     [ "$st" = active ] ;;
   is-system-running) echo running ;;
   start | restart)
     for u in "$@"; do
+      mark_age "$u"
       echo active > "$d/unit.$u"
       case $u in
         auto-sec-alert.service) start_sender ;;
         auto-sec-login-watch.service) touch "${LAB_BEATS:?}/watch.alive" ;;
+        auto-sec-breakin-watch.service)
+          if [ -n "${LAB_BREAKIN_DOWN:-}" ]; then echo failed > "$d/unit.$u"; else breakin_beat; fi ;;
       esac
     done ;;
   stop)
     for u in "$@"; do
+      mark_age "$u"
       rm -f "$d/unit.$u"
       case $u in auto-sec-alert.service) stop_sender ;; esac
     done ;;

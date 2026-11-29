@@ -14,9 +14,19 @@
 #      an empty password, no record of cloud-init setting root's password,
 #      and facts of an odd shape, which read "not checked"; r1 has no facts
 #      (not checked), r2 a locked password
+#   r17-r18 break-in alerts (role 08's facts): its line, what the watcher
+#      learned and the watched places that changed, each as a code block,
+#      with text from the server that holds braces, a backtick, a link and
+#      a control character (filtered, 42 lines at most); with the watcher
+#      on, the last line of section 4 no longer says that programs and
+#      file changes are not checked; facts of an odd shape count as not
+#      there. Every other case has no such fact: "not checked in this run"
 #   every case: none of the removed, unmeasured claims is in the file, and
 #   the file is 0600 in a 0700 folder on this computer
 # Usage: tests/report/semantics/run.sh [--ansible PLAYBOOK]... [--keep]
+# Each check is a condition followed by `ok "<what>" $?`: $? is meant to be
+# the condition's status.
+# shellcheck disable=SC2319
 set -u -o pipefail
 export LC_ALL=C.UTF-8
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -78,11 +88,28 @@ rp_json r13 later 2026-07-01 2026-05-11 mark ""
 rp_json r14 later 2026-07-01 2026-05-11 yes ""
 rp_json r15 empty 2026-05-11 2026-05-11 named ""
 printf '{"_base_rootpw": "provider"}\n' >"$W/r16.json"
+# Break-in alerts (role 08 sets _det_bk_report, _det_bk_status, _det_bk_learned
+# and _det_bk_quiet). The two lists are text from the server: !unsafe marks
+# them as role 08's facts are marked, so only the template's own filter
+# stands between a brace and the file.
+BKLINE="break-in alerts: learning until 2026-12-06 09:12 UTC (213 programs of 41 services known)"
+{
+  printf '_det_bk_report: "%s"\n' "$BKLINE"
+  printf '_det_bk_status: {verdict: "on", line: "x", mode: learning, test_mode: false}\n'
+  printf '_det_bk_learned:\n  - "cron.service: /usr/sbin/cron, /bin/sh"\n'
+  # shellcheck disable=SC2016  # a literal backtick, not an expansion
+  printf '  - !unsafe "evil.service: /tmp/{{ 7 * 7 }} `id` [click](http://203.0.113.9/) {%% raw %%} \\e[31m"\n'
+  printf '  - 7\n  - [x]\n'
+  for i in $(seq 1 60); do printf '  - "svc%02d.service: /usr/bin/p%d"\n' "$i" "$i"; done
+  printf '_det_bk_quiet:\n  - "2026-12-03 14:02 UTC: A service was changed: /etc/systemd/system/x.service"\n'
+  printf '  - !unsafe "2026-12-03 14:03 UTC: # not a heading {{ lookup(%s, %s) }}"\n' "'pipe'" "'id'"
+} >"$W/r17.yml"
+printf '_det_bk_report: ""\n_det_bk_status: "on"\n_det_bk_learned: "one string"\n_det_bk_quiet: {a: 1}\n' >"$W/r18.yml"
 RPLEAD="- **The hosting provider may know root's password** (read during this run): $RPTEXT"
 RPSSH=" Root can also log in over SSH with this password."
 rp_want() { # case: sets want, the one line about root's password the report must have
   case $1 in
-    r1|r11|r12|r14|r15|r16) want="- Root's password: not checked in this run" ;;
+    r1|r11|r12|r14|r15|r16|r17|r18) want="- Root's password: not checked in this run" ;;
     r2) want="- Root's password (read during this run): locked, so root cannot log in with a password" ;;
     r4) want="$RPLEAD$RPSSH" ;;
     r5|r6|r7) want="$RPLEAD" ;;
@@ -93,12 +120,17 @@ rp_want() { # case: sets want, the one line about root's password the report mus
     *) want="(no such case)" ;;
   esac
 }
+block() { # the lines of the code block of report $f that follows the first line starting with $1
+  # shellcheck disable=SC2016  # the backticks are awk's pattern, not an expansion
+  awk -v head="$1" 'index($0, head) == 1 { on = 1; next } on && /^```$/ { n++; if (n == 2) exit; next } on && n == 1 { print }' "$f"
+}
 
 for pb in "${ANSIBLES[@]}"; do
   tag=$(basename "$(dirname "$(dirname "$pb")")")
-  for c in r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15 r16; do
+  for c in r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15 r16 r17 r18; do
     d="$W/$tag-$c"; mkdir -p "$d"; cp "$HERE/play.yml" "$d/play.yml"
     case $c in
+      r17|r18) ev='{"ssh_port": 22}'; path="$W/stub-on:/usr/bin:/bin"; extra=(-e "@$W/$c.yml") ;;
       r1) ev='{"_f2b_report": "fail2ban is not managed by auto_sec (fail2ban_hardening_enabled: keep)", "report_prepared_by": "Your Company", "ssh_port": 22}'
           path="$W/stub-off:/usr/bin:/bin"; extra=() ;;
       r2) ev='{"client_name": "Example Client", "client_domain": "app.example.com", "report_prepared_by": "Example Ops", "_fw_report": "ufw is on. Default: deny (incoming), allow (outgoing), disabled (routed)", "_f2b_report": "sshd jail: maxretry 5", "ssh_port": 22, "paranoia_level": "high", "_base_rootpw": {"verdict": "locked", "changed": "2026-05-11", "cloud": "2026-05-11", "kind": "named", "text": ""}}'
@@ -125,6 +157,34 @@ for pb in "${ANSIBLES[@]}"; do
     grep -qx '## 4. Detection and response' "$f"; ok "$tag $c: the heading of section 4 is a line of its own" $?
     # shellcheck disable=SC2016  # a literal backtick, not an expansion
     ! grep -q '{{' "$f" && ! grep -q '`id`' "$f"; ok "$tag $c: no braces or backticks from the host" $?
+    # Break-in alerts: role 08's line and its two lists (r17), or no fact at all.
+    if [ "$c" = r17 ]; then
+      grep -Fxq -- "- Break-in alerts (read during this run): $BKLINE" "$f"; ok "$tag r17: the break-in line is role 08's own line" $?
+      learned=$(block '- What auto_sec learned so far')
+      if [ "$(printf '%s\n' "$learned" | wc -l)" = 42 ] \
+        && [ "$(printf '%s\n' "$learned" | sed -n 1p)" = "cron.service: /usr/sbin/cron, /bin/sh" ] \
+        && [ "$(printf '%s\n' "$learned" | sed -n 2p)" = "evil.service: /tmp/?? 7 * 7 ?? 'id' [click](http://203.0.113.9/) ?% raw %? ?[31m" ] \
+        && [ "$(printf '%s\n' "$learned" | sed -n 3p)" = "svc01.service: /usr/bin/p1" ]; then r=0; else r=1; fi
+      ok "$tag r17: what the watcher learned: a code block of 42 lines at most, only texts, braces, backtick and control character filtered" "$r"
+      quiet=$(block '- Watched places that changed')
+      if [ "$(printf '%s\n' "$quiet" | wc -l)" = 2 ] \
+        && [ "$(printf '%s\n' "$quiet" | sed -n 2p)" = "2026-12-03 14:03 UTC: # not a heading ?? lookup('pipe', 'id') ??" ]; then r=0; else r=1; fi
+      ok "$tag r17: the watched places that changed, as a code block (a '#' in a name is no heading there)" "$r"
+      grep -qx -- '- Other detection (network traffic, changes to files outside the places' "$f" \
+        && ! grep -q 'programs that are started, file changes' "$f"
+      ok "$tag r17: with the watcher on, the last line no longer says that programs and file changes are not checked" $?
+      # shellcheck disable=SC2016  # literal backticks, not an expansion
+      fences=$(grep -cx '```' "$f")
+      [ "$fences" = 8 ] && ! printf '%s\n' "$learned" | grep -q '49'
+      ok "$tag r17: every code block is closed, and no text from the server was run as a template" $?
+    else
+      # shellcheck disable=SC2016  # literal backticks, not an expansion
+      fences=$(grep -cx '```' "$f")
+      [ "$fences" = 4 ] && grep -qx -- '- Break-in alerts (read during this run): not checked in this run' "$f" \
+        && grep -qx -- '- Other detection (programs that are started, file changes, network' "$f" \
+        && ! grep -q 'What auto_sec learned so far' "$f" && ! grep -q 'Watched places that changed' "$f"
+      ok "$tag $c: break-in alerts: not checked, no list, and programs and file changes are named as not checked" $?
+    fi
     if [ "$c" = r1 ]; then
       ! grep -Eq '^\*\*(Client|Domain|Prepared by):' "$f"; ok "$tag r1: unset header lines left out" $?
       grep -q 'Firewall (ufw, read during this run): ufw is not installed' "$f"; ok "$tag r1: ufw not installed" $?

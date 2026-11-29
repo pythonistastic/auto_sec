@@ -947,9 +947,18 @@ mkdir -p "$W/rp"
 if command -v shellcheck >/dev/null 2>&1; then
   if shellcheck -s sh "$RPSCAN"; then pass static "shellcheck -s sh autosec-rootpw-scan"; else fail static "shellcheck autosec-rootpw-scan"; fi
 fi
+# The break-in watcher of role 08 is left out of the search for these words: it names such
+# tools in its lists for hiding passwords in the commands it shows, and it runs none of them.
+# The check after this one says here which one program it starts; test_breakin.py of
+# tests/detection/semantics says the same for the parsed program.
+BKW=roles/08-detection/files/auto-sec-breakin
 bad=$(grep -rnE '(^|[^a-z_])(chpasswd|usermod|chage|password_lock|update_password)([^a-z_]|$)|(^|[^a-z_])passwd +(-|root)' \
-  "$ROOT/roles" "$ROOT/site.yml" | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#|getent passwd' | sed "s|$ROOT/||" | paste -sd' ' -)
+  "$ROOT/roles" "$ROOT/site.yml" | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#|getent passwd' | sed "s|$ROOT/||" | grep -v "^$BKW:" | paste -sd' ' -)
 expect static "no role changes or locks a password (no chpasswd, usermod, chage, passwd -x, password_lock)" "${bad:-none}" none
+runs=$(grep -nE '(^|[^A-Za-z_])(subprocess\.[A-Za-z_]+|os\.(system|popen|exec[a-z]*|spawn[a-z]*|posix_spawn[a-z]*|startfile)|pty\.spawn)\(' \
+  "$ROOT/$BKW" | sed -E 's/^[0-9]+:[[:space:]]*//' | paste -sd' ' -)
+expect static "the break-in watcher, which names such tools in its lists for hiding passwords, starts one program only" \
+  "$runs" 'out = subprocess.run([tool("systemctl"), "is-active", unit], capture_output=True, text=True,'
 
 rp_new() { # name: an empty lab tree
   rm -rf "$W/rp/$1"

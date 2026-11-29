@@ -181,15 +181,69 @@ Anything else says "not checked by auto_sec".
     auto-sec-detect for its status during this run (filtered: printable
     ASCII, no braces), and role 08 main asked again after an install. No
     fact at all (preflight skipped): "not checked". The two lines about
-    auto_sec 0.1-0.5 show only when something of it is still there. -#}
+    auto_sec 0.1-0.5 show only when something of it is still there.
+    Break-in alerts (0.8): role 08's second line, from the server's own
+    auto-sec-breakin (`status --json`), and two lists it gave during this
+    run: what it learned (`learned --json`: which service starts which
+    program; role 08 keeps 40 services with 12 programs each) and the
+    watched places that changed while no alert was sent. Both lists are
+    text from the server. Role 08 has cut and cleaned every line; here
+    each one is filtered once more (printable ASCII, backtick -> ',
+    braces -> ?), cut, and put inside a code block, so nothing in a name
+    can become a link or a heading. A fact of another shape counts as
+    not there. -#}
+{% set _bk_status = _det_bk_status | default({}, true) %}
+{% set _bk_status = _bk_status if _bk_status is mapping else {} %}
+{% set _bk_on = (_bk_status.verdict | default('')) == 'on' %}
+{% set _bk_lists = namespace(learned=[], quiet=[]) %}
+{% for _name in ['learned', 'quiet'] %}
+{% set _raw = (_det_bk_learned if _name == 'learned' else _det_bk_quiet) | default([], true) %}
+{% set _raw = _raw if (_raw is sequence and _raw is not string and _raw is not mapping) else [] %}
+{% set _clean = [] %}
+{% for _line in _raw if _line is string %}
+{% if _clean | length < 42 %}
+{% set _ = _clean.append(_line | regex_replace('[^ -~]', '?') | replace('`', "'") | regex_replace('[{}]', '?') | truncate(2100, true)) %}
+{% endif %}
+{% endfor %}
+{% if _name == 'learned' %}{% set _bk_lists.learned = _clean %}{% else %}{% set _bk_lists.quiet = _clean %}{% endif %}
+{% endfor %}
 - Login alerts (read during this run): {{ _det_report | default('not checked in this run', true) }}
+- Break-in alerts (read during this run): {{ _det_bk_report | default('not checked in this run', true) }}
+{% if _bk_lists.learned | length > 0 %}
+- What auto_sec learned so far: which service starts which program, as the
+  break-in watcher on the server gave it during this run. Read this list.
+  A program that should not be there was learned like all the others.
+
+```
+{{ _bk_lists.learned | join('\n') }}
+```
+
+{% endif %}
+{% if _bk_lists.quiet | length > 0 %}
+- Watched places that changed while auto_sec itself was at work (a run, a
+  quiet login, or the first 15 minutes after the watcher was installed).
+  No alert went out for them at that moment; one message lists them
+  afterwards. If no run of yours fits a line, look at the server.
+
+```
+{{ _bk_lists.quiet | join('\n') }}
+```
+
+{% endif %}
 {% if _l08_report | default('') | string | length > 0 %}
 - Audit rules of auto_sec 0.1-0.5: {{ _l08_report }}
 {% endif %}
 {% if _l09_report | default('') | string | length > 0 %}
 - Detectors of auto_sec 0.1-0.5: {{ _l09_report }}. They do not work as documented
 {% endif %}
-- Other detection (file changes, processes, network): not checked by auto_sec
+{% if _bk_on %}
+- Other detection (network traffic, changes to files outside the places
+  the break-in watcher looks at, what programs inside containers do): not
+  checked by auto_sec
+{% else %}
+- Other detection (programs that are started, file changes, network
+  traffic): not checked by auto_sec
+{% endif %}
 
 ## 5. Firewall state at time of report
 

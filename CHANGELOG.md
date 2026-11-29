@@ -10,7 +10,194 @@ changes. auto_sec is a personal research project, not a production service — s
 
 ## [Unreleased]
 
-_Nothing yet._
+**Break-in alerts, the second part of the detection rewrite.** Opt-in per
+server (`detection_breakin: true`, which needs `detection_enabled: true`),
+off on `existing` and on `new`. Login alerts tell you when someone logs
+in. A break-in through a hole (a web app, a flaw in installed software)
+uses no login. Break-in alerts watch what the server does and tell you on
+Telegram. They only tell you; they stop no program and block nothing.
+
+### Added
+
+- **Break-in alerts (role 08, `detection_breakin: true`).** One more
+  root service, the break-in watcher (`auto-sec-breakin`). It gives its
+  messages to the sender of the login alerts.
+  - **Alert 1: a service starts a program.** Dangerous signs are told at
+    once, also during the learning time: a service runs a program from
+    `/tmp`, `/var/tmp`, `/dev/shm`, `/run/user` or from memory (also a
+    script there that is handed to a shell); a service that answers the
+    network starts a command line or a download tool for the first
+    time; a service that answers the network looks around (`id`,
+    `whoami`, `uname` and the like within a minute). After the learning
+    time, also "something new": a service starts a program it never
+    started before. Each pair of service and program sends one message.
+    In the first 10 minutes after a boot "something new" is not an
+    alert, because a server starts things at boot that it starts at no
+    other time: a note after those minutes names what was new at this
+    boot (200 programs at most). Dangerous signs are alerts at any
+    time. What systemd itself starts for a service is judged too; a
+    start command that it runs as root is kept apart (the learned list
+    shows it as `<program> (started by systemd)`).
+  - **Alert 2: the places intruders use to come back.** Once a minute:
+    SSH keys (also the files the SSH server's `AuthorizedKeysFile`
+    names), the SSH server's settings, accounts, administrator groups,
+    passwords (changed or not, never the password), sudo rules, cron
+    and at jobs, timers, services (also the units users keep in their
+    homes), boot links, the files that run at every start or login, and
+    the system's hook folders. A file that matches its Debian package is
+    an update and sends no message. A file system that an account
+    mounts over a watched place is told once: auto_sec cannot look into
+    it.
+  - **Alert 3: a login looks around.** Many inspection commands within a
+    minute. A login with a key on your quiet list sends none.
+  - **Commands are shown, passwords are not.** A message shows a command
+    with every word hidden that could be a password:
+    `mysql -u shop -pS3cretLab99 shop` is shown as
+    `mysql -u *** -p*** ***`. Only words that are harmless by their
+    shape and place are shown; next to most programs every loose word
+    is hidden. `detection_breakin_commands: false` shows only the
+    program's path. `sudo auto-sec-breakin show <command>` prints what a
+    message would show.
+  - How it sees a program start: two kinds of notices from the kernel
+    (process events and fanotify). No auditd, no package, no PAM change.
+    The notices cannot block or slow a program.
+  - Settings: `detection_breakin_learning_days` (7),
+    `detection_breakin_commands`, `detection_breakin_recon`,
+    `detection_breakin_ignore_units`.
+- **The learning time.** For 7 days the watcher writes down which
+  service starts which program and sends no "something new". Dangerous
+  signs, the watched places and logins that look around send a message
+  from the first minute. The report of every run lists what was learned.
+- **What your own run changes is told afterwards.** Changes in watched
+  places send no alert while an auto_sec run works on detection, while a
+  login with a quiet key is in its first 60 minutes, and in the first 15
+  minutes after the install. One message lists them as soon as that time
+  is over, and the plan and the report list them too (N08-11).
+- **Proof of life.** Every run says `break-in alerts: learning until
+  <time>`, `on since <day>` or `DEAD since <time>` (W08-2) in the plan
+  and the report. The daily message has two more lines. `sudo
+  auto-sec-breakin status` on the server. The watcher restarts by
+  itself; when it stops, "the watcher was stopped" names it and the
+  checker says so again. A watcher that is down does not make login
+  alerts "dead".
+- **A break-in message that cannot be sent keeps its full text for a
+  day**, and says `(sent late: this notice waited since <time>)` when it
+  goes out late. (A login alert is kept for 10 minutes, as in 0.7.)
+- **Refusals before any change:** `detection_breakin: true` without
+  `detection_enabled: true` (R08-9); `detection_breakin_remove` together
+  with `detection_breakin: true`, or without login alerts on (R08-10); a
+  kernel that does not let auto_sec watch program starts, found by a
+  read-only probe (R08-8); and the shape of every new value. A file with
+  one of the new names that auto_sec did not write stops the run as
+  before (R08-3). Mid-run guard M08-7: the watcher must answer as
+  running after the install. Notes N08-9 to N08-11.
+- **A way out: `-e detection_breakin_remove=true`** (with
+  `detection_breakin: false`). It takes out the watcher, its files and
+  what it learned, after one last message, and leaves login alerts
+  working. `detection_breakin: false` alone removes nothing (N08-10).
+  `-e detection_remove=true` takes out both.
+- The report's section 4: a "Break-in alerts" line, what the watcher
+  learned so far (up to 40 services), and the watched places that
+  changed while no alert was sent.
+- Lab tests: `test_breakin.py` (the watcher without a kernel),
+  `test_show.py` (the rule that hides passwords), and the role's task
+  files with break-in alerts against lab trees (`test_role.py`).
+
+### Changed
+
+- The sender (`auto-sec-detect`) knows break-in notices and sends them
+  before login alerts. With break-in alerts on it writes one small file
+  per SSH or console login for the watcher (`/var/lib/auto-sec/detect/logins`:
+  was this login quiet?), and the checker and the status also watch the
+  watcher. Its settings have a new line, `breakin = true` or `false`.
+- The plan's line for `/etc/auto-sec/detect.conf` ends with `break-in
+  alerts: on` or `off`.
+- The report's last line of section 4 no longer says that processes and
+  file changes are not checked when break-in alerts are on.
+- `detection_recon` is no longer a name "for a later release" (N08-7):
+  the alert is `detection_breakin_recon` now.
+
+### Upgrading
+
+- Nothing of break-in alerts is installed until you set
+  `detection_breakin: true` in the server's `host_vars`. The wizard does
+  not ask for it.
+- On a server that has login alerts from 0.7, the first run with 0.8
+  replaces `auto-sec-detect` and `detect.conf` (the new `breakin` line),
+  restarts the sender and the journal reader and sends a test message.
+  The plan shows this. No PAM file changes.
+- Start with `-e autosec_plan_only=true` and read the plan.
+- Keep the key your auto_sec runs log in with in
+  `detection_quiet_ssh_keys`. Without it a run sends a login alert (as
+  in 0.7) and now also "is looking around", and its changes to watched
+  places come as alerts.
+- After the learning days, read the learned list in the report (or
+  `sudo auto-sec-breakin learned`) before you trust it.
+
+### Known limitations
+
+- Break-in alerts notice a break-in after its first command, not before,
+  and they do not stop it. Whoever is root on the server can switch them
+  off. Where a web app runs as root, an intruder is root at once.
+- Not seen: an intruder who starts no new program and changes none of
+  the watched places; a place to stay that is not on the list; an
+  intruder who gets in during the learning days and avoids the dangerous
+  signs (what that intruder starts is learned as normal). Programs
+  inside containers and programs of a user's own systemd
+  (`systemctl --user`) are counted, not judged.
+- A known program whose content was changed is not seen: auto_sec
+  remembers which file a service starts, not what is in it. Code that
+  runs inside a shell or another interpreter the service already uses
+  starts no new program and is not seen (a script in the app's own
+  folder, `curl ... | sh`, `sh < file`, `source`, `LD_PRELOAD`).
+  `sh x.sh` in a service that already uses `sh` is not "a command line"
+  again. A service that answers only through a UNIX socket or UDP and is
+  not a known server program is not seen as a network service. A
+  break-in through the SSH server itself is not covered by the signs for
+  network services. A shell that systemd itself starts as root for a
+  service is no dangerous sign. A name can be borrowed: a process with a
+  view of the file system of its own (a user namespace with its own
+  mounts) can put its file at the path of a known program, and who can
+  change where a path leads between a start and the watcher's look can
+  make a script look like a known one.
+- A file system the watcher cannot look into (mounted by an account
+  over a watched place, or FUSE, NFS and their like) hides what lies
+  behind it; the mount is told once. Keys from an
+  `AuthorizedKeysCommand` are not seen. What is new in the first 10
+  minutes after a boot comes as a note, not as an alert.
+- Independent reviews found ways around the first version of the
+  watcher and broke the first version of the rule that hides passwords.
+  Both were built again and tried again before the release. More ways
+  may exist: break-in alerts make a break-in much harder to hide, not
+  impossible.
+- A password in a command is shown when it is a loose word and looks
+  exactly like a plain file path in a real folder, like an IP address
+  (also with a login name in front), like a host name with a known
+  ending, like an internet address made of plain words or like a
+  switch; when it stands next to a plain system tool (`id`, `ls`, `cat`
+  and the like); when it is the value of a switch known as harmless and
+  looks like a name (`ssh -p WORD`); when it is the first loose word
+  behind a program with sub-commands or stands in a program's place
+  (`vault hunter2`); or when it is written as `$NAME` in shell text.
+  auto_sec reads a command the way it expects the program to read it; a
+  program it reads wrongly can show more than it should. The rule's own
+  test: 769 commands with secrets of 164 shapes (125,347 tries, none
+  shown outside these limits) and 7,136 made-up passwords in 24 places
+  (171,241 tries, nothing shown).
+- Your own login without a quiet key also sends "is looking around" when
+  you run many inspection commands. An app that starts command lines
+  every day sends one message for each new kind in its first days.
+- Where it was tested: in the lab, without root (`detection-semantics`):
+  the watcher's logic on made-up kernel data and lab trees, the hiding
+  rule, the sender, and the role's task files against lab trees on
+  ansible-core 2.16 and the current one. The kernel part needs root: it
+  was tried with a lab version of the watcher on GitHub's Ubuntu 22.04
+  and 24.04 test machines (1,900 of 1,900 programs of a test web app
+  with a hole seen; 20,000 of 20,000 under load; about 0.15 ms of
+  processor time per started program; 7 to 15 MB of memory). Not on a
+  real server yet. Debian was not tried.
+- Not in this release: stopping what an alert shows, judging programs
+  inside containers, and servers that check each other.
 
 ## [0.7.0] - 2026-11-28
 

@@ -1,0 +1,20 @@
+# Written by auto_sec (role 08). auto_sec changes this file only while this line is first.
+# The settings of the break-in watcher (auto-sec-breakin). No secret is in
+# this file. A missing or odd value falls back to its default.
+[breakin]
+# Days the watcher learns which service starts which program. Until they
+# are over, a new program of a service sends no message. Dangerous signs
+# send one from the first minute.
+learning_days = {{ _det_breakin_days | int }}
+# true: a message shows the command, with every word hidden that could be
+# a password. false: only the program's path.
+show_commands = {{ 'true' if (_det_breakin_commands | bool) else 'false' }}
+# false: no message when a login looks around.
+recon = {{ 'true' if (_det_breakin_recon | bool) else 'false' }}
+# Services that are left out when the watcher looks at the programs
+# services start (names, * and ? allowed).
+ignore_units = {{ _det_breakin_ignore | join(' ') }}
+{% if _det_ci_api | default('') | length > 0 %}
+# auto_sec's own CI only: `auto-sec-breakin arm` may end the learning time.
+test_mode = true
+{% endif %}

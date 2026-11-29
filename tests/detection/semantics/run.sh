@@ -13,12 +13,25 @@
 #   u  auto-sec-detect (test_detect.py): the journal reader on real log
 #      lines (fixtures/journal-lines.txt), the sender, the quiet rules,
 #      retries, bursts, Telegram's 429, the checker, the status line
+#   b  auto-sec-breakin (test_breakin.py), the watcher of the break-in
+#      alerts, without a kernel: made-up bytes of its two kernel sources,
+#      the matching of the two, units and classes, a service that starts a
+#      program (the learning time, the dangerous signs, something new), the
+#      places intruders use to come back on a lab tree, a login that looks
+#      around, every notice read back with auto-sec-detect's own reader,
+#      status, learned, probe, the settings, the unit file
+#   c  the rule that hides passwords in the commands a message shows
+#      (test_show.py): 122 commands that hold a secret, 38 of an intruder,
+#      the limits list, and a fuzz with a fixed seed
 #   a  role 08's task files with each --ansible (test_role.py, lab.yml):
 #      variable checks, preflight, refusals, plan lines and plan id, an
-#      install into a lab tree (journal reader only), changes, removal
+#      install into a lab tree (journal reader only), changes, removal;
+#      and the same with the break-in alerts (a stand-in answers the kernel
+#      probe and the watcher's unit is never really started: both need
+#      root), their removal alone and with everything
 #
 # Usage: tests/detection/semantics/run.sh [--cache DIR]... [--ansible PLAYBOOK]...
-#                                         [--only "h p u a"] [--keep]
+#                                         [--only "h p u b c a"] [--keep]
 #   --cache DIR          where the .debs are kept (searched 3 levels deep; a
 #                        missing file is downloaded into the FIRST one).
 #                        Default: ~/.cache/auto-sec-detection-semantics
@@ -36,7 +49,7 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
 CACHES=()
 ANSIBLES=()
-ONLY="h p u a"
+ONLY="h p u b c a"
 KEEP=0
 
 die() { echo "ERROR: $*" >&2; exit 2; }
@@ -54,7 +67,7 @@ done
 [ ${#CACHES[@]} -gt 0 ] || CACHES=("${XDG_CACHE_HOME:-$HOME/.cache}/auto-sec-detection-semantics")
 CACHE=${CACHES[0]}
 for p in $ONLY; do
-  case $p in h|p|u|a) ;; *) die "unknown part: $p" ;; esac
+  case $p in h|p|u|b|c|a) ;; *) die "unknown part: $p" ;; esac
 done
 want() { case " $ONLY " in *" $1 "*) return 0 ;; esac; return 1; }
 for t in python3 sha256sum timeout; do
@@ -157,6 +170,14 @@ if want u; then
   part detect python3 -I "$HERE/test_detect.py"
 fi
 
+if want b; then
+  part breakin python3 -I "$HERE/test_breakin.py"
+fi
+
+if want c; then
+  part show python3 -I "$HERE/test_show.py"
+fi
+
 if want a; then
   if [ ${#ANSIBLES[@]} -eq 0 ]; then
     skip role "no --ansible given: role 08's task files were not run"
@@ -165,10 +186,12 @@ if want a; then
   # other, so the paths in the plan are the same and the plan id must be too.
   n=0
   ids=""
+  ids13=""
   for a in "${ANSIBLES[@]}"; do
     n=$((n + 1))
     part "role-$n" python3 -I "$HERE/test_role.py" --ansible "$a" --x "$W/x" --work "$W/role"
     ids="$ids $(sed -n 's/^INFO  role *plan id a4 = \([0-9a-f]\{12\}\)$/\1/p' "$W/out/role-$n.txt")"
+    ids13="$ids13 $(sed -n 's/^INFO  role *plan id a13 = \([0-9a-f]\{12\}\)$/\1/p' "$W/out/role-$n.txt")"
     if [ "$KEEP" = 1 ]; then mv "$W/role" "$W/role-$n-kept"; fi
   done
   if [ "$n" -ge 2 ]; then
@@ -178,6 +201,13 @@ if want a; then
       pass role "the plan id of a first install is the same with every ansible-core: $1"
     else
       fail role "the plan id differs between ansible-core versions, or is missing:$ids"
+    fi
+    # shellcheck disable=SC2086  # a list of ids, split on purpose
+    set -- $ids13
+    if [ $# -eq "$n" ] && [ "$(printf '%s\n' "$@" | sort -u | wc -l)" = 1 ]; then
+      pass role "the plan id of a first install with break-in alerts is the same with every ansible-core: $1"
+    else
+      fail role "the plan id with break-in alerts differs between ansible-core versions, or is missing:$ids13"
     fi
   fi
 fi

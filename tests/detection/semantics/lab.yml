@@ -1,9 +1,10 @@
 ---
 # LAB ONLY (tests/detection/semantics/run.sh). Role 08 as site.yml wires it,
 # run unprivileged against a lab tree instead of /:
-#   pre_tasks  08-detection vars (R08-1, R08-2, value shapes), legacy,
-#              preflight (reads, the PAM trial, refusals, plan lines), then
-#              the run plan (00-plan: plan id, approval, plan only)
+#   pre_tasks  08-detection vars (R08-1, R08-2, R08-9, R08-10, value
+#              shapes), legacy, preflight (reads, the PAM trial, the kernel
+#              probe, refusals, plan lines), then the run plan (00-plan:
+#              plan id, approval, plan only)
 #   tasks      the layer 08 include, as in site.yml
 # run.sh passes every path of the role (-e @vars.json) into the lab tree,
 # a systemctl stub (first in PATH and as _det_systemctl), a pam-auth-update
@@ -12,9 +13,12 @@
 # the release's real pam-auth-update changes the lab tree, under a private
 # copy of the real undo script (stubs/roles/02-ssh-hardening stands in for
 # role 02's task file, which needs root), and stubs/su is the login test.
-# No real login goes through PAM here: the live suite does that. Facts go
-# to <lab_out> as JSON.
-- name: Role 08 (login alerts) against a lab tree
+# No real login goes through PAM here: the live suite does that. The
+# break-in watcher (groups a12 to a15) cannot run without root: the kernel
+# probe is stubs/probe.sh, the unit is "started" by the systemctl stub,
+# and the REAL auto-sec-breakin answers status and learned from the lab
+# tree (--root). Facts go to <lab_out> as JSON.
+- name: Role 08 (login alerts and break-in alerts) against a lab tree
   hosts: localhost
   connection: local
   gather_facts: false
@@ -58,7 +62,9 @@
           {{ {'plan_08': _plan_08, 'notes': _plan_08_notes, 'apply': _det_apply | bool, 'do_remove': _det_do_remove | bool,
               'installed': _det_installed | bool, 'cfg': _det_cfg | bool, 'report': _det_report, 'role_runs': _det_role_runs | bool,
               'plan': _det_plan | dict2items | rejectattr('key', 'equalto', 'now') | items2dict,
-              'status': _det_status} | to_nice_json }}
+              'status': _det_status, 'bk_status': _det_bk_status, 'bk_report': _det_bk_report,
+              'bk_learned': _det_bk_learned, 'bk_quiet': _det_bk_quiet,
+              'breakin_on': _det_breakin_on | bool, 'breakin_there': _det_breakin_there | bool} | to_nice_json }}
 
     - name: "Pre-task 8: the plan"
       ansible.builtin.import_role:
@@ -81,4 +87,7 @@
       ansible.builtin.copy:
         dest: "{{ lab_out }}.after"
         mode: "0600"
-        content: "{{ {'report': _det_report, 'status': _det_status, 'plan_id': _plan_id | default('')} | to_nice_json }}"
+        content: >-
+          {{ {'report': _det_report, 'status': _det_status, 'plan_id': _plan_id | default(''),
+              'bk_status': _det_bk_status, 'bk_report': _det_bk_report, 'bk_learned': _det_bk_learned,
+              'bk_quiet': _det_bk_quiet} | to_nice_json }}

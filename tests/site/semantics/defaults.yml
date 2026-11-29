@@ -23,6 +23,9 @@
               'fail2ban_slow_scanners': fail2ban_slow_scanners | string,
               'firewall_state': firewall_state | string,
               'cve_watch_enabled': cve_watch_enabled | string,
+              'detection_enabled': detection_enabled | string,
+              'detection_breakin': detection_breakin | string,
+              'detection_breakin_remove': detection_breakin_remove | string,
               'autosec_require_approval': autosec_require_approval | string,
               'egress_lockdown': egress_lockdown | string,
               'firewall_inbound': firewall_inbound} | to_json }}

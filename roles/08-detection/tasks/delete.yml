@@ -1,0 +1,75 @@
+---
+# roles/08-detection/tasks/delete.yml - delete auto_sec's own links, files
+# and empty folders. One script on the host.
+#
+# Included by remove.yml (everything of detection) and by
+# breakin-remove.yml (the break-in part alone), with:
+#   _det_del_units  the units whose boot links go (names from _det_run)
+#   _det_del_files  the files that go, by short name (_det_targets)
+#   _det_del_dirs   the folders that go, innermost first
+# Not in --check: the callers do not get here then.
+#
+# The script trusts nothing it is not told to prove:
+#   - a link goes only if it points at auto_sec's own unit file;
+#   - a file goes only if it is a plain file whose header line is
+#     auto_sec's, checked right here, right before the delete;
+#   - inside the folders only the names the programs keep there go
+#     (_det_kept), and only plain files;
+#   - a folder goes only when it is empty after that.
+# It prints "removed <path>" for what went and "left <path>" for what it
+# found and did not delete. Sets _det_rm_out.
+
+- name: "Detection: delete auto_sec's links, files and empty folders"
+  ansible.builtin.command:
+    argv: >-
+      {{ ['sh', '-c', _det_rm_sh, 'sh', _det_header, _det_header_py] + _det_rm_specs + ['--'] + _det_del_dirs }}
+  register: _det_rm_out
+  changed_when: "'removed ' in _det_rm_out.stdout"
+  vars:
+    # "l=<link>=<where it must point>", "<1|2>=<file>" (the header's
+    # line), "k=<folder>=<a name the programs keep there>".
+    _det_rm_specs: >-
+      {%- set out = [] -%}
+      {%- for r in _det_run if r.unit in _det_del_units -%}
+      {%- set _ = out.append('l=' ~ _det_unit_dir ~ '/' ~ r.wants ~ '/' ~ r.unit ~ '=' ~ _det_unit_dir ~ '/' ~ r.unit) -%}
+      {%- endfor -%}
+      {%- for n in _det_del_files -%}
+      {%- set _ = out.append(_det_targets[n].header ~ '=' ~ _det_targets[n].dest) -%}
+      {%- endfor -%}
+      {%- for k in _det_kept if k.dir in _det_del_dirs -%}
+      {%- for name in k.names -%}
+      {%- set _ = out.append('k=' ~ k.dir ~ '=' ~ name) -%}
+      {%- endfor -%}
+      {%- endfor -%}
+      {{ out }}
+    _det_rm_sh: |
+      H=$1; HP=$2; shift 2
+      while [ $# -gt 0 ] && [ "$1" != -- ]; do
+        k=${1%%=*}; f=${1#*=}; shift
+        case $k in
+          l)
+            want=${f#*=}; f=${f%%=*}
+            if [ -L "$f" ] && [ "$(readlink -- "$f")" = "$want" ]; then rm -f -- "$f" && echo "removed $f"
+            elif [ -e "$f" ] || [ -L "$f" ]; then echo "left $f"; fi ;;
+          1 | 2)
+            if [ -f "$f" ] && [ ! -L "$f" ]; then
+              if { [ "$k" = 1 ] && [ "$(head -n 1 -- "$f")" = "$H" ]; } || { [ "$k" = 2 ] && [ "$(sed -n 2p -- "$f")" = "$HP" ]; }; then
+                rm -f -- "$f" && echo "removed $f"
+              else echo "left $f"; fi
+            elif [ -e "$f" ] || [ -L "$f" ]; then echo "left $f"; fi ;;
+          k)
+            d=${f%%=*}; p=${f#*=}
+            if [ -d "$d" ] && [ ! -L "$d" ]; then
+              # $p is a name or a shell pattern, from role constants only
+              for g in "$d"/$p; do
+                if [ -f "$g" ] && [ ! -L "$g" ]; then rm -f -- "$g"; fi
+              done
+            fi ;;
+        esac
+      done
+      shift
+      for d in "$@"; do
+        if [ -d "$d" ] && [ ! -L "$d" ]; then
+          if rmdir -- "$d" 2>/dev/null; then echo "removed $d"; else echo "left $d"; fi
+        fi
+      done

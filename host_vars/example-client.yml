@@ -169,6 +169,21 @@ cve_watch_min_severity: "high"   # low | moderate | high | critical
 # (The detectors of auto_sec 0.1-0.5 are gone, issue #18: there are no
 # watcher_* or revshell_* settings any more.)
 
+# --- Break-in alerts (role 08, new in 0.8) -----------------------------
+# Off by default, also on a new server. They need detection_enabled: true.
+# With true, one more root service tells you on Telegram when a service
+# starts a program it never started before, when something changes in a
+# place intruders use to come back, and when a login looks around. It only
+# tells you: it stops no program. Read "The limits, said plainly" in the
+# README before you rely on it.
+# detection_breakin: true
+# detection_breakin_learning_days: 7          # 1 to 30
+# detection_breakin_commands: false           # messages show only the program's path
+# detection_breakin_recon: false              # no message when a login looks around
+# detection_breakin_ignore_units: ["ci-runner.service"]   # only services you know
+# To take break-in alerts out again: set detection_breakin: false and run
+# once with -e detection_breakin_remove=true. Login alerts stay.
+
 # --- An existing server ---------------------------------------------------
 # A server that already runs something (the auto_sec canary, for example)
 # starts like this. Every value "existing" picks is written out, so the
@@ -183,6 +198,7 @@ cve_watch_min_severity: "high"   # low | moderate | high | critical
 #   firewall_state: keep              # auto_sec runs no ufw command
 #   cve_watch_enabled: false
 #   detection_enabled: false          # login alerts: off until you turn them on
+#   detection_breakin: false          # break-in alerts: off until you turn them on
 #   ssh_admin_user: root
 #   ssh_admin_public_keys: ["ssh-ed25519 AAAA... you@laptop"]
 #   ssh_permit_root_login: keep

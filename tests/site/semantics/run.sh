@@ -20,6 +20,11 @@
 #           detection_remove with detection_enabled (R08-2) or root as a
 #           quiet account stops at pre-task 2 (no connection); with a
 #           token the checks pass
+#       s18-s20  break-in alerts (role 08): detection_breakin without
+#           detection_enabled (R08-9), detection_breakin_remove with
+#           detection_breakin (R08-10) or a bad learning time stops at
+#           pre-task 2 (no connection); with login alerts on the checks
+#           pass
 #   p*  the plan summary (tests/site/semantics/plan.yml) with fixture facts
 #       p1  the canary: every line, "no change", no approval needed
 #       p2-p5  same input: same id; a changed note: same id; a changed item
@@ -38,7 +43,8 @@
 #       drop-in's lines from your values, comments only, the stock-file
 #       migration, role 02 not selected
 #   d*  the defaults that follow autosec_server (group_vars/all.yml), and
-#       fail2ban_slow_scanners, which is off with both
+#       fail2ban_slow_scanners, login alerts and break-in alerts, which
+#       are off with both
 #   t*  tests/site/semantics/static.py on the repository, and on a copy
 #       with one planted violation per check (each must FAIL)
 # Usage: tests/site/semantics/run.sh [--ansible PLAYBOOK]... [--keep]
@@ -165,6 +171,20 @@ for PB in "${ANSIBLES[@]}"; do
   L=$W/$tag-s17.log; rc=$(site "$L" three.yml -l h1 -e '{"detection_quiet_accounts": ["root"]}')
   [ "$rc" != 0 ] && has "$L" "detection_quiet_accounts must not hold root" && ! has "$L" UNREACHABLE
   ok "$tag s17: root as a quiet account stops before any connection" $?
+  # Break-in alerts (role 08, 0.8): the same pre-task.
+  TG=(-e detection_enabled=true -e telegram_bot_token=12345678:TEST-TOKEN-ONLY-for-the-fake-sink -e telegram_chat_id=-100123)
+  L=$W/$tag-s18.log; rc=$(site "$L" three.yml -l h1 -e detection_breakin=true)
+  [ "$rc" != 0 ] && has "$L" "[R08-9]" && ! has "$L" UNREACHABLE
+  ok "$tag s18: break-in alerts without login alerts: R08-9, no connection" $?
+  L=$W/$tag-s18b.log; rc=$(site "$L" three.yml -l h1 "${TG[@]}" -e detection_breakin=true)
+  [ "$rc" != 0 ] && ! has "$L" "[R08-" && first_connect_task "$L" | grep -q 'R00-3'
+  ok "$tag s18b: with login alerts on the variable checks pass; first connection at R00-3" $?
+  L=$W/$tag-s19.log; rc=$(site "$L" three.yml -l h1 "${TG[@]}" -e detection_breakin=true -e detection_breakin_remove=true)
+  [ "$rc" != 0 ] && has "$L" "[R08-10]" && ! has "$L" UNREACHABLE
+  ok "$tag s19: detection_breakin_remove together with detection_breakin: R08-10, no connection" $?
+  L=$W/$tag-s20.log; rc=$(site "$L" three.yml -l h1 "${TG[@]}" -e detection_breakin=true -e detection_breakin_learning_days=0)
+  [ "$rc" != 0 ] && has "$L" "detection_breakin_learning_days must be a whole number from 1 to 30" && ! has "$L" UNREACHABLE
+  ok "$tag s20: a learning time of 0 days stops before any connection" $?
 
   # --- p: the plan summary ---------------------------------------------------------
   rc=$(plan p1 canary -e @cases/canary.json); F=$W/$tag-p1.json
@@ -344,6 +364,9 @@ PYQ
   [ "$(js "$W/$tag-d5.json" 'd["deploy_user_account"]')" = keep ]; ok "$tag d5: new with another admin account: no account" $?
   [ "$(js "$W/$tag-d1.json" 'd["fail2ban_slow_scanners"]')" = False ] && [ "$(js "$W/$tag-d2.json" 'd["fail2ban_slow_scanners"]')" = False ]
   ok "$tag d6: fail2ban_slow_scanners is off with existing and with new" $?
+  det='[d["detection_enabled"], d["detection_breakin"], d["detection_breakin_remove"]]'
+  [ "$(js "$W/$tag-d1.json" "$det")" = "['False', 'False', 'False']" ] && [ "$(js "$W/$tag-d2.json" "$det")" = "['False', 'False', 'False']" ]
+  ok "$tag d7: login alerts and break-in alerts are off with existing and with new" $?
 done
 
 # --- x: the plan id does not depend on the ansible-core version -----------------------

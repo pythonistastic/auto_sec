@@ -29,10 +29,34 @@ Commands (each one is a systemd unit of its own):
                  (auto-sec-notify@.service).
   test           sends a test message now and prints its id.
   goodbye        says that an auto_sec run takes login alerts out.
+  goodbye-breakin   says that an auto_sec run takes only the break-in
+                 alerts out (login alerts stay).
   status [--json]   what runs, the last event and message, the queue.
 
 Never quiet: a console login, a root SSH login without a quiet key, a
 root login through su, sudo, Webmin or a door auto_sec does not know.
+
+Break-in alerts (0.8, only with `breakin = true` in detect.conf). A third
+program, the break-in watcher (/usr/local/sbin/auto-sec-breakin, the unit
+auto-sec-breakin-watch.service), watches what the server does and writes
+its notices into the same queue. This program's part in it:
+  - The sender sends each notice as a message of its own, before login
+    alerts. It adds the first line; the watcher wrote the rest. A notice
+    that cannot be sent is kept whole and tried again for a day; when it
+    goes out late, its last line says so. Only after a day, or when more
+    than 50 wait, a notice is kept as one line, and that line goes out as
+    soon as Telegram can be reached again.
+  - The sender tells the watcher how it judged each SSH and console
+    login: one small file per login in /var/lib/auto-sec/detect/logins,
+    named after the process id of the program that opened the session.
+    Its one line is "q" (a quiet login) or "l" (a login that sends an
+    alert), the login's time and the account. The watcher reads these
+    files to know which login sessions are yours.
+  - check, status and the daily message also say whether the watcher
+    runs. This program only reads the watcher's folder
+    /var/lib/auto-sec/breakin, and trusts nothing it finds there.
+A watcher that is down is a problem the checker tells you about. It does
+not make login alerts "dead": they work without it.
 
 Limits, said plainly: if Telegram cannot be reached, nothing here can
 tell you. Whoever is root on this server can stop every one of these
@@ -43,8 +67,11 @@ Trust: event files can only be written by root (the queue is 0700). The
 values inside still come from PAM and from log text that a client can
 partly shape (a user name, a reverse DNS name), so every value is cut
 to printable characters and a fixed length before it is used or sent. No
-value is ever run, and no message holds the token, a password or a
-command's arguments.
+value is ever run. A login alert never holds a command's arguments. A
+break-in alert does show the commands a program ran: the watcher hides
+every word in them that could be a password before it writes the notice
+(the rule and its limits are described in auto-sec-breakin). This program
+itself puts neither the token nor a password into any message.
 
 --root DIR is for the tests only (tests/detection): every path is then
 taken under DIR, and systemctl/journalctl from DIR/stub.
@@ -55,6 +82,7 @@ import os
 import re
 import select
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -66,6 +94,8 @@ ROOT = ""
 CONF = "/etc/auto-sec/detect.conf"
 QUEUE = "/var/spool/auto-sec/events"
 STATE = "/var/lib/auto-sec/detect"
+MARKS = "logins"           # a folder in STATE: how each login was judged, for the break-in watcher
+BREAKIN = "/var/lib/auto-sec/breakin"       # the break-in watcher's own folder: only read here
 PLANNED = "/run/auto-sec/detect-planned"
 PAM_SESSION = "/etc/pam.d/common-session"
 PROFILE = "/usr/share/pam-configs/auto-sec-login-alert"
@@ -81,18 +111,26 @@ HTTP_TIMEOUT = 10          # seconds, every outside call
 SEND_GAP = 1.1             # Telegram: about one message per second per chat
 GIVE_UP = 600              # retry a message for 10 minutes, then keep its lines
 ALERTS_MAX = 200           # alerts that wait at once; the oldest beyond that become one line each
+BREAKINS_MAX = 50          # the same for break-in notices
+BREAKIN_KEEP = 86400       # a break-in notice is tried for a day with its whole text, not for 10 minutes
+SENT_LATE = 120            # a break-in notice that waited longer than this says so in its last line
 WAIT_SSH = 2.0             # wait for sshd's own line (key or password)
 WAIT_OTHER = 1.0
 MSG_MAX = 3500             # Telegram takes 4096 characters
 REPEAT = 3600              # a problem is said again every hour
 CHECK_GRACE = 600          # a service asks about the checker only after its first 10 minutes
 ALIVE_LINE = "auto_sec alive: "
+MARKS_MAX = 2000           # login markers that are kept at once
+MARK_KEEP = 2 * 86400      # a marker stays for 2 days, and longer while its process lives
+PID_MAX = 4194304          # Linux gives out no process id as large as this
+STATUS_MAX = 262144        # bytes that are read of the break-in watcher's status file
 
 WATCH = "auto-sec-login-watch.service"
 SENDER = "auto-sec-alert.service"
 PATHUNIT = "auto-sec-alert.path"
 ALIVE_TIMER = "auto-sec-alive.timer"
 CHECK_TIMER = "auto-sec-check.timer"
+BREAKIN_UNIT = "auto-sec-breakin-watch.service"
 
 # The programs whose lines sensor B reads, by the path the journal
 # recorded for the process (_EXE: set by journald, not by the client).
@@ -119,7 +157,17 @@ SHELLS = ("sh", "bash", "dash", "zsh", "ksh", "mksh", "fish", "tcsh", "csh", "as
 EVENT_NAME = re.compile(r"^[hjn]\.[0-9A-Za-z-]{4,80}\.ev$")
 EVENT_MAX = 16384
 EVENT_KEYS = ("v", "src", "kind", "svc", "user", "ruser", "tty", "rhost", "port", "method", "keytype",
-              "fp", "app", "ses", "auid", "ruid", "byuid", "ts", "cmd", "odd", "unit", "why", "end")
+              "fp", "app", "ses", "auid", "ruid", "byuid", "ts", "cmd", "odd", "unit", "why",
+              "tag", "short", "text", "end")
+FIELD_MAX = 1024           # characters of one field of an event ...
+TEXT_MAX = 3000            # ... and of the text of a break-in notice
+TEXT_LINES = 60            # lines of that text
+SHORT_MAX = 160            # characters of its one-line form
+# A break-in notice says what it is about (tag). The sender writes the
+# message's first line from it; the rest is the watcher's text.
+BREAKIN_HEAD = {"exec": "auto_sec break-in alert", "place": "auto_sec break-in alert",
+                "recon": "auto_sec alert", "info": "auto_sec"}
+CUT_LINE = "... (cut here: the notice was longer)"
 
 RE_ACCEPTED = re.compile(
     r"Accepted ([a-z][a-z0-9/-]{1,40}) for (\S{1,100}) from (\S{1,200}) port ([0-9]{1,5}) ssh2"
@@ -156,6 +204,28 @@ def safe(value, limit=120):
     """A value from PAM or a log line, made fit to show: printable ASCII only."""
     text = "".join(c if 32 < ord(c) < 127 or c == " " else "?" for c in str(value))
     return text.strip()[:limit]
+
+
+def safe_text(value, limit=TEXT_MAX, rows=TEXT_LINES):
+    """The text of a break-in notice, made fit to show.
+
+    Printable ASCII and line ends only, no empty line first, last or twice
+    in a row, and no more than `limit` characters and `rows` lines. A text
+    that was longer says so in its last line.
+    """
+    raw = str(value)
+    text = "".join(c if 32 <= ord(c) < 127 or c == "\n" else "?" for c in raw[:limit])
+    lines = []
+    for ln in text.split("\n"):
+        ln = ln.rstrip()
+        if ln or (lines and lines[-1]):
+            lines.append(ln)
+    while lines and not lines[-1]:
+        lines.pop()
+    if len(raw) <= limit and len(lines) <= rows:
+        return "\n".join(lines)
+    text = "\n".join(lines[:rows - 1])[:limit - len(CUT_LINE) - 1].rstrip()
+    return text + "\n" + CUT_LINE if text else ""
 
 
 def stamp(t):
@@ -199,6 +269,8 @@ def load_conf():
         "quiet_keys": set(get("quiet_ssh_keys").split()),
         "alive_time": get("alive_time") or "09:00",
         "login_hook": get("login_hook").lower() != "false",
+        # true: the break-in watcher (auto-sec-breakin) is installed too.
+        "breakin": get("breakin").lower() == "true",
         "api": API,
         "test_mode": False,
         "bad": [],
@@ -286,7 +358,7 @@ def parse_event(path):
         key, val = part.split(b"=", 1)
         key = key.decode("ascii", "replace")
         if key in EVENT_KEYS and key not in fields:
-            fields[key] = val.decode("utf-8", "replace")[:1024]
+            fields[key] = val.decode("utf-8", "replace")[:TEXT_MAX if key == "text" else FIELD_MAX]
     complete = len(data) <= EVENT_MAX and data.endswith(b"end=1\0") and fields.get("v") == "1"
     return fields, complete, st.st_mtime
 
@@ -441,7 +513,7 @@ def read_json(path, default):
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
         return data if isinstance(data, type(default)) else default
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return default
 
 
@@ -467,9 +539,9 @@ def touch(name):
         pass
 
 
-def age_of(name, now):
+def age_of(name, now, folder=STATE):
     try:
-        return now - os.stat(os.path.join(P(STATE), name)).st_mtime
+        return now - os.stat(os.path.join(P(folder), name)).st_mtime
     except OSError:
         return None
 
@@ -501,8 +573,60 @@ def checker_problem(now, up_since):
     return ""
 
 
+def breakin_said():
+    """What the break-in watcher wrote about itself: (its line, its problems, readable).
+
+    /var/lib/auto-sec/breakin/status.json is the watcher's file. This
+    program only reads it, and trusts nothing in it: a plain file only, no
+    more than STATUS_MAX bytes, every value checked for its type, every
+    text cut to printable characters and a fixed length. No file is not an
+    error: the watcher writes its first one half a minute after its start.
+    """
+    path = P(BREAKIN + "/status.json")
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return "", [], True
+    data = None
+    if stat.S_ISREG(st.st_mode) and st.st_size <= STATUS_MAX:
+        try:
+            with open(path, "rb") as fh:
+                raw = fh.read(STATUS_MAX + 1)
+            if len(raw) <= STATUS_MAX:
+                data = json.loads(raw.decode("utf-8", "replace"))
+        except (OSError, ValueError, RecursionError):
+            data = None
+    if not isinstance(data, dict):
+        return "", [], False
+    line, said = data.get("line"), data.get("problems")
+    line = safe(line, 200) if isinstance(line, str) else ""
+    said = [safe(x, 160) for x in said if isinstance(x, str)] if isinstance(said, list) else []
+    return line, [x for x in said if x][:5], True
+
+
+def breakin_line(now):
+    """The break-in watcher in one line, for the daily message and the status.
+
+    Its heartbeat says whether it still answers. Only then its own words
+    count: a watcher that stopped must not be shown with what it wrote last.
+    """
+    age = age_of("watch.alive", now, BREAKIN)
+    if age is None or age > 120:
+        return "it has NOT answered since %s" % (stamp(now - age) if age is not None else "it was installed")
+    line, said, readable = breakin_said()
+    if not readable:
+        return "running, but its status cannot be read"
+    if line.startswith("break-in alerts: "):
+        line = line[len("break-in alerts: "):]
+    line = line or "running"
+    if said:
+        line += " (%d problem(s): %s)" % (len(said), said[0])
+    return line
+
+
 EMPTY_DAY = {"alerts": 0, "quiet": 0, "by_root": 0, "hook": 0, "journal": 0, "hook_only": 0,
-             "journal_only": 0, "hook_failed": 0, "lost": 0, "late": 0}
+             "journal_only": 0, "hook_failed": 0, "lost": 0, "late": 0,
+             "breakin": 0, "recon": 0, "bad_notice": 0}
 
 
 # Every field of a waiting alert, with the value a missing one gets.
@@ -512,8 +636,14 @@ ITEM_SHAPE = {"t": 0.0, "family": "", "svc": "", "user": "", "by": "", "tty": ""
 
 
 def num(value):
-    """A number from a state file, or 0 for anything else."""
-    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+    """A number from a state file, or 0 for anything else.
+
+    Also 0 for a number that no clock can show: one that is far too large,
+    or the "not a number" and "infinity" that JSON files can hold.
+    """
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and -1e11 < value < 1e11:
+        return value
+    return 0
 
 
 def stored_item(a):
@@ -532,6 +662,31 @@ def stored_item(a):
     if a.get("follow") is True:
         it["follow"] = True
     return it
+
+
+def notice_item(tag, text, short, t):
+    """A break-in notice in the shape the sender keeps, or None.
+
+    The watcher wrote it, and this side cleans it again: the text and its
+    one-line form are cut to printable characters and a fixed length. None
+    when the tag is not known or no text is left: it cannot be shown.
+    """
+    text = safe_text(text) if isinstance(text, str) else ""
+    if not isinstance(tag, str) or tag not in BREAKIN_HEAD or not text:
+        return None
+    short = safe(short, SHORT_MAX) if isinstance(short, str) else ""
+    if not short:
+        # the watcher gave no one-line form: the time and the text's first line
+        short = ("%s %s" % (time.strftime("%H:%M UTC", time.gmtime(t)), text.split("\n", 1)[0]))[:SHORT_MAX]
+    return {"tag": tag, "t": t, "text": text, "short": short}
+
+
+def stored_notice(b):
+    """A waiting break-in notice from the state file, with every field this version reads."""
+    nt = notice_item(b.get("tag"), b.get("text"), b.get("short"), float(num(b.get("t"))))
+    if nt is not None and num(b.get("ready")):
+        nt["ready"] = num(b["ready"])
+    return nt
 
 
 def load_state():
@@ -560,10 +715,13 @@ def load_state():
         "fail_since": num(st.get("fail_since")),
         "fail_why": safe(of("fail_why", str), 40),
         "alerts": [stored_item(a) for a in of("alerts", list) if isinstance(a, dict)][:ALERTS_MAX],
+        # (a state file of 0.7 has no break-in notices: none wait)
+        "breakins": [n for n in (stored_notice(b) for b in of("breakins", list) if isinstance(b, dict)) if n][:BREAKINS_MAX],
         "notices": [{"kind": n["kind"], "t": num(n.get("t")), "text": n["text"] if isinstance(n.get("text"), str) else ""}
                     for n in of("notices", list) if isinstance(n, dict) and n.get("kind") in ("alive", "text")][:20],
         "unsent": {"count": int(num(un.get("count"))), "since": num(un.get("since")),
-                   "lines": [safe(x, 200) for x in lines if isinstance(x, str)][:30], "flood": un.get("flood") is True},
+                   "lines": [safe(x, 200) for x in lines if isinstance(x, str)][:30], "flood": un.get("flood") is True,
+                   "flood_breakin": un.get("flood_breakin") is True, "breakin": un.get("breakin") is True},
         "said": {k: num(v) for k, v in of("said", dict).items() if isinstance(k, str)},
         "started": num(st.get("started")),
         "installed": num(st.get("installed")),
@@ -584,6 +742,9 @@ class Sender:
         self.next_send = 0.0
         self.backoff = 0
         self.dirty = False
+        self.marks = None      # login markers in their folder; None: not counted yet
+        self.next_prune = 0.0
+        self.mark_said = 0.0
 
     # ---- reading the queue
     def scan(self):
@@ -608,7 +769,8 @@ class Sender:
             if not complete:
                 if now - mtime < 5:
                     continue        # perhaps still being written
-                fields = dict(fields, kind="damaged", src=fields.get("src") or ("hook" if name[0] == "h" else "journal"))
+                fields = dict(fields, kind="damaged",
+                              src=fields.get("src") or {"h": "hook", "n": "notice"}.get(name[0], "journal"))
             try:
                 os.unlink(path)
             except OSError:
@@ -662,12 +824,17 @@ class Sender:
                 and ev["kind"] not in self.done[key][2]:
             self.late(key, ev)
             return
+        if g is None:
+            self.unmark(key)
         g = self.groups.setdefault(key, {"first": now, "events": []})
         g["events"].append(ev)
 
     def close(self, key):
         evs = self.groups.pop(key)["events"]
-        self.done[key] = (self.now(), self.finish(key[0], evs), {e["kind"] for e in evs})
+        item, sent = self.finish(key[0], evs)
+        self.done[key] = (self.now(), item if sent else None, {e["kind"] for e in evs})
+        if item is not None:
+            self.mark(key, item, not sent)
         self.dirty = True       # the counts changed, also for a quiet login
 
     def late(self, key, ev):
@@ -680,8 +847,12 @@ class Sender:
             # The alert said "key or password not known". Say it now.
             more = dict(item, method=ev["method"], fp=ev["fp"], keytype=ev["keytype"], follow=True)
             more.pop("ready", None)
-            if not self.is_quiet(more):
+            quiet = self.is_quiet(more)
+            if not quiet:
                 self.state["alerts"].append(more)
+            # sshd's line can turn a login that looked loud into a quiet one:
+            # the marker follows what is known now.
+            self.mark(key, more, quiet)
             self.done[key] = (when, more, kinds)
 
     # ---- one login
@@ -707,8 +878,14 @@ class Sender:
                 full = (has_hook or not hook_wanted) and bool(kinds - {"hook", "damaged"})
             if full or now - g["first"] >= wait:
                 self.close(key)
+        self.prune()
 
     def finish(self, family, evs):
+        """One login is complete: count it and decide.
+
+        Returns (the login, whether its alert now waits to be sent). The
+        login is None for su and sudo started by root.
+        """
         day = self.state["day"]
         hook = next((e for e in evs if e["src"] == "hook"), None)
         jour = [e for e in evs if e["src"] == "journal"]
@@ -754,10 +931,10 @@ class Sender:
             uids = [e[k] for e in evs for k in ("ruid", "byuid") if e.get(k) is not None]
             if uids and all(u == 0 for u in uids):
                 day["by_root"] += 1
-                return None
+                return None, False
         if family == "sudo" and item["by"] == "root" and not item["odd"]:
             day["by_root"] += 1
-            return None
+            return None, False
 
         # which sensor missed it (where both should see it)
         hook_expected = self.conf["login_hook"] and (
@@ -773,10 +950,10 @@ class Sender:
 
         if self.is_quiet(item):
             day["quiet"] += 1
-            return None
+            return item, False
         day["alerts"] += 1
         self.state["alerts"].append(item)
-        return item
+        return item, True
 
     def is_quiet(self, it):
         user = it["user"]
@@ -790,6 +967,110 @@ class Sender:
         if user == "root" or user == "":
             return False
         return user in self.conf["quiet_accounts"]
+
+    # ---- markers: how each login was judged, for the break-in watcher
+    def marked(self, key):
+        """The marker's file for this login, or None: only an SSH or console
+        login whose process id is known has one, and only with break-in
+        alerts on."""
+        family, pid = key
+        if not self.conf["breakin"] or family not in ("sshd", "login"):
+            return None
+        if not isinstance(pid, int) or not 0 < pid < PID_MAX:
+            return None
+        return os.path.join(P(STATE), MARKS, "%d" % pid)
+
+    def unmark(self, key):
+        """A new login begins under this process id. A marker that an earlier
+        process with the same number left behind says nothing about it: it
+        goes now, before this login is judged."""
+        path = self.marked(key)
+        if path is not None:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    def mark(self, key, item, quiet):
+        """Leave a note for the break-in watcher: was this login a quiet one?
+
+        One small file per SSH or console login, named after the process id
+        of the program that opened the session (systemd-logind keeps the
+        same number as the session's leader). Its one line: "q" for a quiet
+        login or "l" for one that sends an alert, the login's time, the
+        account. The other doors (su, sudo, Webmin) start no login session
+        of their own, and a login whose process id is not known has no name
+        to file it under: they get none.
+        """
+        path = self.marked(key)
+        if path is None:
+            return
+        if self.marks is None or self.marks >= MARKS_MAX:
+            self.prune(full=True)
+        folder = os.path.dirname(path)
+        tmp = os.path.join(folder, "0.new")     # no process has the id 0
+        user = re.sub(r"[^!-~]", "?", item["user"])[:64] or "?"
+        try:
+            if not os.path.isdir(folder):
+                os.mkdir(folder, 0o700)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="ascii") as fh:
+                fh.write("%s %d %s\n" % ("q" if quiet else "l", int(item["t"]), user))
+            os.replace(tmp, path)
+            self.marks += 1
+        except OSError as exc:
+            # Without its marker the watcher takes a login for a loud one.
+            if self.now() - self.mark_said >= 600:
+                self.mark_said = self.now()
+                log("cannot write a login marker for the break-in watcher (%s)" % type(exc).__name__)
+
+    def prune(self, full=False):
+        """Tidy the login markers, at most once a minute (or when they are too many).
+
+        A marker goes when it is older than 2 days and its process is gone.
+        No more than MARKS_MAX are kept: when there are that many (a flood
+        of logins), the oldest go, those whose process is gone first.
+        """
+        if not self.conf["breakin"]:
+            return
+        now = self.now()
+        if not full and now < self.next_prune:
+            return
+        self.next_prune = now + 60
+        folder = os.path.join(P(STATE), MARKS)
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            names = []
+        kept = []
+        for name in names:
+            path = os.path.join(folder, name)
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if re.fullmatch(r"[1-9][0-9]{0,6}", name):
+                if now - st.st_mtime <= MARK_KEEP or os.path.exists(P("/proc/" + name)):
+                    kept.append((st.st_mtime, name))
+                    continue
+            elif name != "0.new" or now - st.st_mtime <= 60:
+                continue        # not a marker: not this program's to remove
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        if len(kept) >= MARKS_MAX:
+            kept.sort(key=lambda m: (os.path.exists(P("/proc/" + m[1])), m[0]))
+            cut = len(kept) - MARKS_MAX * 3 // 4
+            for _mtime, name in kept[:cut]:
+                try:
+                    os.unlink(os.path.join(folder, name))
+                except OSError:
+                    pass
+            kept = kept[cut:]
+        self.marks = len(kept)
 
     # ---- messages
     @staticmethod
@@ -851,6 +1132,22 @@ class Sender:
                 self.state["notices"].append({"kind": "text", "t": now, "text": (
                     "auto_sec detection problem: %s\nThe checker that watches the watcher is not running: %s.\n"
                     "This message repeats every hour until it is fixed." % (self.conf["host"], safe(f.get("why", ""), 100)))})
+        elif kind in ("breakin", "damaged"):
+            # From the break-in watcher (auto-sec-breakin). It wrote the text;
+            # this side cleans it again, and adds the first line when it sends.
+            # ("damaged": the file of a notice was incomplete or too big. What
+            # can still be read of a break-in notice is sent.)
+            nt = notice_item(f.get("tag"), f.get("text"), f.get("short"), float(to_int(f.get("ts")) or now))
+            if nt is None:
+                self.state["day"]["bad_notice"] += 1
+                return
+            self.state["breakins"].append(nt)
+            if nt["tag"] in ("exec", "place"):
+                self.state["day"]["breakin"] += 1
+            elif nt["tag"] == "recon":
+                self.state["day"]["recon"] += 1
+        else:
+            self.state["day"]["bad_notice"] += 1    # a notice this version does not know
 
     def alive_text(self):
         d, st = self.state["day"], self.state
@@ -867,6 +1164,11 @@ class Sender:
                          % (d["hook_only"], d["journal_only"]))
         if d["hook_failed"]:
             lines.append("- the login hook failed or was cut off %d time(s)" % d["hook_failed"])
+        if self.conf["breakin"]:
+            lines.append("- break-in watch: " + breakin_line(self.now()))
+            lines.append("- break-in alerts: %d; logins that looked around: %d" % (d["breakin"], d["recon"]))
+        if d["bad_notice"]:
+            lines.append("- notices that could not be read and were dropped: %d" % d["bad_notice"])
         if d["lost"]:
             lines.append("- alerts that went out late, as one line each or only counted: %d" % d["lost"])
         try:
@@ -879,19 +1181,36 @@ class Sender:
         return "\n".join(lines)
 
     def compose(self):
-        """The next message: (text, number of alerts in it, kind)."""
+        """The next message: (text, number of alerts in it, kind, listed).
+
+        listed: the list of what was not sent earlier is at the end of this
+        message, so it is not kept for the next one.
+        """
         st = self.state
+        un = st["unsent"]
         tail = ""
-        if st["unsent"]["count"]:
-            if st["unsent"]["flood"]:
-                why = "Not sent one by one (more than %d logins waited at once; the oldest from %s)" % (
-                    ALERTS_MAX, stamp(st["unsent"]["since"]))
+        if un["count"]:
+            if un["flood"] or un["flood_breakin"]:
+                many = [words for words, on in (("more than %d logins" % ALERTS_MAX, un["flood"]),
+                                                ("more than %d break-in notices" % BREAKINS_MAX, un["flood_breakin"])) if on]
+                why = "Not sent one by one (%s waited at once; the oldest from %s)" % (" and ".join(many), stamp(un["since"]))
             else:
-                why = "Not sent earlier (Telegram could not be reached since %s)" % stamp(st["unsent"]["since"])
-            tail = "\n\n%s: %d alert(s)\n%s" % (
-                why, st["unsent"]["count"], "\n".join("- " + x for x in st["unsent"]["lines"][:15]))
-            if st["unsent"]["count"] > 15:
-                tail += "\n... and %d more (not listed)." % (st["unsent"]["count"] - min(15, len(st["unsent"]["lines"])))
+                why = "Not sent earlier (Telegram could not be reached since %s)" % stamp(un["since"])
+            tail = "\n\n%s: %d alert(s)\n%s" % (why, un["count"], "\n".join("- " + x for x in un["lines"][:15]))
+            if un["count"] > 15:
+                tail += "\n... and %d more (not listed)." % (un["count"] - min(15, len(un["lines"])))
+        if st["breakins"]:
+            # A break-in notice goes first, one in a message. The watcher wrote
+            # its text; the first line is added here, and a last one when the
+            # notice waited: a message that comes late must say so.
+            nt = st["breakins"][0]
+            now = self.now()
+            text = "%s: %s\n%s" % (BREAKIN_HEAD[nt["tag"]], self.conf["host"], nt["text"])
+            if now - nt.get("ready", now) > SENT_LATE:
+                text += "\n(sent late: this notice waited since %s)" % stamp(nt["ready"])
+            if len(text) + len(tail) > MSG_MAX:
+                return text, 0, "breakin", False        # no room for the list: it comes after
+            return text + tail, 0, "breakin", True
         if st["alerts"]:
             head = "auto_sec login alert: %s" % self.conf["host"]
             blocks, used = [], 0
@@ -908,12 +1227,16 @@ class Sender:
             text = head + "\n" + "\n\n".join(blocks)
             if more:
                 text += "\n\n... and %d more in the next message." % more
-            return text + tail, n, "alerts"
+            return text + tail, n, "alerts", True
         if st["notices"]:
             nt = st["notices"][0]
             text = self.alive_text() if nt["kind"] == "alive" else nt.get("text", "")
-            return text + tail, 0, nt["kind"]
-        return "", 0, ""
+            return text + tail, 0, nt["kind"], True
+        if tail and un["breakin"]:
+            # Nothing else waits. The line of a login that was not sent stays
+            # until the next message; the line of a break-in notice does not.
+            return "auto_sec alert: %s%s" % (self.conf["host"], tail[1:]), 0, "unsent", True
+        return "", 0, "", False
 
     def flush(self):
         now = self.now()
@@ -935,12 +1258,34 @@ class Sender:
             un["flood"] = un["flood"] or over > 0
             st["day"]["lost"] += len(old)
             self.dirty = True
+        # A break-in notice is not given up after 10 minutes: the commands
+        # it shows would be gone. It is tried with its whole text for a day
+        # (BREAKIN_KEEP). Only then, and for the oldest when more than
+        # BREAKINS_MAX wait at once, the one line the watcher gave it is
+        # kept. These lines go to the front (only the first lines of the
+        # list are shown), and compose() does not let them wait for the next
+        # message.
+        over = max(0, len(st["breakins"]) - BREAKINS_MAX)
+        old, keep = [], []
+        for i, nt in enumerate(st["breakins"]):
+            (old if i < over or now - nt.get("ready", now) > BREAKIN_KEEP else keep).append(nt)
+        if old:
+            st["breakins"] = keep
+            un = st["unsent"]
+            first = min(nt.get("ready", now) for nt in old)
+            un["since"] = min(un["since"], first) if un["since"] else first
+            un["count"] += len(old)
+            un["lines"] = ([nt["short"] for nt in old] + un["lines"])[:30]
+            un["flood_breakin"] = un["flood_breakin"] or over > 0
+            un["breakin"] = True
+            st["day"]["lost"] += len(old)
+            self.dirty = True
         st["notices"] = [n for n in st["notices"] if now - n["t"] <= GIVE_UP or n["kind"] == "alive" and now - n["t"] <= 3600]
-        for it in st["alerts"]:
+        for it in st["alerts"] + st["breakins"]:
             it.setdefault("ready", now)
         if now < self.next_send:
             return False
-        text, n, kind = self.compose()
+        text, n, kind, listed = self.compose()
         if not text:
             return False
         ok, info = self.send(text)
@@ -948,13 +1293,16 @@ class Sender:
         if ok:
             if kind == "alerts":
                 del st["alerts"][:n]
-            else:
+            elif kind == "breakin":
+                st["breakins"].pop(0)
+            elif kind != "unsent":
                 st["notices"].pop(0)
                 if kind == "alive":
                     st["last_alive"] = now
                     st["day"] = dict(EMPTY_DAY)
                     st["day_from"] = now
-            st["unsent"] = {"count": 0, "since": 0, "lines": [], "flood": False}
+            if listed:
+                st["unsent"] = {"count": 0, "since": 0, "lines": [], "flood": False, "flood_breakin": False, "breakin": False}
             st["last_sent"] = now
             st["fail_since"] = 0
             st["fail_why"] = ""
@@ -975,7 +1323,7 @@ class Sender:
             self.dirty = False
 
     def busy(self):
-        return bool(self.groups or self.state["alerts"] or self.state["notices"])
+        return bool(self.groups or self.state["alerts"] or self.state["breakins"] or self.state["notices"])
 
     def shutdown(self):
         """The service stops. A login whose events were already taken out of
@@ -1165,7 +1513,8 @@ def health(conf, now):
     """What is wrong right now: [[code, text], ...]. Used by check and status.
 
     The code names the kind of problem and stays the same while it lasts
-    (the text may hold a count or a time that moves).
+    (the text may hold a count or a time that moves). With break-in alerts
+    on, the break-in watcher is asked about too.
     """
     problems = []
     for unit, what in ((WATCH, "the journal reader"), (SENDER, "the sender"), (PATHUNIT, "the sender's wake-up"),
@@ -1199,6 +1548,20 @@ def health(conf, now):
         problems.append(["alive", "the daily message of %s did not go out" % stamp(due)])
     if conf["bad"]:
         problems.append(["conf", "the settings are not usable: " + "; ".join(conf["bad"])])
+    if conf["breakin"]:
+        # The break-in watcher: its unit, its heartbeat, and what it says is
+        # wrong with itself. None of this stops a login alert (cmd_status).
+        state = unit_state(BREAKIN_UNIT)
+        if state != "active":
+            problems.append(["unit:" + BREAKIN_UNIT, "the break-in watcher is not running (%s: %s)" % (BREAKIN_UNIT, state)])
+        age = age_of("watch.alive", now, BREAKIN)
+        if age is None or age > 120:
+            problems.append(["beat:breakin", "the break-in watcher has not answered since %s" % (
+                stamp(now - age) if age is not None else "it was installed")])
+        _line, said, readable = breakin_said()
+        if not readable:
+            problems.append(["breakin:status", "the break-in watcher's status cannot be read (%s/status.json)" % BREAKIN])
+        problems += [["breakin:%d" % i, "the break-in watcher says: " + text] for i, text in enumerate(said)]
     return problems, st, count
 
 
@@ -1286,9 +1649,10 @@ def cmd_stopped(conf, unit, result):
     said = {k: num(v) for k, v in read_json(path, {}).items() if isinstance(k, str)}
     if now - said.get(unit, 0) < 600:
         return 0
-    # The two services restart by themselves (Restart=always); the path and
-    # timer units do not.
-    if unit in (WATCH, SENDER):
+    # The services restart by themselves (Restart=always): the journal
+    # reader, the sender and the break-in watcher. The path and timer units
+    # do not.
+    if unit in (WATCH, SENDER, BREAKIN_UNIT):
         more = "After a crash it starts again by itself; if it stays down, the checker says so within 5 minutes."
     else:
         more = "The checker says more within 5 minutes."
@@ -1306,6 +1670,14 @@ def cmd_goodbye(conf):
     """An auto_sec run takes detection out (-e detection_remove=true)."""
     ok, _ = send_now(conf, "auto_sec: login alerts are being taken out of %s by an auto_sec run "
                            "(-e detection_remove=true), at %s.\nNo more messages will come from this server. "
+                           "If this was not you, look at the server now." % (conf["host"], both_times(time.time())))
+    return 0 if ok else 1
+
+
+def cmd_goodbye_breakin(conf):
+    """An auto_sec run takes only the break-in alerts out (-e detection_breakin_remove=true)."""
+    ok, _ = send_now(conf, "auto_sec: break-in alerts are being taken out of %s by an auto_sec run "
+                           "(-e detection_breakin_remove=true), at %s.\nLogin alerts stay. "
                            "If this was not you, look at the server now." % (conf["host"], both_times(time.time())))
     return 0 if ok else 1
 
@@ -1336,10 +1708,14 @@ def cmd_status(conf, as_json):
         "mode": "hook+journal" if conf["login_hook"] else "journal",
         "last_alive": int(st["last_alive"]), "last_sent": int(st["last_sent"]),
         "last_event": int(st["last_event"]), "last_hook": int(st["last_hook"]),
-        "queue": count, "waiting": len(st["alerts"]) + len(st["notices"]),
+        "queue": count, "waiting": len(st["alerts"]) + len(st["breakins"]) + len(st["notices"]),
         "unsent": st["unsent"]["count"], "test_mode": conf["test_mode"],
         "day": st["day"],
         "line": "",
+        # The break-in watcher has a verdict of its own ("off": not installed).
+        # When it is down, login alerts still work: the verdict above stays
+        # "on", and the problem is in the list and in the line.
+        "breakin_verdict": "off", "breakin_line": "",
     }
     if dead:
         out["line"] = "detection: DEAD since %s (%s)" % (stamp(since) if since else "it was installed", dead[0])
@@ -1347,6 +1723,15 @@ def cmd_status(conf, as_json):
         out["line"] = "detection: on, last alive message %s" % stamp(st["last_alive"])
         if problems:
             out["line"] += " (%d problem(s): %s)" % (len(problems), problems[0])
+    if conf["breakin"]:
+        gone = [text for code, text in found if code in ("unit:" + BREAKIN_UNIT, "beat:breakin")]
+        if gone:
+            age = age_of("watch.alive", now, BREAKIN)
+            out["breakin_verdict"] = "dead"
+            out["breakin_line"] = "DEAD since %s (%s)" % (stamp(now - age) if age is not None else "it was installed", gone[0])
+        else:
+            out["breakin_verdict"] = "on"
+            out["breakin_line"] = breakin_line(now)
     if as_json:
         print(json.dumps(out, sort_keys=True))
         return 0
@@ -1354,8 +1739,10 @@ def cmd_status(conf, as_json):
     if conf["test_mode"]:
         print("TEST MODE: messages go to %s, not to Telegram" % conf["api"])
     print("mode:          %s" % ("login hook and journal reader" if conf["login_hook"] else "journal reader only"))
-    for unit in (WATCH, SENDER, PATHUNIT, ALIVE_TIMER, CHECK_TIMER):
+    for unit in (WATCH, SENDER, PATHUNIT, ALIVE_TIMER, CHECK_TIMER) + ((BREAKIN_UNIT,) if conf["breakin"] else ()):
         print("%-14s %s" % (unit.split(".")[0].replace("auto-sec-", "") + ":", unit_state(unit)))
+    if conf["breakin"]:
+        print("break-in:      %s" % out["breakin_line"])
     print("last event:    %s" % stamp(st["last_event"]))
     print("last message:  %s" % stamp(st["last_sent"]))
     print("last alive:    %s" % stamp(st["last_alive"]))
@@ -1396,6 +1783,8 @@ def main(argv):
         return cmd_test(conf)
     if cmd == "goodbye":
         return cmd_goodbye(conf)
+    if cmd == "goodbye-breakin":
+        return cmd_goodbye_breakin(conf)
     if cmd == "status":
         return cmd_status(conf, "--json" in args)
     log("unknown command")

@@ -324,7 +324,8 @@ backup_retention_daily: 7
 backup_retention_weekly: 4
 backup_retention_monthly: 6
 
-# Alerts (Telegram bot): login alerts, backup status and the CVE watch.
+# Alerts (Telegram bot): login alerts, break-in alerts, backup status and
+# the CVE watch.
 telegram_bot_token: "CHANGE_ME"
 telegram_chat_id: "CHANGE_ME"
 
@@ -389,6 +390,60 @@ detection_revert_seconds: 300
 # every file of auto_sec's own. The plan lists each one first.
 # detection_enabled: false alone removes nothing.
 detection_remove: false
+
+# --- Break-in alerts (role 08, new in 0.8) -------------------------------
+# Off on every server, existing or new. Login alerts tell you when someone
+# logs in. A break-in through a hole (a web app, a flaw in installed
+# software) uses no login. With true, one more root service, the break-in
+# watcher, watches what the server does and tells you on Telegram:
+#   - a service starts a program it never started before. A dangerous sign
+#     is told at once: a program run from /tmp or from memory, or a web
+#     app or database that starts a command line or a download tool;
+#   - something changes in a place intruders use to come back: SSH keys,
+#     accounts, sudo rules, scheduled jobs, services;
+#   - a login runs many inspection commands within a minute.
+# It only tells you. It stops no program and blocks nothing.
+# It needs detection_enabled: true (the run stops without it, R08-9): the
+# messages go out through the sender of the login alerts.
+# The limits: it notices a break-in after its first command, not before.
+# Whoever is root on the server can switch it off. Where the web app runs
+# as root, an intruder is root at once.
+detection_breakin: false
+
+# Days the watcher learns which service starts which program (1-30).
+# During these days "a program this service never started before" sends no
+# message, because every program is new at first. Dangerous signs, changes
+# in the watched places and logins that look around send one from the
+# first minute. Shorter means earlier alerts and more false ones.
+detection_breakin_learning_days: 7
+
+# true: a message shows the command that was run, with every word hidden
+# that could be a password. For example `mysql -u shop -pS3cretLab99 shop`
+# is shown as `mysql -u *** -p*** ***`. false: only the program's path.
+detection_breakin_commands: true
+
+# false: no message when a login looks around. Logins with a key on your
+# quiet list never send one.
+detection_breakin_recon: true
+
+# Services the watcher leaves out when it looks at the programs services
+# start. For a service that runs scripts from /tmp all day, such as a CI
+# runner or a build service. Unit names; * and ? are allowed (quote a name
+# that has one). A service listed here sends no message for any program
+# it starts, also not for a dangerous sign: list only services you know.
+# Changes in the watched places and logins that look around are still
+# told.
+#   - backup-job.service
+#   - "my-*.service"
+detection_breakin_ignore_units: []
+
+# One-off switch: pass with -e on one run, never in host_vars, and only
+# with detection_breakin: false (and detection_enabled: true). Takes the
+# break-in alerts out again: the watcher, its files and what it learned.
+# Login alerts stay and keep working. The plan lists each file first.
+# detection_breakin: false alone removes nothing. To take out everything,
+# login alerts too, use -e detection_remove=true.
+detection_breakin_remove: false
 
 # The detectors of auto_sec 0.1-0.5 (role 09, and role 08's audit rules) did
 # not work as documented (issue #18) and are gone. auto_sec warns when they

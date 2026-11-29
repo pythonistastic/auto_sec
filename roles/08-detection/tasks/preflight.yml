@@ -10,14 +10,17 @@
 # (checksums and a yes/no for the header line; no line of detect.conf),
 # the states of auto_sec's own units, `auto-sec-detect status --json`
 # when detection is installed, and the trial of the PAM change on a copy
-# (pam-trial.yml). It writes only scratch copies under /run/auto-sec
-# (tmpfs, root only, removed again).
+# (pam-trial.yml). For the break-in alerts (0.8): the kernel probe when
+# they are wanted (R08-8), and `auto-sec-breakin status --json` and
+# `learned --json` when they are installed. It writes only scratch copies
+# under /run/auto-sec (tmpfs, root only, removed again).
 #
 #   R08-3  a file with one of auto_sec's names that auto_sec did not write
 #   R08-4  python3, journalctl or systemctl is missing
 #   R08-5  a daemon-reload would load unit edits of yours
 #   R08-6  the login test needs a brand-new SSH login (or local mode)
 #   R08-7  an earlier automatic undo is still pending
+#   R08-8  this server's kernel does not let auto_sec watch program starts
 #   R08-P1 to R08-P7  the PAM change (pam-decide.yml)
 #
 # Facts set on every host:
@@ -26,9 +29,16 @@
 #   _det_cfg        bool  role 08 has something to say in the plan
 #   _det_apply      bool  role 08 main installs or changes something
 #   _det_do_remove  bool  role 08 main takes detection out
-#   _det_plan       dict  what main does (write, dirs, links, reload, units, pam, test, now)
+#   _det_plan       dict  what main does (write, dirs, links, reload, units,
+#                         pam, test, breakin, bk_fresh, bk_rm, now)
 #   _det_status     dict  auto-sec-detect's own status (filtered)
 #   _det_report     str   one line for the report (role 10)
+#   _det_breakin_there  bool  the break-in watcher of an earlier run is there
+#   _det_breakin_on  bool  break-in alerts are part of this run's install
+#   _det_bk_status  dict  auto-sec-breakin's own status (filtered)
+#   _det_bk_report  str   the break-in line for the report
+#   _det_bk_learned list  what the watcher learned, as lines for the report
+#   _det_bk_quiet   list  watched places that changed and sent no alert then
 #   _plan_08        list  plan items {role, part, do, what, note}
 #   _plan_08_notes  list  the status line and the notes, shown under the plan
 
@@ -69,14 +79,26 @@
           {%- set _ = out.append(_det_profile if n == 'profile' else _det_targets[n].dest) -%}
           {%- endif -%}
           {%- endfor -%}
-          {%- for d in _det_dirs -%}
-          {%- if (_det_now[d.path].type | default('absent')) not in ['absent', 'dir'] -%}{%- set _ = out.append(d.path) -%}{%- endif -%}
+          {%- for d in (_det_dirs | map(attribute='path') | list) + [_det_logins] -%}
+          {%- if (_det_now[d].type | default('absent')) not in ['absent', 'dir'] -%}{%- set _ = out.append(d) -%}{%- endif -%}
           {%- endfor -%}
           {%- for r in _det_run -%}
           {%- set t = _det_now[r.unit] | default({'type': 'absent', 'own': false}) -%}
           {%- if t.type != 'absent' and not t.own -%}{%- set _ = out.append(_det_unit_dir ~ '/' ~ r.wants ~ '/' ~ r.unit) -%}{%- endif -%}
           {%- endfor -%}
           {{ out + _det_elsewhere }}
+        # The break-in watcher of an earlier run: its unit file is there
+        # and carries auto_sec's header line.
+        _det_breakin_there: >-
+          {{ (_det_now.breakin_watch.type | default('absent')) == 'file' and (_det_now.breakin_watch.own | default(false) | bool) }}
+
+    # false removes nothing: a break-in watcher that an earlier run
+    # installed stays part of the install and is kept up to date. Only
+    # -e detection_breakin_remove=true takes it out.
+    - name: "Detection preflight: are break-in alerts part of this run?"
+      ansible.builtin.set_fact:
+        _det_breakin_on: >-
+          {{ ((_det_breakin_wanted | bool) or (_det_breakin_there | bool)) and not (_det_breakin_remove | bool) }}
 
     # Detection's own answer to "are you alive?". Only when both the
     # program and its settings are auto_sec's own files.
@@ -105,6 +127,99 @@
           mode: "{{ _det_st_raw.mode if (_det_st_raw.mode | default('')) in ['hook+journal', 'journal'] else '' }}"
           test_mode: "{{ _det_st_raw.test_mode | default(false) | bool }}"
           last_hook: "{{ _det_st_raw.last_hook | default(0) | int }}"
+
+    # The break-in watcher's own answer, only when its program and its
+    # settings are auto_sec's own files. Of the answer: three fixed words,
+    # a yes or no, one line of text, and the list of watched places that
+    # changed while no alert was sent. Every text is cut to printable
+    # ASCII and a fixed length, with braces replaced.
+    - name: "Detection preflight: ask the break-in watcher for its status (read-only)"
+      when:
+        - (_det_now.breakin.own | default(false)) and (_det_now.breakin_conf.own | default(false))
+      ansible.builtin.command:
+        argv: "{{ _det_breakin_cmd + ['status', '--json'] }}"
+      register: _det_pf_bk_status
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: "Detection preflight: remember the break-in watcher's status"
+      when: _det_pf_bk_status is not skipped
+      ansible.builtin.set_fact:
+        _det_bk_status: "{{ _det_bk_clean }}"
+        _det_bk_quiet: "{{ _det_bk_quiet_clean }}"
+      vars:
+        _det_bk_raw: >-
+          {{ (_det_pf_bk_status.stdout | from_json)
+             if ((_det_pf_bk_status.rc | default(1)) == 0 and (_det_pf_bk_status.stdout | default('')) is match('^\{.*\}\s*$'))
+             else {} }}
+        _det_bk_quiet_clean: >-
+          {%- set out = [] -%}
+          {%- set q = _det_bk_raw.quiet_changes | default([]) -%}
+          {%- if q is not string and q is not mapping and q is sequence -%}
+          {%- for x in q if x is string -%}
+          {%- if out | length < 20 -%}
+          {%- set _ = out.append(x | regex_replace('[^ -~]', '?') | regex_replace('[{}]', '?') | truncate(200)) -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- endif -%}
+          {{ out }}
+        _det_bk_clean:
+          verdict: "{{ _det_bk_raw.verdict if (_det_bk_raw.verdict | default('')) in ['on', 'dead', 'absent'] else 'unread' }}"
+          line: "{{ _det_bk_raw.line | default('break-in alerts: their status could not be read') | string | regex_replace('[^ -~]', '?') | regex_replace('[{}]', '?') | truncate(300) }}"
+          mode: "{{ _det_bk_raw.mode if (_det_bk_raw.mode | default('')) in ['learning', 'armed'] else '' }}"
+          test_mode: "{{ _det_bk_raw.test_mode | default(false) | bool }}"
+
+    # For the report only (role 10): which service starts which program.
+    # Not asked when the tags leave the report out. At most 40 services
+    # with 12 programs each are kept, every name cut and cleaned.
+    - name: "Detection preflight: what the break-in watcher learned so far (read-only, for the report)"
+      when:
+        - (_det_now.breakin.own | default(false)) and (_det_now.breakin_conf.own | default(false))
+        - (_sel_10 | default(true) | bool) and (_layer_10 | default(true) | bool)
+      ansible.builtin.command:
+        argv: "{{ _det_breakin_cmd + ['learned', '--json'] }}"
+      register: _det_pf_bk_learned
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: "Detection preflight: remember what it learned"
+      when: _det_pf_bk_learned is not skipped
+      ansible.builtin.set_fact:
+        _det_bk_learned: >-
+          {%- set out = [] -%}
+          {%- set ns = namespace(more=0, cut=false) -%}
+          {%- set sv = _det_lr.services | default([]) -%}
+          {%- if sv is string or sv is mapping or sv is not sequence -%}{%- set sv = [] -%}{%- endif -%}
+          {%- for s in sv -%}
+          {%- if s is mapping and (s.unit | default(0)) is string -%}
+          {%- if out | length < 40 -%}
+          {%- set pr = s.programs | default([]) -%}
+          {%- if pr is string or pr is mapping or pr is not sequence -%}{%- set pr = [] -%}{%- endif -%}
+          {%- set pr = pr | select('string') | list -%}
+          {%- set more = ((pr | length) - 12 if (pr | length) > 12 else 0) + ([s.more | default(0) | int, 0] | max) -%}
+          {%- if more > 0 -%}{%- set ns.cut = true -%}{%- endif -%}
+          {%- set _ = out.append((s.unit | regex_replace('[^ -~]', '?') | regex_replace('[{}]', '?') | truncate(100)) ~ ': '
+                                 ~ (pr[:12] | map('regex_replace', '[^ -~]', '?') | map('regex_replace', '[{}]', '?') | map('truncate', 160) | join(', '))
+                                 ~ ((' ... and ' ~ more ~ ' more') if more > 0 else '')) -%}
+          {%- else -%}
+          {%- set ns.more = ns.more + 1 -%}
+          {%- endif -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- set ns.more = ns.more + ([_det_lr.more_services | default(0) | int, 0] | max) -%}
+          {%- if ns.more > 0 -%}
+          {%- set _ = out.append('... and ' ~ ns.more ~ ' more services; the full list: sudo auto-sec-breakin learned') -%}
+          {%- elif ns.cut -%}
+          {%- set _ = out.append('the full list: sudo auto-sec-breakin learned') -%}
+          {%- endif -%}
+          {{ out }}
+      vars:
+        _det_lr: >-
+          {{ (_det_pf_bk_learned.stdout | from_json)
+             if ((_det_pf_bk_learned.rc | default(1)) == 0 and (_det_pf_bk_learned.stdout | default('')) is match('^\{.*\}\s*$'))
+             else {} }}
 
 - name: "Detection preflight: what role 08 has to do in this run"
   ansible.builtin.set_fact:
@@ -229,6 +344,22 @@
           register: _det_pf_sim
           check_mode: false
 
+        # Break-in alerts need two notifications of the kernel: process
+        # events and fanotify. Some containers and VPS types do not allow
+        # them. The scratch copy of the watcher tries both, closes them
+        # again and prints one line. It reads no settings and writes
+        # nothing, so it also runs in --check. Only when break-in alerts
+        # are asked for: a watcher that is already there keeps running
+        # whatever this says.
+        - name: "Detection preflight: can this kernel be watched? (the probe, read-only)"
+          when: _det_breakin_wanted | bool
+          ansible.builtin.command:
+            argv: "{{ _det_breakin_probe }}"
+          register: _det_pf_probe
+          changed_when: false
+          failed_when: false
+          check_mode: false
+
       always:
         - name: "Detection preflight: remove the scratch folder"
           ansible.builtin.file:
@@ -238,9 +369,38 @@
           check_mode: false
           diff: false
 
+    # The probe's one line is read strictly: one JSON object with exactly
+    # the four fields ok, proc_events, fanotify (true or false) and why (a
+    # short text), or it counts as no answer. The reason is host text: it
+    # is shown cut and cleaned.
+    - name: "Detection preflight R08-8: the kernel must let auto_sec watch program starts"
+      when: _det_breakin_wanted | bool
+      ansible.builtin.assert:
+        quiet: true
+        that:
+          - (_det_pf_probe.rc | default(1)) == 0
+          - _det_probe | length == 4
+          - (_det_probe.ok | default(false)) is sameas true
+          - (_det_probe.proc_events | default(false)) is sameas true
+          - (_det_probe.fanotify | default(false)) is sameas true
+        fail_msg: >-
+          [R08-8] The kernel of {{ inventory_hostname }} does not let auto_sec watch program starts
+          ({{ ((_det_probe.why | default('') | string) or ('the probe gave no usable answer, exit code ' ~ (_det_pf_probe.rc | default('none'))))
+              | regex_replace('[^ -~]', '?') | regex_replace('[{}]', '?') | truncate(200) }}).
+          Break-in alerts need a kernel with fanotify and process events. Every Ubuntu and Debian
+          kernel has both; some containers and VPS types do not allow them. Set
+          detection_breakin: false on this server. Nothing has been changed.
+      vars:
+        # (One expression on purpose: ansible-core 2.16 turns a variable
+        # whose text looks like a JSON object into a mapping, and the
+        # pattern must see the text.)
+        _det_probe: >-
+          {{ (_det_pf_probe.stdout | default('') | trim | from_json)
+             if ((_det_pf_probe.stdout | default('') | trim) is match(_det_probe_re)) else {} }}
+
     - name: "Detection preflight: unit states"
       ansible.builtin.command:
-        argv: "{{ [_det_systemctl, 'show', '-p', 'Id', '-p', 'ActiveState'] + (_det_run | map(attribute='unit') | list) }}"
+        argv: "{{ [_det_systemctl, 'show', '-p', 'Id', '-p', 'ActiveState'] + (_det_run_now | map(attribute='unit') | list) }}"
       register: _det_pf_units
       changed_when: false
       failed_when: false
@@ -258,6 +418,11 @@
           pam: "{{ (_det_hook_wanted | bool) and (_det_pam_change | bool) }}"
           test: "{{ _det_test | bool }}"
           fresh: "{{ not (_det_installed | bool) }}"
+          # Break-in alerts: part of this run's install; installed for the
+          # first time; and what -e detection_breakin_remove=true takes out.
+          breakin: "{{ _det_breakin_on | bool }}"
+          bk_fresh: "{{ (_det_breakin_on | bool) and (_det_bk_files | length == 0) }}"
+          bk_rm: "{{ _det_bk_rm }}"
           now: "{{ _det_now }}"
       vars:
         _det_new: "{{ dict(_det_names | zip(_det_pf_sim.results | map(attribute='stat') | map(attribute='checksum'))) }}"
@@ -269,14 +434,33 @@
           {{ out }}
         _det_mkdirs: >-
           {%- set out = [] -%}
-          {%- for d in _det_dirs -%}
+          {%- for d in _det_dirs_now -%}
           {%- set t = _det_now[d.path] | default({'type': 'absent'}) -%}
           {%- if t.type != 'dir' or t.mode != (d.mode | regex_replace('^0', '')) or t.owner != _det_file_owner -%}{%- set _ = out.append(d.path) -%}{%- endif -%}
           {%- endfor -%}
           {{ out }}
         _det_links: >-
-          {{ _det_run | map(attribute='unit') | reject('in', _det_now | dict2items | selectattr('value.type', 'equalto', 'link')
-                                                         | map(attribute='key') | list) | list }}
+          {{ _det_run_now | map(attribute='unit') | reject('in', _det_now | dict2items | selectattr('value.type', 'equalto', 'link')
+                                                             | map(attribute='key') | list) | list }}
+        _det_there_files: "{{ _det_now | dict2items | selectattr('value.type', 'equalto', 'file') | map(attribute='key') | list }}"
+        _det_there_links: "{{ _det_now | dict2items | selectattr('value.type', 'equalto', 'link') | map(attribute='key') | list }}"
+        _det_there_dirs: "{{ _det_now | dict2items | selectattr('value.type', 'equalto', 'dir') | map(attribute='key') | list }}"
+        # The break-in files that are on the server now.
+        _det_bk_files: "{{ _det_breakin_only | select('in', _det_there_files) | list }}"
+        # What the removal of the break-in part takes out: all of it empty
+        # unless -e detection_breakin_remove=true was passed.
+        _det_bk_rm_links: "{{ (_det_breakin_units | select('in', _det_there_links) | list) if (_det_breakin_remove | bool) else [] }}"
+        _det_bk_rm_files: "{{ (_det_bk_files | reverse | list) if (_det_breakin_remove | bool) else [] }}"
+        _det_bk_rm:
+          files: "{{ _det_bk_rm_files }}"
+          links: "{{ _det_bk_rm_links }}"
+          dirs: "{{ (([_det_logins] + _det_breakin_dirs) | select('in', _det_there_dirs) | list) if (_det_breakin_remove | bool) else [] }}"
+          stop: >-
+            {%- set out = [] -%}
+            {%- for u in _det_breakin_units -%}
+            {%- if _det_unit_file[u] in _det_bk_rm_files or u in _det_bk_rm_links -%}{%- set _ = out.append(u) -%}{%- endif -%}
+            {%- endfor -%}
+            {{ out }}
         # A unit file that is replaced needs a daemon-reload; a new one does not.
         _det_reload: >-
           {{ _det_write | select('in', _det_unit_names) | map('extract', _det_now) | selectattr('type', 'equalto', 'file') | list | length > 0 }}
@@ -292,7 +476,7 @@
           {{ out }}
         _det_unit_do: >-
           {%- set out = {} -%}
-          {%- for r in _det_run -%}
+          {%- for r in _det_run_now -%}
           {%- set ns = namespace(touched=false) -%}
           {%- for n in _det_write if r.unit in (_det_restart_for[n] | default([])) -%}{%- set ns.touched = true -%}{%- endfor -%}
           {%- if (_det_active[r.unit] | default('inactive')) != 'active' -%}{%- set _ = out.update({r.unit: 'start'}) -%}
@@ -301,11 +485,14 @@
           {%- endfor -%}
           {{ out }}
         _det_changes: >-
-          {{ (_det_write | length > 0) or (_det_unit_do | length > 0) or ((_det_hook_wanted | bool) and (_det_pam_change | bool)) }}
+          {{ (_det_write | length > 0) or (_det_unit_do | length > 0) or ((_det_hook_wanted | bool) and (_det_pam_change | bool))
+             or ((_det_bk_rm_files | length > 0) or (_det_bk_rm_links | length > 0)) }}
         _det_test: "{{ (_det_test_forced | bool) or ((_det_test_install | bool) and (_det_changes | bool)) }}"
 
+    # Also when the break-in watcher's unit is taken out: that ends with a
+    # daemon-reload too.
     - name: "Detection preflight: unit edits systemd has not loaded yet"
-      when: _det_plan.reload | bool
+      when: (_det_plan.reload | bool) or (_det_plan.bk_rm.stop | length > 0)
       ansible.builtin.command:
         argv:
           - sh
@@ -329,15 +516,17 @@
     # undo's boot unit is one: a run that updates it reloads nothing (it is
     # only read at boot), so its edit stays unloaded until the next reload.
     - name: "Detection preflight R08-5: a daemon-reload must not load edits of yours"
-      when: _det_plan.reload | bool
+      when: (_det_plan.reload | bool) or (_det_plan.bk_rm.stop | length > 0)
       ansible.builtin.assert:
         quiet: true
         that: _det_pending_units | length == 0
         fail_msg: >-
           [R08-5] {{ inventory_hostname }} has unit edits systemd has not loaded yet:
-          {{ _det_pending_units | join(', ') }}. Updating auto_sec's detection units needs a
-          daemon-reload, which would load them too. Check them, run sudo systemctl daemon-reload
-          yourself, then run again. Nothing has been changed.
+          {{ _det_pending_units | join(', ') }}.
+          {{ "Updating auto_sec's detection units needs a daemon-reload, which would load them too."
+             if (_det_plan.reload | bool) else
+             "Taking the break-in watcher's unit out ends with a daemon-reload, which would load them too." }}
+          Check them, run sudo systemctl daemon-reload yourself, then run again. Nothing has been changed.
       vars:
         _det_pending_units: >-
           {{ _det_pf_ndr.stdout_lines | default([]) | select('match', '^U ') | map('regex_replace', '^U ', '')
@@ -389,7 +578,9 @@
       ansible.builtin.set_fact:
         _det_apply: >-
           {{ (_det_plan.write | length > 0) or (_det_plan.dirs | length > 0) or (_det_plan.links | length > 0)
-             or (_det_plan.units | length > 0) or (_det_plan.pam | bool) or (_det_plan.test | bool) }}
+             or (_det_plan.units | length > 0) or (_det_plan.pam | bool) or (_det_plan.test | bool)
+             or (_det_plan.bk_rm.files | length > 0) or (_det_plan.bk_rm.links | length > 0)
+             or (_det_plan.bk_rm.dirs | length > 0) }}
 
 # --- Take detection out (-e detection_remove=true) --------------------------------
 
@@ -445,19 +636,30 @@
         ansible_ssh_args: -o AutosecProbe=task-var
         ansible_become: false
 
+    # Everything of detection goes, the break-in part included: its files
+    # are in _det_order, its unit in _det_run, its folder in _det_dirs. The
+    # break-in watcher is stopped only where something of it is there.
     - name: "Detection preflight: what a removal takes out"
       ansible.builtin.set_fact:
         _det_plan:
-          rm_files: >-
-            {{ _det_order | select('in', _det_now | dict2items | selectattr('value.type', 'equalto', 'file') | map(attribute='key') | list) | list }}
-          rm_links: >-
-            {{ _det_run | map(attribute='unit') | select('in', _det_now | dict2items | selectattr('value.type', 'equalto', 'link')
-                                                           | map(attribute='key') | list) | list }}
+          rm_files: "{{ _det_order | select('in', _det_there_files) | list }}"
+          rm_links: "{{ _det_run | map(attribute='unit') | select('in', _det_there_links) | list }}"
           rm_dirs: >-
-            {{ _det_dirs | map(attribute='path') | select('in', _det_now | dict2items | selectattr('value.type', 'equalto', 'dir')
-                                                           | map(attribute='key') | list) | list }}
+            {{ ((_det_dirs | map(attribute='path') | list) + [_det_logins]) | select('in', _det_there_dirs) | list }}
+          rm_stop: >-
+            {%- set out = [] -%}
+            {%- for r in _det_run -%}
+            {%- if r.unit not in _det_breakin_units or _det_unit_file[r.unit] in _det_there_files or r.unit in _det_there_links -%}
+            {%- set _ = out.append(r.unit) -%}
+            {%- endif -%}
+            {%- endfor -%}
+            {{ out }}
           pam: "{{ _det_pam_change | bool }}"
           now: "{{ _det_now }}"
+      vars:
+        _det_there_files: "{{ _det_now | dict2items | selectattr('value.type', 'equalto', 'file') | map(attribute='key') | list }}"
+        _det_there_links: "{{ _det_now | dict2items | selectattr('value.type', 'equalto', 'link') | map(attribute='key') | list }}"
+        _det_there_dirs: "{{ _det_now | dict2items | selectattr('value.type', 'equalto', 'dir') | map(attribute='key') | list }}"
 
     - name: "Detection preflight: is there anything to take out?"
       ansible.builtin.set_fact:
@@ -511,7 +713,20 @@
     - _det_test_forced | bool
     - (_det_now.detect.own | default(false)) and (_det_now.conf.own | default(false))
   ansible.builtin.set_fact:
-    _det_plan: {write: [], dirs: [], links: [], reload: false, units: {}, pam: false, test: true, fresh: false, names: [], now: "{{ _det_now }}"}
+    _det_plan:
+      write: []
+      dirs: []
+      links: []
+      reload: false
+      units: {}
+      pam: false
+      test: true
+      fresh: false
+      names: []
+      breakin: false
+      bk_fresh: false
+      bk_rm: {files: [], links: [], dirs: [], stop: []}
+      now: "{{ _det_now }}"
     _det_apply: true
 
 # --- Notes, the plan and the report line ---------------------------------------------
@@ -550,8 +765,23 @@
       {%- if _det_status.test_mode | default(false) | bool -%}
       {%- set _ = out.append('TEST MODE: messages go to a sink on the server itself, not to Telegram') -%}
       {%- endif -%}
+      {%- if (_det_bk_status.verdict | default('')) == 'dead' -%}
+      {%- set _ = out.append('[W08-2] ' ~ _det_bk_status.line ~ ". Break-in alerts may not reach you. On the server: sudo auto-sec-breakin status") -%}
+      {%- elif (_det_bk_status.line | default('')) | length > 0 -%}
+      {%- set _ = out.append(_det_bk_status.line) -%}
+      {%- endif -%}
+      {%- if _det_bk_status.test_mode | default(false) | bool -%}
+      {%- set _ = out.append("TEST MODE: `auto-sec-breakin arm` can end the learning time on this server (auto_sec's own tests only)") -%}
+      {%- endif -%}
+      {%- if _det_bk_quiet | default([]) | length > 0 -%}
+      {%- set _ = out.append("[N08-11] watched places changed while auto_sec itself was at work (a run, a quiet login, or the first 15 minutes after the watcher was installed). No alert went out for them at that moment; one message lists them afterwards. The last " ~ (_det_bk_quiet | length) ~ ":") -%}
+      {%- for q in _det_bk_quiet -%}
+      {%- set _ = out.append('- ' ~ q) -%}
+      {%- endfor -%}
+      {%- endif -%}
       {%- if _det_want == 'nothing' and (_det_installed | bool) -%}
-      {%- set _ = out.append("[N08-1] login alerts of an earlier run stay on this server and keep working (detection_enabled: false removes nothing). To take them out, run once with -e detection_remove=true: the plan then lists every file and the PAM line that go.") -%}
+      {%- set _ = out.append("[N08-1] login alerts of an earlier run stay on this server and keep working (detection_enabled: false removes nothing). To take them out, run once with -e detection_remove=true: the plan then lists every file and the PAM line that go."
+                             ~ (" The break-in watcher of an earlier run stays and keeps working too, and goes with them." if (_det_breakin_there | bool) else "")) -%}
       {%- endif -%}
       {%- if _det_want == 'install' -%}
       {%- if not (_det_hook_wanted | bool) and not (_det_hook_there | default(false) | bool) -%}
@@ -576,6 +806,11 @@
       {%- if (_ssh_local_mode | default(false) | bool) and (_det_plan.pam | default(false) | bool) -%}
       {%- set _ = out.append("[N08-8] local mode: the login test after the PAM change is `su` on the server itself, not a new SSH login from your computer.") -%}
       {%- endif -%}
+      {%- if _det_breakin_wanted | bool -%}
+      {%- set _ = out.append("[N08-9] break-in alerts only tell you. They stop no program and block nothing. They notice a break-in after its first command, not before, and whoever is root on the server can switch them off.") -%}
+      {%- elif (_det_breakin_there | bool) and not (_det_breakin_remove | bool) -%}
+      {%- set _ = out.append("[N08-10] detection_breakin is false, but the break-in watcher of an earlier run is on this server. It stays, keeps working and is kept up to date (false removes nothing). To take it out, run once with -e detection_breakin_remove=true: the plan then lists every file that goes.") -%}
+      {%- endif -%}
       {%- endif -%}
       {{ out }}
 
@@ -588,6 +823,12 @@
   ansible.builtin.set_fact:
     _plan_08: >-
       {%- set out = [] -%}
+      {%- set bk = _det_plan.bk_rm -%}
+      {%- if ((bk.files | length > 0) or (bk.links | length > 0))
+            and (_det_now.detect.own | default(false)) and (_det_now.conf.own | default(false)) -%}
+      {%- set _ = out.append({'role': '08', 'part': 'removal', 'do': 'network-call',
+                              'what': 'one last message, from the server to api.telegram.org: break-in alerts are being taken out (login alerts stay)', 'note': ''}) -%}
+      {%- endif -%}
       {%- if _det_plan.dirs | length > 0 -%}
       {%- set _ = out.append({'role': '08', 'part': 'detection', 'do': 'write', 'what': 'folders, root only (0700): ' ~ (_det_plan.dirs | join(', ')), 'note': ''}) -%}
       {%- endif -%}
@@ -598,7 +839,14 @@
                      ~ '; quiet SSH keys: ' ~ ((_det_quiet_labels | join(', ')) or 'none')
                      ~ '; daily message at ' ~ detection_heartbeat_time ~ ' server time; '
                      ~ ('login hook and journal reader' if (_det_hook_on | bool) else 'journal reader only')
+                     ~ '; break-in alerts: ' ~ ('on' if (_det_plan.breakin | bool) else 'off')
                      ~ ('; TEST MODE: messages go to ' ~ _det_ci_api if (_det_ci_api | length > 0) else '') -%}
+      {%- elif n == 'breakin_conf' -%}
+      {%- set what = what ~ ' (0600): learning time ' ~ (_det_breakin_days | int) ~ (' day' if (_det_breakin_days | int) == 1 else ' days')
+                     ~ '; commands in messages: ' ~ ('shown with passwords hidden' if (_det_breakin_commands | bool) else 'program paths only')
+                     ~ '; a message when a login looks around: ' ~ ('yes' if (_det_breakin_recon | bool) else 'no')
+                     ~ '; services left out: ' ~ ((_det_breakin_ignore | join(', ')) or 'none')
+                     ~ ('; TEST MODE: the command auto-sec-breakin arm can end the learning time' if (_det_ci_api | length > 0) else '') -%}
       {%- elif n == 'alive_timer' -%}
       {%- set what = what ~ ': daily at ' ~ detection_heartbeat_time ~ ' server time' -%}
       {%- endif -%}
@@ -635,6 +883,37 @@
       {%- set _ = out.append({'role': '08', 'part': 'detection', 'do': 'network-call',
                               'what': 'from now on, from the server to api.telegram.org: a message at every login that is not quiet, one a day at '
                                       ~ detection_heartbeat_time ~ ', and one when detection stops or has a problem', 'note': ''}) -%}
+      {%- endif -%}
+      {%- if _det_plan.bk_fresh | bool -%}
+      {%- set _ = out.append({'role': '08', 'part': 'detection', 'do': 'network-call',
+                              'what': 'from now on, from the server to api.telegram.org: a message when a service runs a program from /tmp or from memory, '
+                                      ~ 'when a network service starts a command line or a download tool or looks around, '
+                                      ~ 'when something changes in the places intruders use to come back, '
+                                      ~ ('when a login looks around, ' if (_det_breakin_recon | bool) else '')
+                                      ~ 'and, after ' ~ (_det_breakin_days | int) ~ (' day' if (_det_breakin_days | int) == 1 else ' days')
+                                      ~ ' of learning, when a service starts a program it never started before', 'note': ''}) -%}
+      {%- endif -%}
+      {%- if (bk.files | length > 0) or (bk.links | length > 0) or (bk.dirs | length > 0) -%}
+      {%- for u in bk.stop -%}
+      {%- set _ = out.append({'role': '08', 'part': 'removal', 'do': 'stop', 'what': u, 'note': ''}) -%}
+      {%- endfor -%}
+      {%- for u in bk.links -%}
+      {%- set _ = out.append({'role': '08', 'part': 'removal', 'do': 'remove',
+                              'what': _det_unit_dir ~ '/' ~ (_det_run | selectattr('unit', 'equalto', u) | map(attribute='wants') | first) ~ '/' ~ u ~ ' (a link)', 'note': ''}) -%}
+      {%- endfor -%}
+      {%- for n in bk.files -%}
+      {%- set _ = out.append({'role': '08', 'part': 'removal', 'do': 'remove', 'what': _det_targets[n].dest, 'note': ''}) -%}
+      {%- endfor -%}
+      {%- if bk.dirs | length > 0 -%}
+      {%- set _ = out.append({'role': '08', 'part': 'removal', 'do': 'remove',
+                              'what': ((["the break-in watcher's own files in " ~ _det_breakin_state] if _det_breakin_state in bk.dirs else [])
+                                       + (["the sender's notes about each login in " ~ _det_logins] if _det_logins in bk.dirs else [])) | join(' and ')
+                                      ~ ', then the folders that are empty: ' ~ (bk.dirs | join(', ')),
+                              'note': "a file that is not auto_sec's stays, and so does its folder"}) -%}
+      {%- endif -%}
+      {%- if bk.stop | length > 0 -%}
+      {%- set _ = out.append({'role': '08', 'part': 'removal', 'do': 'daemon-reload', 'what': "systemd (the break-in watcher's unit is gone)", 'note': ''}) -%}
+      {%- endif -%}
       {%- endif -%}
       {%- if _det_plan.test | bool -%}
       {%- set _ = out.append({'role': '08', 'part': 'detection', 'do': 'network-call',
@@ -680,19 +959,13 @@
       {%- set _ = out.append({'role': '08', 'part': 'removal', 'do': 'remove', 'what': _det_targets[n].dest, 'note': ''}) -%}
       {%- endfor -%}
       {%- if _det_plan.rm_dirs | length > 0 -%}
+      {%- set kept = [_det_queue, _det_state] + ([_det_logins, _det_breakin_state] | select('in', _det_plan.rm_dirs) | list) -%}
       {%- set _ = out.append({'role': '08', 'part': 'removal', 'do': 'remove',
-                              'what': "auto_sec's own files in " ~ _det_queue ~ ' and ' ~ _det_state ~ ', then the folders that are empty: ' ~ (_det_plan.rm_dirs | join(', ')),
+                              'what': "auto_sec's own files in " ~ (kept[:-1] | join(', ')) ~ ' and ' ~ kept[-1] ~ ', then the folders that are empty: ' ~ (_det_plan.rm_dirs | join(', ')),
                               'note': "a file that is not auto_sec's stays, and so does its folder"}) -%}
       {%- endif -%}
       {%- set _ = out.append({'role': '08', 'part': 'removal', 'do': 'daemon-reload', 'what': 'systemd (the detection units are gone)', 'note': ''}) -%}
       {{ out }}
-  vars:
-    _det_unit_file:
-      auto-sec-alert.service: sender
-      auto-sec-login-watch.service: watch
-      auto-sec-alert.path: path
-      auto-sec-alive.timer: alive_timer
-      auto-sec-check.timer: check_timer
 
 - name: "Detection preflight: notes for the plan, and the report line"
   ansible.builtin.set_fact:
@@ -701,7 +974,19 @@
          + ((["removal: nothing of auto_sec's detection is on this server"])
             if (_det_want == 'remove' and (_det_role_runs | bool) and not (_det_do_remove | bool)) else [])
          + ((['a test message was asked for (-e detection_test_alert=true), but login alerts are not installed on this server'])
-            if (_det_want == 'nothing' and (_det_test_forced | bool) and (_det_role_runs | bool) and not (_det_apply | bool)) else []) }}
+            if (_det_want == 'nothing' and (_det_test_forced | bool) and (_det_role_runs | bool) and not (_det_apply | bool)) else [])
+         + ((["removal: nothing of auto_sec's break-in alerts is on this server"])
+            if (_det_want == 'install' and (_det_breakin_remove | bool) and (_det_role_runs | bool) and not (_det_bk_removing | bool)) else []) }}
+    # The break-in line of the report, like the login alerts' line below.
+    _det_bk_report: >-
+      {%- if not (_det_role_runs | bool) -%}not checked in this run (role 08 is not selected by --tags)
+      {%- elif _det_want == 'remove' and (_det_do_remove | bool) and (_det_bk_there_any | bool) -%}being taken out by this run (-e detection_remove=true)
+      {%- elif _det_bk_removing | bool -%}being taken out by this run (-e detection_breakin_remove=true)
+      {%- elif (_det_bk_status.verdict | default('')) in ['on', 'dead'] -%}{{ _det_bk_status.line }}{{ '; detection_breakin is false, and that removes nothing' if not (_det_breakin_wanted | bool) else '' }}
+      {%- elif _det_bk_there_any | bool -%}files of auto_sec's break-in alerts are on the server, but their status could not be read
+      {%- elif _det_want == 'install' and (_det_breakin_wanted | bool) -%}not installed yet: this run installs them
+      {%- else -%}off (detection_breakin: false): no break-in alerts from auto_sec on this server
+      {%- endif -%}
     _det_report: >-
       {%- if not (_det_role_runs | bool) -%}not checked in this run (role 08 is not selected by --tags)
       {%- elif _det_want == 'remove' and (_det_do_remove | bool) -%}being taken out by this run (-e detection_remove=true)
@@ -710,6 +995,18 @@
       {%- elif _det_want == 'install' -%}not installed yet: this run installs it
       {%- else -%}off (detection_enabled: false): no login alerts from auto_sec on this server
       {%- endif -%}
+  vars:
+    # This run takes the break-in part out (-e detection_breakin_remove=true).
+    _det_bk_removing: >-
+      {%- set bk = (_det_plan.bk_rm | default({})) if _det_want == 'install' else {} -%}
+      {{ (bk.files | default([]) | length > 0) or (bk.links | default([]) | length > 0) or (bk.dirs | default([]) | length > 0) }}
+    # A file of the break-in part is on the server.
+    _det_bk_there_any: >-
+      {%- set ns = namespace(any=false) -%}
+      {%- for n in _det_breakin_only -%}
+      {%- if (((_det_now | default({}))[n] | default({})).type | default('absent')) == 'file' -%}{%- set ns.any = true -%}{%- endif -%}
+      {%- endfor -%}
+      {{ ns.any }}
 
 # The plan shows role 08's notes only when the tags select role 08 and it
 # has something to say there; a dead detector is said in every case.
@@ -722,6 +1019,16 @@
       [W08-2] WARNING: {{ _det_status.line }} on {{ inventory_hostname }}. Alerts may not reach you.
       On the server: sudo auto-sec-detect status
 
+# The same warning for the break-in watcher. Login alerts work without it.
+- name: "Detection preflight W08-2: the break-in watcher is DEAD"
+  when:
+    - _det_role_runs | bool
+    - (_det_bk_status.verdict | default('')) == 'dead'
+  ansible.builtin.debug:
+    msg: >-
+      [W08-2] WARNING: {{ _det_bk_status.line }} on {{ inventory_hostname }}. Break-in alerts may not
+      reach you. On the server: sudo auto-sec-breakin status
+
 - name: "Detection preflight: summary"
   when:
     - _det_role_runs | bool
@@ -732,8 +1039,15 @@
       installed_now: "{{ _det_installed }}"
       status: "{{ _det_status.line | default('not installed') }}"
       sensors: "{{ ('login hook and journal reader' if (_det_hook_on | bool) else 'journal reader only') if _det_want == 'install' else '-' }}"
+      breakin: >-
+        {{ ('detection_breakin: ' ~ ('true' if (_det_breakin_wanted | bool) else 'false')
+            ~ ('; -e detection_breakin_remove=true' if (_det_breakin_remove | bool) else '')
+            ~ ('; the watcher of an earlier run is on the server' if (_det_breakin_there | bool) else ''))
+           if _det_want == 'install' else '-' }}
+      breakin_status: "{{ _det_bk_status.line | default('not installed') }}"
       this_run: >-
         {{ ('writes ' ~ (_det_plan.write | default([]) | length) ~ ' file(s), ' ~ (_det_plan.units | default({}) | length) ~ ' unit(s) to start or restart'
-            ~ (', the PAM line' if (_det_plan.pam | default(false) | bool) else '') ~ (', a test message' if (_det_plan.test | default(false) | bool) else ''))
+            ~ (', the PAM line' if (_det_plan.pam | default(false) | bool) else '') ~ (', a test message' if (_det_plan.test | default(false) | bool) else '')
+            ~ (', takes the break-in alerts out' if ((_det_plan.bk_rm | default({})).files | default([]) | length > 0) else ''))
            if (_det_apply | bool) else ('takes detection out' if (_det_do_remove | bool) else 'no change') }}
       notes: "{{ _det_notes }}"

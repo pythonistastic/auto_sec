@@ -1,0 +1,100 @@
+---
+# roles/08-detection/tasks/breakin-remove.yml - take the break-in alerts
+# out again, and leave login alerts working.
+#
+# Only with -e detection_breakin_remove=true (and detection_breakin: false,
+# detection_enabled: true). Included by main.yml when the preflight found
+# something of the break-in part on the host and planned its removal. Not
+# in --check.
+#
+# Setting detection_breakin to false removes nothing, as everywhere in
+# auto_sec. The break-in alerts get a switch of their own for the reasons
+# the login alerts have one (remove.yml): a watcher that is half gone
+# would be called a problem by the checker for ever, and a watcher must
+# not disappear by a typo or a default. The plan lists every file, the
+# plan id and your OK work as for any change, and a last message says
+# that it happened.
+#
+# What main.yml has done before it includes this file:
+#   - the files were as the plan saw them (M08-1), and the mark that keeps
+#     "the watcher was stopped" and the checker quiet is set;
+#   - the last message "break-in alerts are being taken out" went out (the
+#     run goes on when it cannot be sent, and says so);
+#   - /etc/auto-sec/detect.conf was written again with `breakin = false`,
+#     and the sender and the journal reader were started again. From then
+#     on the sender notes no login for the watcher and does not watch it.
+# Here:
+#   Y1  stop the break-in watcher
+#   Y2  delete its boot link, its unit file, its settings and its program
+#       (each only while it carries auto_sec's header line), its own files
+#       in /var/lib/auto-sec/breakin (what it learned, what it saw in the
+#       watched places, its key) and the sender's notes about each login
+#       in /var/lib/auto-sec/detect/logins; then the two folders, when
+#       they are empty
+#   Y3  daemon-reload (the unit is gone), and what is left
+# What stays: everything of the login alerts. No PAM file is touched, so
+# there is no automatic undo and no login test here.
+
+- name: "Detection break-in removal Y1: stop the break-in watcher"
+  when: _det_plan.bk_rm.stop | length > 0
+  ansible.builtin.command:
+    argv: "{{ [_det_systemctl, 'stop'] + _det_plan.bk_rm.stop }}"
+  register: _det_bk_stop
+  changed_when: true
+  failed_when: false
+
+- name: "Detection break-in removal Y2: delete its link, its files and its folders"
+  ansible.builtin.include_tasks:
+    file: delete.yml
+  vars:
+    _det_del_units: "{{ _det_breakin_units }}"
+    _det_del_files: "{{ _det_breakin_only | reverse | list }}"
+    _det_del_dirs: "{{ [_det_logins] + _det_breakin_dirs }}"
+
+- name: "Detection break-in removal Y3: systemd forgets the unit"
+  when: _det_plan.bk_rm.stop | length > 0
+  ansible.builtin.command:
+    argv: ["{{ _det_systemctl }}", daemon-reload]
+  changed_when: true
+
+# A watcher that had failed before the removal would stay listed as failed.
+- name: "Detection break-in removal Y3: forget a failed state of the unit"
+  when: _det_plan.bk_rm.stop | length > 0
+  ansible.builtin.command:
+    argv: "{{ [_det_systemctl, 'reset-failed'] + _det_plan.bk_rm.stop }}"
+  changed_when: false
+  failed_when: false
+
+- name: "Detection break-in removal Y3: what is left"
+  ansible.builtin.include_tasks:
+    file: read.yml
+
+- name: "Detection break-in removal Y3: everything of the break-in alerts must be gone"
+  ansible.builtin.assert:
+    quiet: true
+    that: _det_bk_left | length == 0
+    fail_msg: >-
+      After the removal of the break-in alerts, these are still on {{ inventory_hostname }}: {{ _det_bk_left | join(', ') }}
+      ({{ _det_rm_out.stdout_lines | default([]) | select('match', '^left ') | map('regex_replace', '[^ -~]', '?')
+      | map('regex_replace', '[{}]', '?') | join('; ') }}). A file that is no longer auto_sec's own, or a
+      folder that holds a file that is not auto_sec's, is left alone. Look at them by hand. Login
+      alerts are not touched by this.
+  vars:
+    _det_not_gone: "{{ _det_now | dict2items | rejectattr('value.type', 'equalto', 'absent') | map(attribute='key') | list }}"
+    _det_bk_left: >-
+      {{ (_det_breakin_only | select('in', _det_not_gone) | map('extract', _det_targets) | map(attribute='dest') | list)
+         + (_det_breakin_units | select('in', _det_not_gone) | list)
+         + (([_det_logins] + _det_breakin_dirs) | select('in', _det_not_gone) | list) }}
+
+- name: "Detection break-in removal: done"
+  ansible.builtin.set_fact:
+    _det_bk_status: {}
+    _det_bk_learned: []
+    _det_bk_quiet: []
+    _det_bk_report: "taken out by this run (-e detection_breakin_remove=true)"
+
+- name: "Detection break-in removal: result"
+  ansible.builtin.debug:
+    msg: >-
+      Break-in alerts are out of {{ inventory_hostname }}. Login alerts stay and keep working; this
+      run checks them next.

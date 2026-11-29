@@ -1,22 +1,28 @@
 ---
 # roles/08-detection/tasks/main.yml - role 08's apply phase (tag: detection).
 #
-# Login alerts, only with detection_enabled: true. It follows what the
-# preflight (tasks/preflight.yml, imported by site.yml pre_tasks) planned,
-# and checks the host again before it writes (M08-1). -e detection_remove=true
-# takes everything out again (remove.yml).
+# Login alerts, only with detection_enabled: true, and break-in alerts,
+# only with detection_breakin: true as well. It follows what the preflight
+# (tasks/preflight.yml, imported by site.yml pre_tasks) planned, and
+# checks the host again before it writes (M08-1). -e detection_remove=true
+# takes everything out again (remove.yml);
+# -e detection_breakin_remove=true only the break-in part
+# (breakin-remove.yml), and login alerts stay.
 #
 #   D1  the files must be as the plan saw them (M08-1)
-#   D2  folders, the program, the settings (0600: they hold the Telegram
-#       token), the units; a daemon-reload only when a unit file that was
-#       already there changes
+#   D2  folders, the programs, the settings (0600: detect.conf holds the
+#       Telegram token), the units; a daemon-reload only when a unit file
+#       that was already there changes. A removal of the break-in part
+#       starts here with its one last message
 #   D3  the links that start the units at boot (no `systemctl enable`),
-#       then start or restart each unit the plan named
+#       then start or restart each unit the plan named; then the removal
+#       of the break-in part, when it was planned
 #   D4  the PAM change (pam.yml), under role 02's automatic undo
 #   D5  proof: the sender and the journal reader answer; the login test's
 #       own event arrived from the login hook; a test message goes out and
-#       the run prints its id (M08-5 when it cannot be sent)
-#   D6  the status line for the plan's next run and for the report
+#       the run prints its id (M08-5 when it cannot be sent); the break-in
+#       watcher answers within 30 s and still does a moment later (M08-7)
+#   D6  the status lines for the plan's next run and for the report
 # Nothing is written, started or sent in --check.
 #
 # While this run works on detection, a mark under /run/auto-sec keeps the
@@ -43,17 +49,27 @@
 
 - name: "Detection: install or change login alerts"
   when: _det_apply | default(false) | bool
+  vars:
+    # This run takes the break-in part out (-e detection_breakin_remove=true).
+    _det_bk_rm_any: >-
+      {{ ((_det_plan.bk_rm | default({})).files | default([]) | length > 0)
+         or ((_det_plan.bk_rm | default({})).links | default([]) | length > 0)
+         or ((_det_plan.bk_rm | default({})).dirs | default([]) | length > 0) }}
   block:
     # --- D1 ---------------------------------------------------------------
     - name: "Detection D1: what is there now"
       ansible.builtin.include_tasks:
         file: read.yml
 
+    # (The sender's folder of login markers is not compared: the sender
+    # makes it at the first login after break-in alerts are on.)
     - name: "Detection M08-1: the files must be as the plan saw them"
       ansible.builtin.assert:
         quiet: true
         that:
-          - _det_now == _det_plan.now
+          - >-
+            (_det_now | dict2items | rejectattr('key', 'in', _det_volatile) | sort(attribute='key') | list)
+            == (_det_plan.now | dict2items | rejectattr('key', 'in', _det_volatile) | sort(attribute='key') | list)
           - _det_elsewhere | length == 0
         fail_msg: >-
           [M08-1] A file of auto_sec's login alerts on {{ inventory_hostname }} changed during this run.
@@ -66,6 +82,9 @@
           Check mode: the real run writes {{ _det_plan.write | map('extract', _det_targets) | map(attribute='dest') | join(', ') or 'no file' }};
           starts or restarts {{ _det_plan.units | dict2items | map(attribute='key') | join(', ') or 'no unit' }}{{
           '; adds its one line to /etc/pam.d/common-session under the automatic undo' if (_det_plan.pam | bool) else '' }}{{
+          ('; takes the break-in alerts out (stops ' ~ (_det_plan.bk_rm.stop | join(', ') or 'no unit') ~ ', removes '
+           ~ ((_det_plan.bk_rm.files | map('extract', _det_targets) | map(attribute='dest') | list) + _det_plan.bk_rm.dirs) | join(', ') ~ ')')
+          if (_det_bk_rm_any | bool) else '' }}{{
           '; sends a test message' if (_det_plan.test | bool) else '' }}.
 
     # Nothing below is written, started or sent in --check: the message
@@ -75,12 +94,35 @@
       block:
         # --- D2 ---------------------------------------------------------------
         # Also for a PAM change alone: until the line is in place the
-        # checker would call the missing line a problem.
+        # checker would call the missing line a problem. And for the
+        # removal of the break-in part: its watcher is stopped on purpose.
         - name: "Detection D2: an auto_sec run is working on the detection units"
-          when: (_det_plan.units | length > 0) or (_det_plan.reload | bool) or (_det_plan.pam | bool)
+          when: (_det_plan.units | length > 0) or (_det_plan.reload | bool) or (_det_plan.pam | bool) or (_det_bk_rm_any | bool)
           ansible.builtin.command:
             argv: [sh, -c, 'umask 077; mkdir -p -- "${1%/*}" && : > "$1"', sh, "{{ _det_planned }}"]
           changed_when: false
+
+        # The removal of the break-in part says so first, before anything
+        # is stopped or changed, like the removal of everything does
+        # (remove.yml). The run goes on when it cannot be sent, and says so.
+        - name: "Detection D2: one last message about the break-in alerts"
+          when:
+            - (_det_plan.bk_rm.files | length > 0) or (_det_plan.bk_rm.links | length > 0)
+            - (_det_now.detect.own | default(false)) and (_det_now.conf.own | default(false))
+          ansible.builtin.command:
+            argv: "{{ _det_cmd + ['goodbye-breakin'] }}"
+          register: _det_bk_bye
+          changed_when: true
+          failed_when: false
+
+        - name: "Detection D2: that message could not be sent"
+          when:
+            - _det_bk_bye is not skipped
+            - (_det_bk_bye.rc | default(1)) != 0
+          ansible.builtin.debug:
+            msg: >-
+              WARNING: the message "break-in alerts are being taken out" could not be sent from
+              {{ inventory_hostname }}. The removal goes on.
 
         - name: "Detection D2: folders, root only"
           when: item.path in _det_plan.dirs
@@ -105,7 +147,16 @@
           # Renders the Telegram token: keep it out of --diff and -vvv output.
           no_log: true
 
-        - name: "Detection D2: the program, the login hook and the units"
+        - name: "Detection D2: the break-in watcher's settings (no secret in them)"
+          when: "'breakin_conf' in _det_plan.write"
+          ansible.builtin.template:
+            src: "{{ _det_targets.breakin_conf.template }}"
+            dest: "{{ _det_targets.breakin_conf.dest }}"
+            owner: "{{ _det_file_owner }}"
+            group: "{{ _det_file_group }}"
+            mode: "{{ _det_targets.breakin_conf.mode }}"
+
+        - name: "Detection D2: the programs, the login hook and the units"
           when:
             - item in _det_plan.write
             - _det_targets[item].src is defined
@@ -165,6 +216,13 @@
             label: "{{ item.unit }}: {{ _det_plan.units[item.unit] | default('as it is') }}"
           changed_when: true
 
+        # Only now: the settings say `breakin = false` and the sender was
+        # started again with them, so it writes no login marker any more.
+        - name: "Detection D3: take the break-in alerts out (-e detection_breakin_remove=true)"
+          when: _det_bk_rm_any | bool
+          ansible.builtin.include_tasks:
+            file: breakin-remove.yml
+
         # --- D4 ---------------------------------------------------------------
         - name: "Detection D4: when did the login tests start? (the server's clock)"
           ansible.builtin.command:
@@ -180,6 +238,22 @@
             _det_pam_do: enable
 
         # --- D5 ---------------------------------------------------------------
+        # First the break-in watcher, up to 30 s: once it answers, the
+        # sender's own status below has no "the watcher has not answered
+        # yet" in it. What it says is judged further down (M08-7).
+        - name: "Detection D5: the break-in watcher answers"
+          when: _det_plan.breakin | default(false) | bool
+          ansible.builtin.command:
+            argv: "{{ _det_breakin_cmd + ['status', '--json'] }}"
+          register: _det_bk_post
+          changed_when: false
+          failed_when: false
+          until: >-
+            (_det_bk_post.rc | default(1)) == 0 and (_det_bk_post.stdout | default('')) is match('^\{.*\}\s*$')
+            and ((_det_bk_post.stdout | from_json).verdict | default('')) == 'on'
+          retries: 15
+          delay: 2
+
         - name: "Detection D5: the sender and the journal reader answer"
           ansible.builtin.command:
             argv: "{{ _det_cmd + ['status', '--json'] }}"
@@ -251,6 +325,42 @@
               this id from {{ inventory_hostname }} must be in your chat now.{{ ' (TEST MODE: it went to the sink on the server, not to Telegram.)'
               if ((_det_test_run.stdout | from_json).test_mode | default(false)) else '' }}
 
+        # Asked once more, some seconds after the first answer. A watcher
+        # that ends again right after every start is "running" for an
+        # instant each time, and after a restart its old heartbeat is
+        # still fresh: one `on` could be that instant.
+        - name: "Detection D5: the break-in watcher still answers"
+          when: _det_plan.breakin | default(false) | bool
+          ansible.builtin.command:
+            argv: "{{ _det_breakin_cmd + ['status', '--json'] }}"
+          register: _det_bk_post2
+          changed_when: false
+          failed_when: false
+
+        # Login alerts are proven by now: a watcher that does not run stops
+        # the run here, and nothing of login alerts is in doubt.
+        - name: "Detection M08-7: the break-in watcher must answer as running"
+          when: _det_plan.breakin | default(false) | bool
+          ansible.builtin.assert:
+            quiet: true
+            that:
+              - _det_bk_first.verdict | default('') == 'on'
+              - _det_bk_post_j.verdict | default('') == 'on'
+            fail_msg: >-
+              [M08-7] Break-in alerts are installed on {{ inventory_hostname }}, but the watcher does not answer
+              as running: {{ _det_bk_post_j.line | default('no status') | string | regex_replace('[^ -~]', '?') | regex_replace('[{}]', '?') | truncate(300) }}.
+              Login alerts work. On the server: sudo auto-sec-breakin status;
+              journalctl -u auto-sec-breakin-watch -n 30. Run again when it is fixed. To take break-in
+              alerts out instead: detection_breakin: false and one run with -e detection_breakin_remove=true.
+          vars:
+            # the first answer (after up to 30 s), and the one a moment later
+            _det_bk_first: >-
+              {{ (_det_bk_post.stdout | from_json)
+                 if ((_det_bk_post.rc | default(1)) == 0 and (_det_bk_post.stdout | default('')) is match('^\{.*\}\s*$')) else {} }}
+            _det_bk_post_j: >-
+              {{ (_det_bk_post2.stdout | from_json)
+                 if ((_det_bk_post2.rc | default(1)) == 0 and (_det_bk_post2.stdout | default('')) is match('^\{.*\}\s*$')) else {} }}
+
         # --- D6 ---------------------------------------------------------------
         - name: "Detection D6: the status after this run"
           ansible.builtin.set_fact:
@@ -266,9 +376,26 @@
           vars:
             _det_post_j: "{{ (_det_post.stdout | from_json) if ((_det_post.stdout | default('')) is match('^\\{')) else {} }}"
 
+        - name: "Detection D6: the break-in watcher's status after this run"
+          when: _det_plan.breakin | default(false) | bool
+          ansible.builtin.set_fact:
+            _det_bk_status:
+              verdict: "{{ _det_bk_post_j.verdict if (_det_bk_post_j.verdict | default('')) in ['on', 'dead'] else 'unread' }}"
+              line: "{{ _det_bk_line }}"
+              mode: "{{ _det_bk_post_j.mode if (_det_bk_post_j.mode | default('')) in ['learning', 'armed'] else '' }}"
+              test_mode: "{{ _det_bk_post_j.test_mode | default(false) | bool }}"
+            _det_bk_report: "{{ _det_bk_line ~ ('; detection_breakin is false, and that removes nothing' if not (_det_breakin_wanted | bool) else '') }}"
+          vars:
+            _det_bk_post_j: >-
+              {{ (_det_bk_post2.stdout | from_json)
+                 if ((_det_bk_post2.rc | default(1)) == 0 and (_det_bk_post2.stdout | default('')) is match('^\{.*\}\s*$')) else {} }}
+            _det_bk_line: >-
+              {{ _det_bk_post_j.line | default('break-in alerts: installed in this run') | string
+                 | regex_replace('[^ -~]', '?') | regex_replace('[{}]', '?') | truncate(300) }}
+
         - name: "Detection D6: result"
           ansible.builtin.debug:
-            msg: "{{ _det_status.line }}"
+            msg: "{{ _det_status.line }}{{ ('; ' ~ _det_bk_status.line) if (_det_plan.breakin | default(false) | bool) else '' }}"
 
   # The mark counts for 15 minutes from its file time. A unit that this run
   # restarted says "stopped" through a unit of its own, a moment later:

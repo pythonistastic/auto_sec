@@ -12,6 +12,9 @@ quiet_ssh_keys = {{ _det_quiet_fps | join(' ') }}
 alive_time = {{ detection_heartbeat_time }}
 # false: journal reader only, no login hook in PAM.
 login_hook = {{ 'true' if (_det_hook_on | bool) else 'false' }}
+# true: the break-in watcher is installed too. The sender then notes for
+# it how each login was judged, and the checker watches it as well.
+breakin = {{ 'true' if (_det_breakin_on | default(false) | bool) else 'false' }}
 {% if _det_ci_api | default('') | length > 0 %}
 # auto_sec's own CI only: messages go to a sink on this machine.
 api_base = {{ _det_ci_api }}

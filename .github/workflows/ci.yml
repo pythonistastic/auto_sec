@@ -184,11 +184,14 @@ jobs:
       # Roles 03 and 08 run these programs on the managed host with its
       # python3: Ubuntu 22.04 has Python 3.10, so newer syntax must not
       # creep in. (auto-sec-detect is role 08's login alerts, auto-sec-pam-check
-      # its trial of the PAM change.)
+      # its trial of the PAM change, auto-sec-breakin the watcher of its
+      # break-in alerts. The web app with a hole of the break-in live test
+      # runs on the runner's own python3, which is 3.10 on Ubuntu 22.04 too.)
       - name: Compile-check the programs of roles 03 and 08 (Python 3.10 syntax)
         run: |
           for f in roles/03-firewall/files/auto-sec-f2b-check roles/03-firewall/files/auto-sec-ufw-turnon \
-                   roles/08-detection/files/auto-sec-detect roles/08-detection/files/auto-sec-pam-check; do
+                   roles/08-detection/files/auto-sec-detect roles/08-detection/files/auto-sec-pam-check \
+                   roles/08-detection/files/auto-sec-breakin tests/detection/live/holed_webapp.py; do
             python - "$f" <<'PY'
           import ast
           import sys
@@ -811,9 +814,18 @@ jobs:
   # ansible-core and on 2.16, with the real undo guard script and a real
   # sender. The real Telegram is never called. A SKIP line fails the job.
   # It took 25 to 37 minutes on a runner (0.7).
+  # 0.8 adds the break-in alerts, in the same run (run.sh without --only
+  # runs every part): the watcher (auto-sec-breakin) without a kernel, on
+  # made-up bytes of its two kernel sources and on lab trees (part b), the
+  # rule that hides passwords in the commands a message shows (part c),
+  # and the role's new task files (part a). Parts b and c take seconds.
+  # Part a now has 147 ansible-playbook runs for each ansible-core version
+  # (91 in 0.7): about 26 minutes per version on a developer machine, not
+  # measured on a runner yet. Both versions run in this one job, so the
+  # limit went from 60 to 90 minutes.
   detection-semantics:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -886,4 +898,53 @@ jobs:
         with:
           name: detection-live-${{ matrix.os }}-${{ strategy.job-index }}
           path: ${{ runner.temp }}/detection-live/logs
+          if-no-files-found: ignore
+
+  # --- 0.8.0 -------------------------------------------------------------------
+
+  # Role 08's break-in alerts for real on the runner itself (root@127.0.0.1,
+  # site.yml --tags detection), every message to a fake Telegram on the
+  # runner: the way up from v0.7.0 (the tag's own install, then the plan
+  # of 0.8); the watcher as a locked-down service; a web app with a hole
+  # on purpose (tests/detection/live/holed_webapp.py: 127.0.0.1 only, and
+  # it starts nowhere but on a GitHub-hosted runner) that starts a command
+  # line, a download tool, programs from /tmp and from memory; a made-up
+  # password that must be in no message and no file; the same web app as
+  # a second service (a start that fails and then a shell in the same
+  # process; a helper that starts curl a minute after its request); the
+  # learning time and its end, and a unit's own start command; the places
+  # intruders use to come back, also during a quiet login; a login that
+  # looks around; a killed and a stopped watcher; both removals. Before
+  # the removals it prints one line of numbers, not a check: what the
+  # watcher costs for 2000 short programs. Part u needs the tag v0.7.0
+  # (fetch-depth: 0). Planned for about 16 minutes on a runner (it has not
+  # run on one yet).
+  breakin-live:
+    name: breakin-live (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ansible-core and the pinned collections
+        run: |
+          pip install ansible-core
+          ansible --version
+          for i in 1 2 3; do ansible-galaxy collection install -r requirements.yml && break; [ "$i" = 3 ] && exit 1; sleep 15; done
+      - name: Live break-in alert tests against this runner
+        run: bash tests/detection/live/breakin.sh
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: breakin-live-${{ matrix.os }}
+          path: ${{ runner.temp }}/breakin-live/logs
           if-no-files-found: ignore

@@ -8,19 +8,22 @@ or broaden OS support are welcome.
 
 - **Detection ideas.** The 0.1–0.5 detectors did not work as documented
   ([#18](https://github.com/pythonistastic/auto_sec/issues/18)). 0.7's
-  login alerts (role 08) are the first part of a rewrite. Ideas, test
-  cases and evasion notes for the next parts are welcome as issues: what
-  an intruder runs after a login, outbound-connection anomalies,
-  `/etc/ld.so.preload` tampering, SUID-binary changes,
-  cron/systemd-timer persistence.
+  login alerts and 0.8's break-in alerts (role 08) are the first two
+  parts of a rewrite. Ideas, test cases and evasion notes are welcome as
+  issues: a way around the break-in watcher (the README lists the ways
+  that stay open), a place intruders use to come back that is not on
+  its list, a kind of command whose message shows a secret (report the
+  kind of command, not the secret), outbound-connection anomalies,
+  SUID-binary changes.
 - **Real log lines.** The journal reader matches the lines `sshd`,
   `login`, `su`, `sudo` and Webmin write. Many of its test lines were
   built from each release's format strings, not captured
   (`tests/detection/semantics/fixtures/journal-lines.txt` says which). A
   captured line from Debian 12 or 13, Ubuntu 26.04 or Webmin, with the
   account and address replaced, helps.
-- **Run a live job.** The live job of login alerts (`detection-live`) is
-  new. A run on a fork, with its logs, helps a lot.
+- **Run a live job.** The live jobs of role 08 (`detection-live` for
+  login alerts, `breakin-live` for break-in alerts) are new. A run on a
+  fork, with its logs, helps a lot.
 - **Distro support.** Currently targets Ubuntu 22.04/24.04. Debian 12
   and 13 are tested in CI only. RHEL/Alma/Rocky ports (dnf, firewalld
   instead of ufw, SELinux) are welcome as parallel task files.
@@ -86,10 +89,14 @@ or broaden OS support are welcome.
   mode and with a login test. Never use `--force`, never add a line
   that can fail or delay a login (`required`, no time limit), and never
   let the login hook start another program or wait for anything.
-- **Login alerts only tell.** Nothing in role 08 ends a session, bans an
-  address or locks an account. No message holds a secret or a command's
-  arguments. The tests never call the real Telegram: they use
-  `tests/detection/fake_telegram.py` on 127.0.0.1.
+- **Login alerts and break-in alerts only tell.** Nothing in role 08
+  ends a session, stops a program, bans an address or locks an account.
+  A login alert holds no command's arguments. A break-in alert shows a
+  command only after the hiding rule (`show()` in `auto-sec-breakin`),
+  which hides whatever it is not sure of: a change there needs a case
+  in `test_show.py`, and a new limit must be written into the program's
+  docstring and the README. The tests never call the real Telegram:
+  they use `tests/detection/fake_telegram.py` on 127.0.0.1.
 - **Public variables live in `group_vars/all.yml`.** Roles 00-plan, 01,
   03, 08 and 11 keep the same values in their `defaults/main.yml`, so
   their tests run without group_vars. CI fails when the two differ.
@@ -225,10 +232,10 @@ packages.
 longer installs. It stays as a starting point for the next parts of the
 rewrite.
 
-### The login alert tests
+### The login alert and break-in alert tests
 
 - **Lab** (`tests/detection/semantics/`, CI job `detection-semantics`).
-  No root, nothing installed, never the real Telegram. Four parts:
+  No root, nothing installed, never the real Telegram. Six parts:
   - `h`, the login hook (`test_hook.py`): the event file it writes; exit
     0 at once when the queue is missing, read-only or full; quotes and
     newlines in PAM's values; no other program is run.
@@ -241,27 +248,41 @@ rewrite.
     byte.
   - `u`, `auto-sec-detect` (`test_detect.py`): the journal reader on
     the lines in `fixtures/journal-lines.txt`, the sender against the
-    fake Telegram, the quiet rules, retries, bursts, the checker.
+    fake Telegram, the quiet rules, retries, bursts, the checker, and
+    the notices of the break-in watcher.
+  - `b`, the break-in watcher (`test_breakin.py`): `auto-sec-breakin`
+    without a kernel, on made-up bytes of its two kernel sources and on
+    lab trees: the dangerous signs, the learning time, the watched
+    places, a login that looks around.
+  - `c`, the rule that hides passwords (`test_show.py`): commands
+    people really type with secrets of many shapes, made-up passwords
+    in many places, and intruder commands that must stay readable.
   - `a`, role 08's task files (`test_role.py`, `lab.yml`) on each
     `--ansible`: refusals, the plan, an install into a lab tree with a
     real sender, the PAM change with the release's real pam-auth-update
-    under a copy of the real guard script, the undo, removal.
-- **Live** (`tests/detection/live/`, CI job `detection-live`). The real
+    under a copy of the real guard script, the undo, removal; and the
+    same for break-in alerts (the kernel probe is a stand-in there, and
+    the installed `auto-sec-breakin` answers `status` and `learned`).
+- **Live** (`tests/detection/live/`). GitHub runners only: the real
   role on GitHub's Ubuntu 22.04 and 24.04 VMs, with a fake Telegram on
-  the runner: real logins (keys, passwords, `su`, `sudo -i`, a console
-  login on a new terminal), a hook that hangs, a stopped sender, an
-  injected failure, removal. GitHub runners only.
+  the runner.
+  - CI job `detection-live` (`run.sh`): real logins (keys, passwords,
+    `su`, `sudo -i`, a console login on a new terminal), a hook that
+    hangs, a stopped sender, an injected failure, removal.
+  - CI job `breakin-live` (`breakin.sh`, `holed_webapp.py`): the real
+    watcher on a real kernel, and a test web app with a hole in it that
+    runs an intruder's commands.
 
 ```bash
 bash tests/detection/semantics/run.sh --ansible "$(command -v ansible-playbook)"
-bash tests/detection/semantics/run.sh --only "h u"     # the quick parts, about a minute
+bash tests/detection/semantics/run.sh --only "h u b c"  # the quick parts, a few minutes
 ```
 
 It downloads pinned `libpam-runtime` and `libpam-modules` packages
 (SHA256-checked) and unpacks them with `dpkg-deb`. It needs `perl` with
 debconf's module (every Debian and Ubuntu has it) and `python3`. WSL
-(Ubuntu 24.04) works. The whole suite takes about 15 minutes per
-ansible-core there.
+(Ubuntu 24.04) works. Part `a` takes most of the time: about 25
+minutes per ansible-core there.
 
 To add a log line for the journal reader, add one JSON line to
 `fixtures/journal-lines.txt` with what the reader must take from it

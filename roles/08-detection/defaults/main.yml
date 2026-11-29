@@ -2,11 +2,13 @@
 # Role 08 (detection) defaults.
 #
 # Login alerts: a Telegram message for every login that is not on your
-# quiet list, through any door: the console, SSH, su, sudo and Webmin. The
-# public settings are documented in group_vars/all.yml, which site.yml
-# reads and which beats these defaults. The same values stay here so that
-# the role behaves the same in a playbook without group_vars
-# (tests/detection). CI checks that both files hold the same values.
+# quiet list, through any door: the console, SSH, su, sudo and Webmin.
+# Break-in alerts (0.8, further down): a message when the server itself
+# does what it never does. The public settings are documented in
+# group_vars/all.yml, which site.yml reads and which beats these defaults.
+# The same values stay here so that the role behaves the same in a
+# playbook without group_vars (tests/detection). CI checks that both files
+# hold the same values.
 #
 # Off on every server, existing or new. Nothing is installed or changed
 # until you set detection_enabled: true.
@@ -51,6 +53,38 @@ detection_revert_seconds: 300
 # every file of auto_sec's own. The plan lists each one first.
 detection_remove: false
 
+# Break-in alerts (0.8). Off on every server. true: one more root service
+# (the break-in watcher) is installed. It tells you on Telegram when a
+# service starts a program it never started before, when something changes
+# in the places intruders use to come back, and when a login looks around.
+# It only tells you; it stops no program. Needs detection_enabled: true
+# (R08-9): the messages go out through the sender of the login alerts.
+detection_breakin: false
+
+# Days the watcher learns which service starts which program (1-30).
+# During these days a new program of a service sends no message. Dangerous
+# signs send one from the first minute.
+detection_breakin_learning_days: 7
+
+# true: a message shows the command that was run, with every word hidden
+# that could be a password. false: only the program's path.
+detection_breakin_commands: true
+
+# false: no message when a login looks around.
+detection_breakin_recon: true
+
+# Services the watcher leaves out when it looks at the programs services
+# start: unit names, * and ? allowed (quote those). For a service that
+# runs scripts from /tmp all day, like a CI runner.
+#   - backup-job.service
+#   - "my-*.service"
+detection_breakin_ignore_units: []
+
+# One-off switch: pass with -e on one run, never in host_vars, and only
+# with detection_breakin: false. Takes the break-in alerts out again and
+# leaves login alerts working. The plan lists each file first.
+detection_breakin_remove: false
+
 # --- Role-internal constants. These are not settings: do not override. ---
 
 # Line 1 of every file role 08 writes (line 2 of the two scripts, after
@@ -72,6 +106,14 @@ _det_unit_dir: /etc/systemd/system
 _det_profile_name: auto-sec-login-alert
 _det_profile: /usr/share/pam-configs/auto-sec-login-alert
 _det_python: /usr/bin/python3
+# Break-in alerts (0.8): the watcher, its settings (no secret in them) and
+# its own folder. The sender keeps one small file per login for the
+# watcher in a folder of its own: it makes that folder itself, and only
+# with break-in alerts on.
+_det_breakin_bin: /usr/local/sbin/auto-sec-breakin
+_det_breakin_conf: "{{ _det_conf_dir }}/breakin.conf"
+_det_breakin_state: /var/lib/auto-sec/breakin
+_det_logins: "{{ _det_state }}/logins"
 
 # The files, by a short name: where each one goes, where it comes from
 # (files/ or templates/), its mode, and which header line proves it is
@@ -79,7 +121,9 @@ _det_python: /usr/bin/python3
 _det_targets:
   detect: {dest: "{{ _det_bin }}", src: auto-sec-detect, mode: "0700", header: 2}
   hook: {dest: "{{ _det_hook }}", src: auto-sec-login-hook, mode: "0700", header: 2}
+  breakin: {dest: "{{ _det_breakin_bin }}", src: auto-sec-breakin, mode: "0700", header: 2}
   conf: {dest: "{{ _det_conf }}", template: detect.conf.j2, mode: "0600", header: 1}
+  breakin_conf: {dest: "{{ _det_breakin_conf }}", template: breakin.conf.j2, mode: "0600", header: 1}
   watch: {dest: "{{ _det_unit_dir }}/auto-sec-login-watch.service", src: auto-sec-login-watch.service, mode: "0644", header: 1}
   sender: {dest: "{{ _det_unit_dir }}/auto-sec-alert.service", src: auto-sec-alert.service, mode: "0644", header: 1}
   path: {dest: "{{ _det_unit_dir }}/auto-sec-alert.path", src: auto-sec-alert.path, mode: "0644", header: 1}
@@ -88,13 +132,22 @@ _det_targets:
   check_timer: {dest: "{{ _det_unit_dir }}/auto-sec-check.timer", src: auto-sec-check.timer, mode: "0644", header: 1}
   check: {dest: "{{ _det_unit_dir }}/auto-sec-check.service", src: auto-sec-check.service, mode: "0644", header: 1}
   notify: {dest: "{{ _det_unit_dir }}/auto-sec-notify@.service", src: auto-sec-notify@.service, mode: "0644", header: 1}
+  breakin_watch: {dest: "{{ _det_unit_dir }}/auto-sec-breakin-watch.service", src: auto-sec-breakin-watch.service, mode: "0644", header: 1}
 # In journal-reader-only mode the hook is not installed.
 _det_hook_only: [hook]
+# The break-in part: its three files, its folder and its unit. Installed
+# only with break-in alerts on, the way the hook is left out above.
+_det_breakin_only: [breakin, breakin_conf, breakin_watch]
+_det_breakin_dirs: ["{{ _det_breakin_state }}"]
+_det_breakin_units: [auto-sec-breakin-watch.service]
 # Written in this order; the units come last.
-_det_order: [detect, hook, conf, watch, sender, path, alive_timer, alive, check_timer, check, notify]
-_det_unit_names: [watch, sender, path, alive_timer, alive, check_timer, check, notify]
-# What is installed in this run: without the hook in journal-reader-only mode.
-_det_names: "{{ _det_order | reject('in', ([] if (_det_hook_on | default(true) | bool) else _det_hook_only)) | list }}"
+_det_order: [detect, hook, breakin, conf, breakin_conf, watch, sender, path, alive_timer, alive, check_timer, check, notify, breakin_watch]
+_det_unit_names: [watch, sender, path, alive_timer, alive, check_timer, check, notify, breakin_watch]
+# What is installed in this run: without the hook in journal-reader-only
+# mode, and without the break-in part unless break-in alerts are on.
+_det_names: >-
+  {{ _det_order | reject('in', ([] if (_det_hook_on | default(true) | bool) else _det_hook_only)
+                               + ([] if (_det_breakin_on | default(false) | bool) else _det_breakin_only)) | list }}
 
 # The folders role 08 makes (root only).
 _det_dirs:
@@ -102,6 +155,10 @@ _det_dirs:
   - {path: "{{ _det_spool }}", mode: "0700"}
   - {path: "{{ _det_queue }}", mode: "0700"}
   - {path: "{{ _det_state }}", mode: "0700"}
+  - {path: "{{ _det_breakin_state }}", mode: "0700"}
+# The folders of this run: the break-in watcher's only with break-in alerts on.
+_det_dirs_now: >-
+  {{ _det_dirs | rejectattr('path', 'in', ([] if (_det_breakin_on | default(false) | bool) else _det_breakin_dirs)) | list }}
 
 # The units that stay up, in the order they are started, and the link that
 # starts each one at boot (a link, not `systemctl enable`: that reloads
@@ -112,6 +169,18 @@ _det_run:
   - {unit: auto-sec-alert.path, wants: paths.target.wants, what: "wakes the sender when an event waits"}
   - {unit: auto-sec-alive.timer, wants: timers.target.wants, what: "the daily message"}
   - {unit: auto-sec-check.timer, wants: timers.target.wants, what: "the checker, every 5 minutes"}
+  - {unit: auto-sec-breakin-watch.service, wants: multi-user.target.wants, what: "the break-in watcher"}
+# The units of this run: the break-in watcher only with break-in alerts on.
+_det_run_now: >-
+  {{ _det_run | rejectattr('unit', 'in', ([] if (_det_breakin_on | default(false) | bool) else _det_breakin_units)) | list }}
+# The unit file of each of those units (by short name of the file).
+_det_unit_file:
+  auto-sec-alert.service: sender
+  auto-sec-login-watch.service: watch
+  auto-sec-alert.path: path
+  auto-sec-alive.timer: alive_timer
+  auto-sec-check.timer: check_timer
+  auto-sec-breakin-watch.service: breakin_watch
 # Which units to start again when a file changed (by short name of the file).
 _det_restart_for:
   detect: [auto-sec-alert.service, auto-sec-login-watch.service]
@@ -121,6 +190,59 @@ _det_restart_for:
   path: [auto-sec-alert.path]
   alive_timer: [auto-sec-alive.timer]
   check_timer: [auto-sec-check.timer]
+  breakin: [auto-sec-breakin-watch.service]
+  breakin_conf: [auto-sec-breakin-watch.service]
+  breakin_watch: [auto-sec-breakin-watch.service]
+
+# What the programs keep in their folders. A removal deletes exactly these
+# names there (shell patterns) and nothing else, and a folder only when it
+# is empty after that. The login markers are named after a process id.
+_det_kept:
+  - dir: "{{ _det_queue }}"
+    names: ["[hjn].*.ev", ".tmp.*"]
+  - dir: "{{ _det_state }}"
+    names:
+      - state.json
+      - state.json.new
+      - check.json
+      - check.json.new
+      - stopped.json
+      - stopped.json.new
+      - cursor
+      - cursor.new
+      - sender.alive
+      - watch.alive
+      - pam-before.json
+      - pam-before.json.new
+  - dir: "{{ _det_logins }}"
+    names:
+      - "0.new"
+      - "[0-9]"
+      - "[0-9][0-9]"
+      - "[0-9][0-9][0-9]"
+      - "[0-9][0-9][0-9][0-9]"
+      - "[0-9][0-9][0-9][0-9][0-9]"
+      - "[0-9][0-9][0-9][0-9][0-9][0-9]"
+      - "[0-9][0-9][0-9][0-9][0-9][0-9][0-9]"
+  - dir: "{{ _det_breakin_state }}"
+    names:
+      - known.json
+      - known.json.new
+      - places.json
+      - places.json.new
+      - key
+      - key.new
+      - status.json
+      - status.json.new
+      - watch.alive
+      - arm.request
+      - arm.request.new
+# The folders a removal takes out, innermost first.
+_det_rm_dirs: "{{ [_det_logins] + (_det_dirs | map(attribute='path') | reverse | list) }}"
+# The sender makes its folder of login markers at the first login after
+# break-in alerts are on, which can be in the middle of a run: M08-1 does
+# not count it.
+_det_volatile: ["{{ _det_logins }}"]
 
 # The one line the PAM profile adds to /etc/pam.d/common-session, exactly
 # as pam-auth-update writes it (type, tab, control, tab, module, options).
@@ -165,6 +287,8 @@ _det_user_re: '^[a-z_][a-z0-9_-]{0,31}$'
 _det_fp_re: '^SHA256:[A-Za-z0-9+/]{43}$'
 _det_label_re: '^[A-Za-z0-9][A-Za-z0-9 ._@()-]{0,39}$'
 _det_time_re: '^([01][0-9]|2[0-3]):[0-5][0-9]$'
+# A unit name, or a pattern for unit names with * and ?.
+_det_unit_glob_re: '^[A-Za-z0-9@._:*?-]{1,128}$'
 _det_bool_words: ["true", "false", "yes", "no", "1", "0", "on", "off"]
 _det_yes_words: ["true", "yes", "1", "on"]
 
@@ -190,6 +314,17 @@ _det_elsewhere_dirs: [/lib/systemd/system, /usr/lib/systemd/system, /run/systemd
 _det_su_argv: [su, root, -s, /bin/sh, -c, "exit 0"]
 # How role 08 runs auto-sec-detect on the host (status, test, goodbye).
 _det_cmd: ["{{ _det_python }}", "-I", "{{ _det_bin }}"]
+# How role 08 runs auto-sec-breakin on the host (status, learned).
+_det_breakin_cmd: ["{{ _det_python }}", "-I", "{{ _det_breakin_bin }}"]
+# The kernel probe of the preflight (R08-8): the copy of auto-sec-breakin
+# that the preflight has just put into its scratch folder, so the probe
+# also runs before anything is installed. It reads no settings and writes
+# nothing.
+_det_breakin_probe: ["{{ _det_python }}", "-I", "{{ _det_sim_dir }}/breakin", "probe"]
+# The one line the probe prints: a JSON object with exactly the fields ok,
+# proc_events, fanotify (true or false) and why (printable text without
+# quotes), in any order. Another text is not read.
+_det_probe_re: '^[{]("(ok|proc_events|fanotify)": (true|false)|"why": "[] !#-[^-~]{0,300}")(, ("(ok|proc_events|fanotify)": (true|false)|"why": "[] !#-[^-~]{0,300}")){3}[}]$'
 
 # --- auto_sec 0.1-0.5's audit rules (tasks/legacy.yml, W08-1) --------------
 

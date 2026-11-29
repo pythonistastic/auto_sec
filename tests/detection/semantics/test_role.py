@@ -20,6 +20,14 @@ include) with every path of the role pointed into a lab tree:
               file, which needs root
   the login   stubs/su: on a real server root's `su`, which PAM answers
   test        with the login hook; here it writes that event file
+  break-in    the watcher needs root (the kernel's notifications), so it
+  alerts      never runs here. stubs/probe.sh answers the kernel probe;
+              the systemctl stub "starts" the unit and touches its
+              heartbeat; the REAL auto-sec-breakin answers `status` and
+              `learned` from the lab tree (--root), and the real sender
+              watches that heartbeat. What the watcher itself does is
+              tested in test_breakin.py and, with a kernel, in the live
+              suite
 
 Usage: test_role.py --ansible PLAYBOOK --x DIR --work DIR
   --x     the unpacked pinned packages (<x>/<set>/<package>/{root,control})
@@ -65,6 +73,7 @@ def load(name, path):
 
 pam = load("auto_sec_test_pam", os.path.join(HERE, "test_pam.py"))
 detect = load("auto_sec_detect_for_role", os.path.join(REPO, "roles", "08-detection", "files", "auto-sec-detect"))
+breakin = load("auto_sec_breakin_for_role", os.path.join(REPO, "roles", "08-detection", "files", "auto-sec-breakin"))
 check, eq, info = pam.check, pam.eq, pam.info
 LINE, SHOWN, NAME = pam.LINE, pam.SHOWN, pam.NAME
 WHO = "role"
@@ -194,7 +203,7 @@ class Ctx:
                   "usr/bin", "usr/lib/x86_64-linux-gnu/security", "var/spool"):
             os.makedirs(t.path(d))
         os.makedirs(t.path("run/auto-sec"), mode=0o700)
-        for s in ("systemctl", "su"):
+        for s in ("systemctl", "su", "probe.sh"):
             shutil.copy(os.path.join(STUBS, s), t.path("stub/" + s))
             os.chmod(t.path("stub/" + s), 0o755)
         os.symlink("/usr/bin/timeout", t.path("usr/bin/timeout"))
@@ -219,6 +228,7 @@ class Lab:
         self.sd = os.path.join(self.base, "sd")
         os.makedirs(self.sd)
         self.n = 0
+        self.kept = False       # True: a later group goes on with this lab, so its sender runs on (see main)
         ctx.labs.append(self)
         # the real guard, its paths block pointing into this lab
         gbin = os.path.join(self.base, "guard-bin")
@@ -282,6 +292,11 @@ class Lab:
             "_det_webmin_conf": L + "/etc/webmin/miniserv.conf",
             "_det_elsewhere_dirs": [L + "/lib/systemd/system", L + "/usr/lib/systemd/system", L + "/run/systemd/system"],
             "_det_cmd": ["/usr/bin/python3", "-I", L + "/usr/local/sbin/auto-sec-detect", "--root", L],
+            # break-in alerts (the settings file and the login markers follow _det_conf_dir and _det_state)
+            "_det_breakin_bin": L + "/usr/local/sbin/auto-sec-breakin",
+            "_det_breakin_state": L + "/var/lib/auto-sec/breakin",
+            "_det_breakin_cmd": ["/usr/bin/python3", "-I", L + "/usr/local/sbin/auto-sec-breakin", "--root", L],
+            "_det_breakin_probe": [L + "/stub/probe.sh"],
         }
 
     def env(self, ci=True, extra=None):
@@ -294,7 +309,8 @@ class Lab:
             "ANSIBLE_NOCOLOR": "1", "ANSIBLE_LOCALHOST_WARNING": "False", "ANSIBLE_INVENTORY_UNPARSED_WARNING": "False",
             "ANSIBLE_RETRY_FILES_ENABLED": "False", "ANSIBLE_FORCE_COLOR": "0", "LC_ALL": "C.UTF-8",
         })
-        for k in ("GITHUB_ACTIONS", "AUTOSEC_CI_DETECT", "AUTOSEC_CI_INJECT_FAILURE", "LAB_SU_RC", "LAB_ON_SHOW"):
+        for k in ("GITHUB_ACTIONS", "AUTOSEC_CI_DETECT", "AUTOSEC_CI_INJECT_FAILURE", "LAB_SU_RC", "LAB_ON_SHOW",
+                  "LAB_PROBE", "LAB_BREAKIN_DOWN"):
             e.pop(k, None)
         if ci:
             e["GITHUB_ACTIONS"] = "true"
@@ -302,11 +318,14 @@ class Lab:
         e.update(extra or {})
         return e
 
-    def play(self, extra=None, args=(), ci=True, env=None):
-        """One ansible-playbook run of lab.yml against this lab."""
+    def play(self, extra=None, args=(), ci=True, env=None, drop=()):
+        """One ansible-playbook run of lab.yml against this lab. `drop`: lab values that are
+        left out, so that the role's own default counts."""
         self.n += 1
         v = self.vars()
         v.update(extra or {})
+        for k in drop:
+            v.pop(k, None)
         out = os.path.join(self.base, "run%d.json" % self.n)
         v["lab_out"] = out
         vpath = os.path.join(self.base, "run%d.vars.json" % self.n)
@@ -355,6 +374,44 @@ class Lab:
         except ValueError:
             return {}
 
+    def breakin(self, *args):
+        """The installed auto-sec-breakin, against this lab."""
+        return subprocess.run(["/usr/bin/python3", "-I", self.path("usr/local/sbin/auto-sec-breakin"), "--root", self.root] + list(args),
+                              env=self.env(), capture_output=True, text=True, timeout=120, check=False)
+
+    def bk_status(self):
+        try:
+            return json.loads(self.breakin("status", "--json").stdout)
+        except ValueError:
+            return {}
+
+    def probes(self):
+        """How often the kernel probe was asked since the last look."""
+        path = os.path.join(self.sd, "probe.calls")
+        try:
+            n = len([ln for ln in read(path).split("\n") if ln])
+        except OSError:
+            n = 0
+        open(path, "w").close()
+        return n
+
+    def marks(self):
+        """The units that were started, started again or stopped since the last look, and how old
+        the mark of a running auto_sec run was at that moment: [(verb, unit, seconds or None)]."""
+        path = os.path.join(self.sd, "marks")
+        try:
+            rows = [ln.split() for ln in read(path).split("\n") if ln]
+        except OSError:
+            rows = []
+        open(path, "w").close()
+        return [(verb, unit, None if age == "none" else int(age)) for verb, unit, age in rows]
+
+    def conf(self, name, section):
+        """A settings file of the lab, as its program reads it: key -> value."""
+        cp = configparser.ConfigParser(interpolation=None)
+        cp.read(self.path("etc/auto-sec/" + name))
+        return dict(cp.items(section)) if cp.has_section(section) else {}
+
     def pam_files(self):
         return {rel: pam.sha(self.path(rel)) for rel in pam.TREE_FILES + ["usr/share/pam-configs/" + NAME]}
 
@@ -368,10 +425,15 @@ class Lab:
             return 0
 
     def stop(self):
+        """End the lab's sender, if one runs."""
         pid = self.sender_pid()
         if pid:
             try:
                 os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+            try:
+                os.remove(os.path.join(self.sd, "sender.pid"))     # later this number can be another process's
             except OSError:
                 pass
 
@@ -393,6 +455,19 @@ def run_out(lab):
     if os.path.exists(mark):
         old = time.time() - 1000
         os.utime(mark, (old, old))
+
+
+def timer(ctx, lab, where):
+    """The checker's timer, which the lab does not have.
+
+    On a server auto-sec-check.timer runs the checker every 5 minutes. A sender whose checker has
+    not run for 20 minutes (or not at all in the sender's first 10) says so in the chat. A lab that
+    a later group goes on with lives longer than that, so here the real checker runs once, as the
+    timer would. All is well in the lab at that moment: the checker has nothing to say.
+    """
+    run_out(lab)
+    c = lab.detect("check")
+    eq(WHO, "(lab) %s: the checker runs as its timer would, and has nothing to say" % where, (c.returncode, ctx.sink.new(wait=1)), (0, []))
 
 
 def fixture(**want):
@@ -444,9 +519,13 @@ def a1_off(ctx):
     eq(WHO, "a1 the lab tree is unchanged", diff(before, snap(lab.root)), [])
     eq(WHO, "a1 systemd was not asked to do anything", lab.calls(), [])
     eq(WHO, "a1 no message was sent", ctx.sink.new(), [])
-    r = lab.play({"detection_recon": True})
-    check(WHO, "a1 a setting of a later stage (detection_recon) only gets a note (N08-7)",
-          r.rc == 0 and r.has("[N08-7] INFO: detection_recon is set, but this release has no such feature yet"), r.n[-400:])
+    r = lab.play({"detection_remove_legacy": True})
+    check(WHO, "a1 a setting of a later stage (detection_remove_legacy) only gets a note (N08-7)",
+          r.rc == 0 and r.has("[N08-7] INFO: detection_remove_legacy is set, but this release has no such feature yet"), r.n[-400:])
+    eq(WHO, "a1 the report's break-in line with the defaults", r.out["bk_report"],
+       "off (detection_breakin: false): no break-in alerts from auto_sec on this server")
+    eq(WHO, "a1 the kernel probe was not asked, and nothing of the break-in alerts was read", (lab.probes(), r.out["bk_status"], r.out["bk_learned"]),
+       (0, {}, []))
 
 
 # ---------------------------------------------------------------------- a2
@@ -527,7 +606,7 @@ def a4_plan(ctx):
         "write: %s/usr/local/sbin/auto-sec-login-hook" % L,
         "write: %s/etc/auto-sec/detect.conf (0600): the Telegram token and chat id; quiet accounts: auditor; "
         "quiet SSH keys: auto_sec runs (SHA256:91kT...z+JXR8); daily message at 09:00 server time; login hook and journal reader; "
-        "TEST MODE: messages go to %s" % (L, ctx.sink.api),
+        "break-in alerts: off; TEST MODE: messages go to %s" % (L, ctx.sink.api),
         "write: %s/etc/systemd/system/auto-sec-alive.timer: daily at 09:00 server time" % L,
         "start: auto-sec-alert.service: the sender (start at boot) (start)",
         "start: auto-sec-login-watch.service: the journal reader (start at boot) (start)",
@@ -776,10 +855,13 @@ def a7_journal_only(ctx):
        lab.calls(), ["start " + u for u in UNITS])
     cp = configparser.ConfigParser(interpolation=None)
     cp.read(lab.path("etc/auto-sec/detect.conf"))
-    eq(WHO, "a7 the settings file holds your values",
-       {k: cp.get("detect", k) for k in ("telegram_chat_id", "quiet_accounts", "quiet_ssh_keys", "alive_time", "login_hook", "api_base")},
+    eq(WHO, "a7 the settings file holds your values (and breakin = false: no break-in watcher)",
+       {k: cp.get("detect", k) for k in ("telegram_chat_id", "quiet_accounts", "quiet_ssh_keys", "alive_time", "login_hook", "breakin",
+                                         "api_base")},
        {"telegram_chat_id": "-100123", "quiet_accounts": "auditor", "quiet_ssh_keys": QUIET_FP, "alive_time": "09:00",
-        "login_hook": "false", "api_base": ctx.sink.api})
+        "login_hook": "false", "breakin": "false", "api_base": ctx.sink.api})
+    eq(WHO, "a7 nothing of the break-in alerts was installed (detection_breakin: false is the default)",
+       [rel for rel in snap(L) if "breakin" in rel], [])
     eq(WHO, "a7 its first line is auto_sec's header",
        read(lab.path("etc/auto-sec/detect.conf")).split("\n")[0],
        "# Written by auto_sec (role 08). auto_sec changes this file only while this line is first.")
@@ -1171,6 +1253,758 @@ def a11_secrets(ctx):
                and TOKEN.encode() in open(lab.path(rel), "rb").read()] == [])
 
 
+# ------------------------------------------------------------ break-in alerts
+BK_UNIT = "auto-sec-breakin-watch.service"
+BK_BIN = "usr/local/sbin/auto-sec-breakin"
+BK_CONF = "etc/auto-sec/breakin.conf"
+BK_UNIT_FILE = "etc/systemd/system/" + BK_UNIT
+BK_LINK = "etc/systemd/system/multi-user.target.wants/" + BK_UNIT
+BK_DIR = "var/lib/auto-sec/breakin"
+LOGINS = "var/lib/auto-sec/detect/logins"
+BK_NOW = ("network-call: from now on, from the server to api.telegram.org: a message when a service runs a program from /tmp or "
+          "from memory, when a network service starts a command line or a download tool or looks around, when something changes in "
+          "the places intruders use to come back, %sand, after %s of learning, when a service starts a program it never started before")
+OFF_BK = {"detection_enabled": False, "detection_remove": True, "telegram_bot_token": TOKEN, "telegram_chat_id": "-100123"}
+
+
+def bk(ctx, **more):
+    """Login alerts (journal reader only: no PAM step) with break-in alerts."""
+    v = on(ctx, detection_login_hook=False, detection_breakin=True)
+    v.update(more)
+    return v
+
+
+def bk_things(lab):
+    """What is in the lab of the break-in part: paths (relative), sorted."""
+    return sorted(rel for rel in snap(lab.root) if "breakin" in rel or rel == LOGINS or rel.startswith(LOGINS + "/"))
+
+
+def quiet_login(ctx, lab):
+    """A root login with the quiet key, as the journal reader would write it: no message, and (with
+    breakin = true) the real sender keeps its note for the watcher. Returns the names of the notes."""
+    lab.event(fixture(kind="accepted", method="publickey", user="root", fp=QUIET_FP))
+    end = time.monotonic() + 15
+    while time.monotonic() < end and not (os.path.isdir(lab.path(LOGINS)) and os.listdir(lab.path(LOGINS))):
+        time.sleep(0.3)
+    lab.calls()
+    ctx.sink.new(wait=1)
+    return sorted(os.listdir(lab.path(LOGINS))) if os.path.isdir(lab.path(LOGINS)) else None
+
+
+def bk_installed(ctx, attr, name):
+    """The lab an earlier group left with break-in alerts installed and a note about a login in
+    it, or a new one (when this group is run alone)."""
+    lab = getattr(ctx, attr, None)
+    if lab is None or not os.path.exists(lab.path(BK_UNIT_FILE)):
+        lab = Lab(ctx, name)
+        r = lab.play(bk(ctx, detection_test_alert=False))
+        if not eq(WHO, "(lab) an install with break-in alerts for %s" % name, r.rc, 0):
+            info(WHO, "log: " + r.n[-1500:])
+            return None
+    there = os.listdir(lab.path(LOGINS)) if os.path.isdir(lab.path(LOGINS)) else []
+    if not there and not quiet_login(ctx, lab):
+        check(WHO, "(lab) the sender keeps a note about a login in %s" % lab.path(LOGINS), False)
+        return None
+    return lab
+
+
+def watcher_names():
+    """Every name the REAL watcher uses in its own folder, read from its source: os.path.join(P(STATE), "<name>").
+    The role's removal must know each one (_det_kept in the role's defaults): a name it does not know stays on
+    the server, and the removal stops and says so."""
+    with open(os.path.join(REPO, "roles", "08-detection", "files", "auto-sec-breakin"), encoding="utf-8") as fh:
+        return sorted(set(re.findall(r'os\.path\.join\(P\(STATE\), "([A-Za-z0-9._-]+)"\)', fh.read())))
+
+
+def watcher_files(lab, quiet=(), services=None, problems=(), every=False):
+    """What a running watcher keeps in its folder (the lab has no watcher: the kernel part needs root).
+    every: also each name the real program's source has for that folder, with the ".new" file it is written
+    through."""
+    d = lab.path(BK_DIR)
+    now = int(time.time())
+    units = services if services is not None else {"cron.service": {"/usr/sbin/cron": now, "/bin/sh": now}}
+    with open(os.path.join(d, "known.json"), "w", encoding="utf-8") as fh:
+        json.dump({"v": 1, "learn_from": now - 3600, "armed_at": 0, "units": units}, fh)
+    with open(os.path.join(d, "status.json"), "w", encoding="utf-8") as fh:
+        json.dump({"v": 1, "t": now, "started": now - 3600, "pid": 4242, "mode": "learning", "learn_from": now - 3600,
+                   "learn_until": now - 3600 + 7 * 86400, "armed_at": 0, "services": len(units),
+                   "programs": sum(len(p) for p in units.values()), "execs": 1234, "last_alert": 0, "marks": 3, "marks_failed": [],
+                   "overflow": 0, "places": 412, "places_last": now - 30, "quiet_changes": list(quiet), "problems": list(problems),
+                   "notes": [], "recon": "on", "test_mode": True, "line": "", "counts": {}}, fh)
+    for name, data in (("places.json", b"{}"), ("key", os.urandom(32)), ("status.json.new", b"{")):
+        with open(os.path.join(d, name), "wb") as fh:
+            fh.write(data)
+    if every:
+        names = watcher_names()
+        check(WHO, "(lab) the watcher's source names the files it keeps in its folder: %s" % ", ".join(names),
+              {"known.json", "places.json", "key", "status.json", "watch.alive"} <= set(names), names)
+        for name in names:
+            # (the heartbeat is touched in place; every other file is written as <name>.new and renamed)
+            for path in (os.path.join(d, name),) + (() if name == "watch.alive" else (os.path.join(d, name + ".new"),)):
+                if not os.path.lexists(path):
+                    with open(path, "wb") as fh:
+                        fh.write(b"{}")
+
+
+def half_note(lab):
+    """A note about a login that the sender had begun to write (its scratch name): a removal takes it too.
+    Made right before the run: a sender with break-in alerts on tidies one that is older than a minute."""
+    if os.path.isdir(lab.path(LOGINS)):
+        with open(lab.path(LOGINS + "/0.new"), "wb") as fh:
+            fh.write(b"q 1 root\n")
+        return True
+    return False
+
+
+# --------------------------------------------------------------------- a12
+@group
+def a12_breakin_values(ctx):
+    """Break-in alerts: R08-9, R08-10 and the shape of every new value, refused before anything is read"""
+    lab = Lab(ctx, "bk-values")
+    before = snap(lab.root)
+    base = bk(ctx)
+
+    def refused(what, extra, texts):
+        v = dict(base)
+        v.update(extra)
+        r = lab.play(v)
+        texts = [texts] if isinstance(texts, str) else texts
+        check(WHO, "a12 " + what, r.rc != 0 and all(r.has(t) for t in texts) and r.has(NOTHING) and r.out is None,
+              "rc %s: %s" % (r.rc, r.n[-500:]))
+
+    refused("R08-9: detection_breakin: true with detection_enabled: false", {"detection_enabled": False},
+            ["[R08-9] detection_breakin is true for localhost, but detection_enabled is false",
+             "Set detection_enabled: true, or set detection_breakin: false"])
+    refused("R08-9: also together with -e detection_remove=true, and it says what to set", {"detection_enabled": False, "detection_remove": True},
+            ["[R08-9]", "To take everything out with -e detection_remove=true, set detection_breakin: false as well"])
+    refused("R08-10: detection_breakin_remove together with detection_breakin: true", {"detection_breakin_remove": True},
+            ["[R08-10] detection_breakin_remove and detection_breakin are both true for localhost",
+             "set detection_breakin: false in host_vars and run once with -e detection_breakin_remove=true"])
+    refused("R08-10: detection_breakin_remove with detection_enabled: false (it must leave login alerts working)",
+            {"detection_enabled": False, "detection_breakin": False, "detection_breakin_remove": True},
+            ["[R08-10] detection_breakin_remove is set for localhost, but detection_enabled is false",
+             "To take everything out, login alerts too, use -e detection_remove=true instead"])
+    for name in ("detection_breakin", "detection_breakin_commands", "detection_breakin_recon", "detection_breakin_remove"):
+        refused("%s: maybe" % name, {name: "maybe"}, ["%s (maybe)" % name, "must each be true or false"])
+    days = "detection_breakin_learning_days must be a whole number from 1 to 30"
+    for bad in (0, 31, "a week", 7.5, -3):
+        refused("a learning time of %r" % (bad,), {"detection_breakin_learning_days": bad}, days)
+    refused("the left-out services as one string", {"detection_breakin_ignore_units": "backup-job.service"},
+            "detection_breakin_ignore_units must be a list of unit names")
+    refused("left-out services that are not unit names: every bad item is named in one message",
+            {"detection_breakin_ignore_units": ["ok.service", "two words.service", "a/b.service", "x" * 129, 7, "semi;colon", "new\nline"]},
+            ["detection_breakin_ignore_units item 2 is not a unit name", "item 3 is not a unit name", "item 4 is not a unit name",
+             "item 5 is not a unit name", "item 6 is not a unit name", "item 7 is not a unit name"])
+    refused("more than 64 left-out services", {"detection_breakin_ignore_units": ["u%d.service" % i for i in range(65)]},
+            "detection_breakin_ignore_units holds more than 64 names")
+    refused("several bad values at once: all of them are said",
+            {"detection_breakin_learning_days": 99, "detection_breakin_ignore_units": {"a": 1}, "detection_heartbeat_time": "9"},
+            [days, "detection_breakin_ignore_units must be a list of unit names", "detection_heartbeat_time must be a quoted time"])
+    eq(WHO, "a12 the lab tree is unchanged after all of them, and the kernel probe was never asked",
+       (diff(before, snap(lab.root)), lab.probes()), ([], 0))
+    eq(WHO, "a12 no message was sent", ctx.sink.new(), [])
+    r = lab.play(bk(ctx, detection_breakin_learning_days=30, detection_breakin_commands="no", detection_breakin_recon=0,
+                    detection_breakin_ignore_units=["backup-job.service", "my-*.service", "ci?.service", "getty@tty1.service", "a:b.scope"]),
+                 args=["-e", "autosec_plan_only=true"])
+    check(WHO, "a12 the widest values that are allowed pass, and the plan shows them",
+          r.rc == 0 and r.has("%s/etc/auto-sec/breakin.conf (0600): learning time 30 days; commands in messages: program paths only; "
+                              "a message when a login looks around: no; services left out: backup-job.service, my-*.service, ci?.service, "
+                              "getty@tty1.service, a:b.scope" % lab.root), (r.rc, r.n[-900:]))
+    r = lab.play(dict(OFF_BK, detection_breakin_remove=True))
+    check(WHO, "a12 -e detection_breakin_remove=true next to -e detection_remove=true is no refusal (everything goes anyway)",
+          r.rc == 0 and not r.has("[R08-10]") and r.has("removal: nothing of auto_sec's detection is on this server"), (r.rc, r.n[-400:]))
+
+
+# --------------------------------------------------------------------- a13
+@group
+def a13_breakin_plan(ctx):
+    """Break-in alerts: the plan of a first install, the plan id, and the kernel probe (R08-8)"""
+    lab = Lab(ctx, "bk-plan")
+    L = lab.root
+    before = snap(L)
+    v = on(ctx, detection_breakin=True)
+    r = lab.play(v, args=["-e", "autosec_plan_only=true"])
+    eq(WHO, "a13 plan only: the run passes", r.rc, 0)
+    conf_line = ("write: %s/etc/auto-sec/breakin.conf (0600): learning time 7 days; commands in messages: shown with passwords hidden; "
+                 "a message when a login looks around: yes; services left out: none" % L)
+    lines = [
+        "08 detection: write: folders, root only (0700): %s/etc/auto-sec, %s/var/spool/auto-sec, %s/var/spool/auto-sec/events, "
+        "%s/var/lib/auto-sec/detect, %s/var/lib/auto-sec/breakin" % (L, L, L, L, L),
+        "write: %s/usr/local/sbin/auto-sec-detect" % L,
+        "write: %s/usr/local/sbin/auto-sec-breakin" % L,
+        "daily message at 09:00 server time; login hook and journal reader; break-in alerts: on; TEST MODE: messages go to %s" % ctx.sink.api,
+        conf_line + "; TEST MODE: the command auto-sec-breakin arm can end the learning time",
+        "write: %s/etc/systemd/system/%s" % (L, BK_UNIT),
+        "start: auto-sec-alert.service: the sender (start at boot) (start)",
+        "start: %s: the break-in watcher (start at boot) (start)" % BK_UNIT,
+        "network-call: from now on, from the server to api.telegram.org: a message at every login that is not quiet, one a day at 09:00, "
+        "and one when detection stops or has a problem",
+        BK_NOW % ("when a login looks around, ", "7 days"),
+        "network-call: one test message now, from the server to api.telegram.org",
+        "server: 18 files, 0 packages, 6 services (re)started, 0 firewall rules, 3 outside service(s) called",
+        "plan only: nothing changes in this run",
+    ]
+    eq(WHO, "a13 every line of the plan for the break-in part: the folder, 3 files, the unit, what will be sent, the totals",
+       [ln for ln in lines if not r.has(ln)], [])
+    check(WHO, "a13 the note under the plan says what break-in alerts cannot do (N08-9)",
+          r.has("[N08-9] break-in alerts only tell you. They stop no program and block nothing. They notice a break-in after its first "
+                "command, not before, and whoever is root on the server can switch them off.") and not r.has("[N08-10]"), r.n[-900:])
+    eq(WHO, "a13 what the preflight planned, and the report's break-in line",
+       (r.out["apply"], r.out["plan"]["breakin"], r.out["plan"]["bk_fresh"], len(r.out["plan"]["write"]), r.out["plan"]["reload"],
+        r.out["bk_report"], r.out["plan"]["bk_rm"]),
+       (True, True, True, 14, False, "not installed yet: this run installs them", {"files": [], "links": [], "dirs": [], "stop": []}))
+    eq(WHO, "a13 the lab tree is unchanged, nothing was started, no message was sent, and the kernel was asked once",
+       (diff(before, snap(L)), lab.calls(), ctx.sink.new(), lab.probes()), ([], [], [], 1))
+    pid = r.plan_id()
+    # The plan as an operator gets it (no test switch). Its id does not hold
+    # the sink's port, so run.sh can compare it between ansible-core versions.
+    plain = {k: val for k, val in v.items() if k not in ("autosec_ci", "autosec_ci_detect_api")}
+    plain.update(detection_breakin_ignore_units=["backup-job.service", "my-*.service"], detection_breakin_learning_days=10)
+    rp = lab.play(plain, args=["-e", "autosec_plan_only=true"], ci=False)
+    check(WHO, "a13 the plan as an operator gets it (no test switch): the same lines without TEST MODE",
+          rp.rc == 0 and not rp.has("TEST MODE") and bool(rp.plan_id()) and rp.plan_id() != pid
+          and rp.has("learning time 10 days; commands in messages: shown with passwords hidden; a message when a login looks around: yes; "
+                     "services left out: backup-job.service, my-*.service") and rp.has(BK_NOW % ("when a login looks around, ", "10 days")),
+          (rp.rc, rp.n[-900:]))
+    info(WHO, "plan id a13 = %s" % rp.plan_id())
+    r2 = lab.play(dict(v, detection_breakin_learning_days=1, detection_breakin_recon=False), args=["-e", "autosec_plan_only=true"])
+    check(WHO, "a13 one day of learning and no 'a login looks around' alert: the plan says exactly that, under another id",
+          r2.rc == 0 and r2.plan_id() not in ("", pid) and r2.has("learning time 1 day; ") and r2.has("a message when a login looks around: no")
+          and r2.has(BK_NOW % ("", "1 day")) and not r2.has("when a login looks around,"), (r2.rc, r2.plan_id(), r2.n[-900:]))
+    r3 = lab.play(v, args=["--check"])
+    check(WHO, "a13 --check: passes, says what the real run does, changes nothing; the same plan has the same id again",
+          r3.rc == 0 and r3.has("Check mode: the real run writes") and r3.has("%s/usr/local/sbin/auto-sec-breakin" % L)
+          and r3.has(BK_UNIT) and diff(before, snap(L)) == [] and lab.calls() == [] and ctx.sink.new() == []
+          and bool(pid) and r3.plan_id() == pid, (r3.rc, pid, r3.plan_id(), diff(before, snap(L)), r3.n[-500:]))
+    lab.probes()
+
+    # R08-8: the kernel says no, or the probe's answer is not one
+    jv = bk(ctx)
+    head = "[R08-8] The kernel of localhost does not let auto_sec watch program starts ("
+
+    def refused(what, mode, texts, drop=()):
+        r = lab.play(jv, env={"LAB_PROBE": mode} if mode else None, drop=drop)
+        ok = r.rc != 0 and all(r.has(t) for t in texts) and r.has(NOTHING) and r.has("Set detection_breakin: false on this server")
+        check(WHO, "a13 R08-8: " + what, ok, "rc %s: %s" % (r.rc, r.n[-700:]))
+        return r
+
+    refused("a kernel without fanotify: refused, with the probe's reason", "no", [head + "fanotify: ENOSYS (this kernel does not have it))"])
+    eq(WHO, "a13 ... and the lab tree is unchanged (the scratch copy is gone again), nothing was started or sent",
+       (diff(before, snap(L)), lab.calls(), ctx.sink.new(), lab.probes()), ([], [], [], 1))
+    if os.geteuid() != 0:
+        # The lab has no root, so its own kernel refuses the real probe. Without the
+        # lab's stand-in the role's own default counts: it runs the scratch copy of
+        # the real auto-sec-breakin, exactly as on a server.
+        refused("the REAL probe (the scratch copy of auto-sec-breakin) in this lab without root: the kernel refuses, and the run says why",
+                "", [head + "fanotify"], drop=("_det_breakin_probe",))
+        eq(WHO, "a13 ... the lab's stand-in was not asked, and the scratch copy is gone again", (lab.probes(), diff(before, snap(L))), (0, []))
+    r = refused("a reason made of braces is shown as text, never run as a template", "braces",
+                [head + "?? 7 * 7 ?? and ?% raw %?)"])
+    check(WHO, "a13 ... no brace of it is in the output", "{{ 7" not in r.log and "49 and" not in r.log)
+    for mode, what in (("short", "a JSON line without the probe's four fields"), ("twice", "a line that says no and then yes"),
+                       ("rc", "a yes line from a probe that failed (exit 1)")):
+        refused(what + " counts as no answer", mode, [head + "the probe gave no usable answer, exit code %d)" % (1 if mode == "rc" else 0)])
+    eq(WHO, "a13 after all refusals the lab tree is unchanged", diff(before, snap(L)), [])
+
+
+# --------------------------------------------------------------------- a14
+@group
+def a14_breakin_install(ctx):
+    """Break-in alerts: the install into the lab, a second run, changes, the status in the plan and the report, false removes nothing"""
+    lab = Lab(ctx, "bk")
+    L = lab.root
+    v = bk(ctx)
+    r = lab.play(v)
+    if not eq(WHO, "a14 the install with break-in alerts passes", r.rc, 0):
+        info(WHO, "log: " + r.n[-2500:])
+        return
+    rels = [BK_BIN, BK_CONF, BK_UNIT_FILE, BK_DIR]
+    eq(WHO, "a14 the program (0700), its settings (0600), its unit (0644) and its own folder (0700) are there",
+       {rel: (stat.S_IMODE(os.lstat(lab.path(rel)).st_mode) if os.path.exists(lab.path(rel)) else None) for rel in rels},
+       {BK_BIN: 0o700, BK_CONF: 0o600, BK_UNIT_FILE: 0o644, BK_DIR: 0o700})
+    eq(WHO, "a14 the program and the unit are byte for byte the role's files",
+       [n for n, src in ((BK_BIN, "auto-sec-breakin"), (BK_UNIT_FILE, BK_UNIT)) if sha(lab.path(n)) != sha(os.path.join(pam.FILES, src))], [])
+    eq(WHO, "a14 a link starts the watcher at boot (no systemctl enable)",
+       os.readlink(lab.path(BK_LINK)) if os.path.islink(lab.path(BK_LINK)) else None, lab.path(BK_UNIT_FILE))
+    eq(WHO, "a14 systemd was asked to start the five units and then the watcher, and nothing else (no daemon-reload for new unit files)",
+       lab.calls(), ["start " + u for u in UNITS + [BK_UNIT]])
+    started = lab.marks()
+    check(WHO, "a14 ... each of them while the mark of a running auto_sec run was fresh (no 'the watcher was stopped' during a run)",
+          [(verb, u) for verb, u, _age in started] == [("start", u) for u in UNITS + [BK_UNIT]]
+          and all(age is not None and age < 300 for _v, _u, age in started), started)
+    eq(WHO, "a14 the watcher's settings hold your values, and their first line is auto_sec's header",
+       (lab.conf("breakin.conf", "breakin"), read(lab.path(BK_CONF)).split("\n")[0]),
+       ({"learning_days": "7", "show_commands": "true", "recon": "true", "ignore_units": "", "test_mode": "true"},
+        "# Written by auto_sec (role 08). auto_sec changes this file only while this line is first."))
+    breakin.ROOT = L
+    try:
+        got = breakin.load_conf()
+    finally:
+        breakin.ROOT = ""
+    eq(WHO, "a14 the real auto-sec-breakin reads those settings without a complaint",
+       (got["present"], got["odd"], got["learning_days"], got["show_commands"], got["recon"], got["ignore_units"], got["test_mode"]),
+       (True, [], 7, True, True, [], True))
+    eq(WHO, "a14 the sender's settings say breakin = true", lab.conf("detect.conf", "detect").get("breakin"), "true")
+    st, bst = lab.status(), lab.bk_status()
+    eq(WHO, "a14 the installed watcher answers 'on', and the installed sender watches it: login alerts on, the watcher on, no problem",
+       (bst.get("verdict"), st.get("verdict"), st.get("breakin_verdict"), st.get("problems")), ("on", "on", "on", []))
+    eq(WHO, "a14 the status after the run, for the report",
+       (r.after["bk_status"]["verdict"], r.after["bk_report"], r.after["status"]["verdict"]),
+       ("on", "break-in alerts: on, the watcher has just started", "on"))
+    msgs = ctx.sink.new(wait=5)
+    check(WHO, "a14 one test message went out, and nothing else", len(msgs) == 1 and msgs[0].startswith("auto_sec test "), msgs)
+    mark = lab.path("run/auto-sec/detect-planned")
+    age = time.time() - os.stat(mark).st_mtime if os.path.exists(mark) else -1
+    check(WHO, "a14 the mark that keeps stop messages quiet during a run is set to run out 20 s after the run", 860 < age < 1100, age)
+    eq(WHO, "a14 the kernel was asked once, by the preflight", lab.probes(), 1)
+    timer(ctx, lab, "a14")
+
+    # a second run
+    skip = ("var/lib/auto-sec/detect", "var/spool/auto-sec/events", BK_DIR)
+    installed = snap(L, skip=skip)
+    lab.calls()
+    r = lab.play(v)
+    check(WHO, "a14 the second run: no change, and the plan shows both status lines",
+          r.rc == 0 and r.has("08 detection: no change") and r.has("08 detection: break-in alerts: on, the watcher has just started")
+          and bool(re.search(r"08 detection: detection: on, last alive message ", r.n)) and r.out["plan_08"] == [] and r.out["apply"] is False
+          and r.has("TEST MODE: `auto-sec-breakin arm` can end the learning time on this server"), (r.rc, r.n[-1200:]))
+    eq(WHO, "a14 the second run wrote nothing, started nothing, sent nothing",
+       (diff(installed, snap(L, skip=skip)), lab.calls(), ctx.sink.new()), ([], [], []))
+    # The line `test_mode = true` is in the watcher's settings only because this lab
+    # uses auto_sec's own test switch. Without the switch (plan only: nothing is
+    # sent) both settings files differ from what is installed, and no line of the
+    # plan says TEST MODE.
+    plain = {k: val for k, val in v.items() if k not in ("autosec_ci", "autosec_ci_detect_api")}
+    r = lab.play(plain, args=["-e", "autosec_plan_only=true"], ci=False)
+    check(WHO, "a14 without auto_sec's own test switch the watcher's settings would be written again, without the test line",
+          r.rc == 0 and r.has('replace: %s/etc/auto-sec/breakin.conf (0600): learning time 7 days; commands in messages: shown with passwords '
+                              'hidden; a message when a login looks around: yes; services left out: none"' % L)
+          and r.has("restart: %s: the break-in watcher (restart)" % BK_UNIT) and not r.has("TEST MODE: the command auto-sec-breakin arm")
+          and not r.has("TEST MODE: messages go to http") and diff(installed, snap(L, skip=skip)) == [] and lab.calls() == [],
+          (r.rc, r.n[-900:]))
+
+    # what a running watcher says, in the plan's notes and for the report
+    quiet = ["2026-12-03 14:02 UTC: A service was changed: /etc/systemd/system/x.service",
+             "2026-12-03 14:03 UTC: A new scheduled job: /etc/cron.d/{{ 7 * 7 }} `id` \x1b[31m",
+             "2026-12-03 14:04 UTC: " + "long " * 80] + ["2026-12-03 15:%02d UTC: A new timer: /etc/systemd/system/t%d.timer" % (i, i)
+                                                          for i in range(30)]
+    services = {"svc%02d.service" % i: {"/usr/bin/p%d" % j: 1 for j in range(1 + i % 3)} for i in range(45)}
+    services["aaa-many.service"] = {"/usr/bin/tool%02d" % j: 1 for j in range(20)}
+    services["aab-{{ 6 * 7 }}`x`.service"] = {"/tmp/{% raw %}\x07": 1}
+    watcher_files(lab, quiet=quiet, services=services)
+    r = lab.play(v, args=["-e", "autosec_plan_only=true"])
+
+    def n11_of(res):
+        """The N08-11 note of a run and the lines listed under it."""
+        notes = (res.out or {}).get("notes", [])
+        head = [n for n in notes if n.startswith("[N08-11]")]
+        at = notes.index(head[0]) + 1 if head else 0
+        return head, [n for n in notes[at:at + 25] if n.startswith("- ")] if head else []
+
+    check(WHO, "a14 the plan shows the watcher's own line: learning until <time>, and what it knows",
+          r.rc == 0 and bool(re.search(r"08 detection: break-in alerts: learning until 20\d\d-\d\d-\d\d \d\d:\d\d UTC "
+                                       r"\(111 programs of 47 services known\)", r.n)), (r.rc, r.n[-900:]))
+    n11, listed = n11_of(r)
+    check(WHO, "a14 N08-11: the watched places that changed while auto_sec itself was at work are listed in the notes, 20 at most",
+          len(n11) == 1 and n11[0].endswith("No alert went out for them at that moment; one message lists them afterwards. The last 20:")
+          and len(listed) == 20 and all(n.startswith("- 2026-12-03 ") for n in listed) and listed[0] == "- " + quiet[0],
+          (n11, listed[:3]))
+    check(WHO, "a14 ... each line as the real auto-sec-breakin cleans it: no brace, no control character, 200 characters at most",
+          listed[1:2] == ["- 2026-12-03 14:03 UTC: A new scheduled job: /etc/cron.d/(( 7 * 7 )) `id` ?[31m"]
+          and all(len(n) <= 202 and re.fullmatch(r"[ -z|~]*", n) for n in listed), listed[:4])
+    learned = r.out["bk_learned"]
+    check(WHO, "a14 for the report: what the watcher learned, 40 services at most with 12 programs each, and how many more there are",
+          len(learned) == 41 and learned[0] == "aaa-many.service: " + ", ".join("/usr/bin/tool%02d" % j for j in range(12)) + " ... and 8 more"
+          and learned[1] == "aab-(( 6 * 7 ))`x`.service: /tmp/(% raw %)?" and learned[2] == "svc00.service: /usr/bin/p0"
+          and learned[-1] == "... and 7 more services; the full list: sudo auto-sec-breakin learned"
+          and all(re.fullmatch(r"[ -z|~]*", ln) for ln in learned), (len(learned), learned[:3], learned[-1:]))
+    eq(WHO, "a14 for the report: the same list of changed places", r.out["bk_quiet"], [n[2:] for n in listed])
+    check(WHO, "a14 the report's break-in line is the watcher's own line", r.out["bk_report"].startswith("break-in alerts: learning until 20"),
+          r.out["bk_report"])
+
+    # The program on the server is not trusted: whoever is root there can change it. An
+    # auto-sec-breakin that answers with braces, control characters, other types and far
+    # too much: role 08 cuts and cleans every value itself before it shows one.
+    hostile = os.path.join(lab.base, "hostile")
+    pam.write(hostile, "#!/bin/sh\n# (lab) stands for an auto-sec-breakin that someone with root changed\ncat \"$0.$1\"\n", 0o755)
+    pam.write(hostile + ".status", json.dumps({
+        "verdict": "on", "line": "break-in alerts: {{ 7 * 7 }} {% raw %} \x1b[31m`id` " + "x" * 600, "mode": "armed; rm -rf /",
+        "test_mode": "certainly", "quiet_changes": ["{{ 7 * 7 }} \x07", 7, ["a", "b"], {"c": 1}, "y" * 900]
+        + ["change %d" % i for i in range(40)]}) + "\n")
+    pam.write(hostile + ".learned", json.dumps({
+        "services": [{"unit": "{{ 7 * 7 }}.service", "programs": ["/bin/{{ lookup('pipe', 'id') }}", 5, {"a": 1}, "`id`\x1b"], "more": "many"},
+                     "not a service", {"unit": 7, "programs": ["/bin/x"]}, {"unit": "b.service", "programs": "not a list", "more": -5},
+                     {"unit": "u" * 500 + ".service", "programs": ["/p" * 400], "more": 3}]
+        + [{"unit": "s%03d.service" % i, "programs": ["/usr/bin/a"], "more": 0} for i in range(60)], "more_services": 1000}) + "\n")
+    r = lab.play(dict(v, _det_breakin_cmd=[hostile]), args=["-e", "autosec_plan_only=true"])
+    n11, listed = n11_of(r)
+    line = r.out["bk_status"]["line"] if r.out else ""
+    check(WHO, "a14 a changed auto-sec-breakin: its status line is shown cut to 300 characters, without braces or control characters",
+          r.rc == 0 and line.startswith("break-in alerts: ?? 7 * 7 ?? ?% raw %? ?[31m`id`") and len(line) <= 303
+          and r.out["bk_status"]["mode"] == "" and "{{ 7" not in r.log and "49" not in line
+          and r.has("08 detection: break-in alerts: ?? 7 * 7 ?? ?% raw %? ?[31m`id`"), (r.rc, line[:120], r.n[-400:]))
+    check(WHO, "a14 ... of its list of changed places only texts are taken, 20 at most, each cut and cleaned",
+          len(listed) == 20 and listed[0] == "- ?? 7 * 7 ?? ?" and len(listed[1]) <= 205 and listed[1].startswith("- yyyy")
+          and listed[2] == "- change 0" and r.out["bk_quiet"] == [n[2:] for n in listed], (listed[:3], len(listed)))
+    learned = r.out["bk_learned"]
+    check(WHO, "a14 ... of what it says it learned: 40 services at most, only texts, each cut and cleaned, and no number of its own is trusted "
+               "for more than a count",
+          len(learned) == 41 and learned[0] == "?? 7 * 7 ??.service: /bin/?? lookup('pipe', 'id') ??, `id`?" and learned[1] == "b.service: "
+          and learned[2].startswith("uuuu") and len(learned[2]) < 300 and learned[2].endswith(" ... and 3 more")
+          and learned[-1] == "... and 1023 more services; the full list: sudo auto-sec-breakin learned"
+          and all(re.fullmatch(r"[ -z|~]*", ln) for ln in learned), (len(learned), learned[:3], learned[-1:]))
+
+    # a changed setting
+    lab.calls()
+    r = lab.play(dict(v, detection_breakin_learning_days=14, detection_breakin_ignore_units=["backup-job.service", "my-*.service"]))
+    check(WHO, "a14 a longer learning time and two left-out services: the plan replaces the watcher's settings and restarts the watcher alone",
+          r.rc == 0 and r.has("08 detection: replace: %s/etc/auto-sec/breakin.conf (0600): learning time 14 days; " % L)
+          and r.has("services left out: backup-job.service, my-*.service")
+          and r.has("restart: %s: the break-in watcher (restart)" % BK_UNIT) and not r.has("restart: auto-sec-alert.service")
+          and not r.has("daemon-reload: systemd") and not r.has("from now on"), (r.rc, r.n[-900:]))
+    eq(WHO, "a14 ... systemd restarted the watcher, nothing else", lab.calls(), ["restart " + BK_UNIT])
+    again = lab.marks()
+    check(WHO, "a14 ... and the mark was set for it: a change of the watcher's settings alone also keeps the stop message quiet",
+          [(verb, u) for verb, u, _age in again] == [("restart", BK_UNIT)] and again[0][2] is not None and again[0][2] < 300, again)
+    eq(WHO, "a14 ... the settings file holds the new values",
+       {k: val for k, val in lab.conf("breakin.conf", "breakin").items() if k in ("learning_days", "ignore_units")},
+       {"learning_days": "14", "ignore_units": "backup-job.service my-*.service"})
+    eq(WHO, "a14 ... a test message went out, and no 'the watcher was stopped' message", [t[:13] for t in ctx.sink.new(wait=5)], ["auto_sec test"])
+    v = dict(v, detection_breakin_learning_days=14, detection_breakin_ignore_units=["backup-job.service", "my-*.service"],
+             detection_test_alert=False)
+
+    # dead
+    os.remove(os.path.join(lab.sd, "unit." + BK_UNIT))
+    old = time.time() - 3600
+    os.utime(lab.path(BK_DIR + "/watch.alive"), (old, old))
+    r = lab.play(v, args=["-e", "autosec_plan_only=true"])
+    check(WHO, "a14 the watcher is gone: the plan says 'break-in alerts: DEAD since <time>' (W08-2) and plans to start it; login alerts stay on",
+          r.rc == 0 and bool(re.search(r"\[W08-2\] WARNING: break-in alerts: DEAD since 20\d\d-\d\d-\d\d \d\d:\d\d:\d\d UTC "
+                                       r"\(the break-in watcher is not running", r.n))
+          and r.has("Break-in alerts may not reach you. On the server: sudo auto-sec-breakin status")
+          and r.has("08 detection: start: %s: the break-in watcher (start)" % BK_UNIT) and r.out["bk_status"]["verdict"] == "dead"
+          and r.out["status"]["verdict"] == "on" and r.out["bk_report"].startswith("break-in alerts: DEAD since 20"),
+          (r.rc, r.out and r.out["bk_report"], r.n[-900:]))
+    run_out(lab)
+    lab.detect("check")
+    msgs = ctx.sink.new(wait=5)
+    check(WHO, "a14 the independent checker says so in the chat by itself", len(msgs) == 1
+          and msgs[0].startswith("auto_sec detection problem: localhost") and "the break-in watcher is not running" in msgs[0], msgs)
+    r = lab.play(v)
+    check(WHO, "a14 the next run starts it again: the watcher answers 'on'",
+          r.rc == 0 and r.after["bk_status"]["verdict"] == "on" and lab.calls() == ["start " + BK_UNIT], (r.rc, r.after, r.n[-600:]))
+    run_out(lab)
+    lab.detect("check")
+    ctx.sink.new(wait=5)
+
+    # false removes nothing
+    lab.probes()
+    off = dict(v, detection_breakin=False)
+    kept = snap(L, skip=skip)
+    r = lab.play(off)
+    check(WHO, "a14 detection_breakin: false with the watcher installed: no plan line, it stays and keeps working (N08-10)",
+          r.rc == 0 and r.has("08 detection: no change") and r.out["plan_08"] == [] and r.out["breakin_on"] is True
+          and r.has("[N08-10] detection_breakin is false, but the break-in watcher of an earlier run is on this server. It stays, keeps working "
+                    "and is kept up to date (false removes nothing). To take it out, run once with -e detection_breakin_remove=true")
+          and not r.has("[N08-9]") and r.out["bk_report"].endswith("; detection_breakin is false, and that removes nothing"),
+          (r.rc, r.out and r.out["bk_report"], r.n[-900:]))
+    eq(WHO, "a14 ... nothing was written, started or sent, the kernel probe was not asked, and the settings still say breakin = true",
+       (diff(kept, snap(L, skip=skip)), lab.calls(), ctx.sink.new(), lab.probes(), lab.conf("detect.conf", "detect").get("breakin")),
+       ([], [], [], 0, "true"))
+    r = lab.play(dict(off, detection_breakin_learning_days=9))
+    check(WHO, "a14 ... and it is kept up to date: another learning time is still written and the watcher restarted",
+          r.rc == 0 and r.has("replace: %s/etc/auto-sec/breakin.conf (0600): learning time 9 days; " % L)
+          and lab.calls() == ["restart " + BK_UNIT] and lab.conf("breakin.conf", "breakin")["learning_days"] == "9"
+          and lab.bk_status().get("verdict") == "on", (r.rc, r.n[-700:]))
+    kept = snap(L, skip=skip)
+    r = lab.play({"detection_enabled": False})
+    check(WHO, "a14 detection_enabled: false as well: nothing is removed either, and the note names both parts (N08-1)",
+          r.rc == 0 and r.has("08 detection: no change") and r.has("[N08-1] login alerts of an earlier run stay on this server and keep working")
+          and r.has("The break-in watcher of an earlier run stays and keeps working too, and goes with them.") and not r.has("[N08-10]")
+          and diff(kept, snap(L, skip=skip)) == [] and lab.calls() == [] and lab.probes() == 0 and lab.bk_status().get("verdict") == "on",
+          (r.rc, r.n[-700:]))
+    lab.kept = True             # a16 takes the break-in part out of this lab
+    ctx.bk_lab = lab
+
+
+# --------------------------------------------------------------------- a15
+@group
+def a15_breakin_later(ctx):
+    """Break-in alerts added to a server that has login alerts already; M08-7"""
+    # A server as 0.7 left it: login alerts, a settings file without the `breakin` key, an older program.
+    lab = Lab(ctx, "bk-later")
+    L = lab.root
+    r = lab.play(on(ctx, detection_login_hook=False, detection_test_alert=False))
+    if not eq(WHO, "a15 (lab) login alerts alone are installed first", r.rc, 0):
+        info(WHO, "log: " + r.n[-1500:])
+        return
+    conf = lab.path("etc/auto-sec/detect.conf")
+    lines = read(conf).split("\n")
+    at = [i for i, ln in enumerate(lines) if ln.startswith("breakin = ")]
+    pam.write(conf, "\n".join(lines[:at[0] - 2] + lines[at[0] + 1:]), 0o600)
+    with open(lab.path("usr/local/sbin/auto-sec-detect"), "a", encoding="utf-8") as fh:
+        fh.write("\n# (lab) an older release of this program\n")
+    check(WHO, "a15 (lab) the settings have no `breakin` key and the program differs, as after 0.7; detection is on",
+          "breakin" not in read(conf) and lab.status().get("verdict") == "on" and lab.status().get("breakin_verdict") == "off", lab.status())
+    lab.calls()
+    v = bk(ctx, detection_test_alert=False)
+    before = snap(L)
+    r = lab.play(v, args=["-e", "autosec_plan_only=true"])
+    lines = [
+        "08 detection: write: folders, root only (0700): %s/var/lib/auto-sec/breakin" % L,
+        "replace: %s/usr/local/sbin/auto-sec-detect" % L,
+        "write: %s/usr/local/sbin/auto-sec-breakin" % L,
+        "replace: %s/etc/auto-sec/detect.conf (0600): " % L,
+        "journal reader only; break-in alerts: on; TEST MODE",
+        "write: %s/etc/auto-sec/breakin.conf (0600): learning time 7 days; " % L,
+        "write: %s/etc/systemd/system/%s" % (L, BK_UNIT),
+        "restart: auto-sec-alert.service: the sender (restart)",
+        "restart: auto-sec-login-watch.service: the journal reader (restart)",
+        "start: %s: the break-in watcher (start at boot) (start)" % BK_UNIT,
+        BK_NOW % ("when a login looks around, ", "7 days"),
+        "server: 6 files, 0 packages, 3 services (re)started, 0 firewall rules, 1 outside service(s) called",
+    ]
+    eq(WHO, "a15 the plan on a server with login alerts: the three new files, the folder, the new unit, the program and the settings "
+            "replaced, the two restarts, what will be sent from now on",
+       ([ln for ln in lines if not r.has(ln)], r.rc), ([], 0))
+    check(WHO, "a15 ... and no PAM line, no daemon-reload (the unit file is new), no second 'a message at every login' line",
+          not r.has("pam-auth-update") and not r.has("daemon-reload: systemd") and not r.has("a message at every login that is not quiet")
+          and r.out["plan"]["bk_fresh"] is True and r.out["plan"]["fresh"] is False and diff(before, snap(L)) == [] and lab.calls() == [],
+          (r.out and r.out["plan"], r.n[-900:]))
+    # The watcher does not come up. (With autosec_require_approval the run needs your OK
+    # for exactly the plan above: its id.)
+    pid = r.plan_id()
+    r = lab.play(dict(v, autosec_require_approval=True), args=["-e", "autosec_approve=" + pid], env={"LAB_BREAKIN_DOWN": "1"})
+    check(WHO, "a15 the plan id of that plan is your OK for the run that makes it (no R00-4, no R00-5)",
+          bool(pid) and r.plan_id() == pid and not r.has("[R00-4]") and not r.has("[R00-5]"), (pid, r.plan_id()))
+    check(WHO, "a15 M08-7: the watcher is installed but does not answer as running: the run stops and says where to look",
+          r.rc != 0 and r.has("[M08-7] Break-in alerts are installed on localhost, but the watcher does not answer as running: "
+                              "break-in alerts: DEAD since it was installed (the break-in watcher is not running (%s: failed))" % BK_UNIT)
+          and r.has("Login alerts work. On the server: sudo auto-sec-breakin status; journalctl -u auto-sec-breakin-watch -n 30"),
+          (r.rc, r.n[-900:]))
+    st = lab.status()
+    eq(WHO, "a15 ... login alerts were installed and proven before that: on, and their status names the watcher as the problem",
+       (st.get("verdict"), st.get("breakin_verdict"), lab.calls()),
+       ("on", "dead", ["restart auto-sec-alert.service", "restart auto-sec-login-watch.service", "start " + BK_UNIT]))
+    r = lab.play(v)
+    check(WHO, "a15 the next run starts the watcher: on, and nothing else is written",
+          r.rc == 0 and lab.calls() == ["start " + BK_UNIT] and r.after["bk_status"]["verdict"] == "on"
+          and not r.has("write: %s/usr/local/sbin/auto-sec-breakin" % L) and lab.status().get("breakin_verdict") == "on"
+          and lab.status().get("problems") == [], (r.rc, lab.status(), r.n[-700:]))
+    eq(WHO, "a15 no message went out in these runs (detection_test_alert: false, and no stop message during a run)", ctx.sink.new(wait=2), [])
+    timer(ctx, lab, "a15")
+
+    # a login with the quiet key: the sender notes it for the watcher
+    lab.event(fixture(kind="accepted", method="publickey", user="root", fp=QUIET_FP))
+    end = time.monotonic() + 15
+    while time.monotonic() < end and not os.path.isdir(lab.path(LOGINS)):
+        time.sleep(0.3)
+    marks = sorted(os.listdir(lab.path(LOGINS))) if os.path.isdir(lab.path(LOGINS)) else None
+    check(WHO, "a15 with breakin = true the real sender keeps a note about a login for the watcher (a quiet one: no message)",
+          bool(marks) and all(m.isdigit() for m in marks) and read(lab.path(LOGINS + "/" + marks[0])).startswith("q ")
+          and ctx.sink.new(wait=2) == [], marks)
+    lab.kept = True             # a16 takes the break-in part out of this lab
+    ctx.bk_later = lab
+
+
+# --------------------------------------------------------------------- a16
+@group
+def a16_breakin_removal(ctx):
+    """Break-in alerts taken out alone (-e detection_breakin_remove=true), and with everything (-e detection_remove=true)"""
+    lab = bk_installed(ctx, "bk_later", "bk-rm")
+    if lab is None:
+        return
+    L = lab.root
+    watcher_files(lab, every=True)
+    timer(ctx, lab, "a16")
+    v = bk(ctx, detection_breakin=False, detection_test_alert=False)
+    rm = dict(v, detection_breakin_remove=True)
+
+    # refusals first: nothing may change
+    before = snap(L, skip=("var/lib/auto-sec/detect/state.json",))
+    open(os.path.join(lab.sd, "pending"), "w").close()
+    r = lab.play(rm)
+    os.remove(os.path.join(lab.sd, "pending"))
+    check(WHO, "a16 R08-5: taking the watcher's unit out ends with a daemon-reload, which would load unit edits of yours: refused",
+          r.rc != 0 and r.has("[R08-5] localhost has unit edits systemd has not loaded yet: lab-edited.service. Taking the break-in "
+                              "watcher's unit out ends with a daemon-reload, which would load them too.") and r.has(NOTHING), (r.rc, r.n[-600:]))
+    text = read(lab.path(BK_CONF))
+    pam.write(lab.path(BK_CONF), text.split("\n", 1)[1], 0o600)
+    r = lab.play(rm)
+    check(WHO, "a16 R08-3: the watcher's settings lost auto_sec's header line: nothing of it is removed",
+          r.rc != 0 and r.has("[R08-3] %s on localhost is not auto_sec's" % lab.path(BK_CONF)) and r.has(NOTHING), (r.rc, r.n[-600:]))
+    pam.write(lab.path(BK_CONF), text, 0o600)
+    eq(WHO, "a16 ... after both refusals nothing changed, nothing was stopped, no message was sent",
+       (diff(before, snap(L, skip=("var/lib/auto-sec/detect/state.json",))), lab.calls(), ctx.sink.new()), ([], [], []))
+
+    # the plan
+    r = lab.play(rm, args=["-e", "autosec_plan_only=true"])
+    lines = [
+        "08 detection: network-call: one last message, from the server to api.telegram.org: break-in alerts are being taken out "
+        "(login alerts stay)",
+        "replace: %s/etc/auto-sec/detect.conf (0600): " % L,
+        "journal reader only; break-in alerts: off; TEST MODE",
+        "restart: auto-sec-alert.service: the sender (restart)",
+        "restart: auto-sec-login-watch.service: the journal reader (restart)",
+        "stop: " + BK_UNIT,
+        "remove: %s/%s (a link)" % (L, BK_LINK),
+        "remove: %s/%s" % (L, BK_UNIT_FILE),
+        "remove: %s/%s" % (L, BK_CONF),
+        "remove: %s/%s" % (L, BK_BIN),
+        "remove: the break-in watcher's own files in %s/%s and the sender's notes about each login in %s/%s, then the folders that are "
+        "empty: %s/%s, %s/%s" % (L, BK_DIR, L, LOGINS, L, LOGINS, L, BK_DIR),
+        "daemon-reload: systemd (the break-in watcher's unit is gone)",
+        "server: 1 files, 0 packages, 3 services (re)started, 0 firewall rules, 1 outside service(s) called, 5 removed, 1 unit(s) stopped",
+        "08 removal: a file that is not auto_sec's stays, and so does its folder",
+    ]
+    eq(WHO, "a16 the plan of the removal: the last message, the settings rewritten, the two restarts, the unit stopped, every link, "
+            "file and folder that goes, the daemon-reload",
+       ([ln for ln in lines if not r.has(ln)], r.rc), ([], 0))
+    check(WHO, "a16 ... nothing of PAM, no undo, and the report line says what the run will do",
+          not r.has("pam-auth-update") and not r.has("the automatic undo") and not r.has("[N08-10]")
+          and r.out["bk_report"] == "being taken out by this run (-e detection_breakin_remove=true)"
+          and r.out["plan"]["bk_rm"] == {"files": ["breakin_watch", "breakin_conf", "breakin"], "links": [BK_UNIT],
+                                         "dirs": [lab.path(LOGINS), lab.path(BK_DIR)], "stop": [BK_UNIT]},
+          (r.out and r.out["plan"], r.n[-600:]))
+    eq(WHO, "a16 ... and the plan changed nothing", (diff(before, snap(L, skip=("var/lib/auto-sec/detect/state.json",))), lab.calls(), ctx.sink.new()),
+       ([], [], []))
+    pid = r.plan_id()
+    r = lab.play(rm, args=["--check"])
+    check(WHO, "a16 --check: says what the real run takes out, and takes nothing out; the same plan has the same id",
+          r.rc == 0 and r.has("takes the break-in alerts out (stops %s, removes %s/%s" % (BK_UNIT, L, BK_UNIT_FILE))
+          and diff(before, snap(L, skip=("var/lib/auto-sec/detect/state.json",))) == [] and lab.calls() == [] and ctx.sink.new() == []
+          and bool(pid) and r.plan_id() == pid, (r.rc, pid, r.plan_id(), r.n[-700:]))
+    r = lab.play(dict(rm, autosec_require_approval=True))
+    check(WHO, "a16 with autosec_require_approval the removal needs your OK like any change (R00-4), and nothing is taken out without it",
+          r.rc != 0 and r.has("[R00-4]") and r.plan_id() == pid and diff(before, snap(L, skip=("var/lib/auto-sec/detect/state.json",))) == []
+          and lab.calls() == [] and ctx.sink.new() == [], (r.rc, r.plan_id(), r.n[-500:]))
+
+    # a file of yours in the watcher's folder stays, and the run says so
+    pam.write(lab.path(BK_DIR + "/notes-of-mine.txt"), "mine\n")
+    with open(os.path.join(ctx.sink.dir, "mode"), "w", encoding="ascii") as fh:
+        fh.write("500 2\n")                     # Telegram cannot be reached for the two tries of the last message
+    lab.marks()
+    half = half_note(lab)
+    r = lab.play(dict(rm, autosec_require_approval=True), args=["-e", "autosec_approve=" + pid])
+    check(WHO, "a16 the last message cannot be sent: the run says so and goes on, like the removal of everything",
+          r.has('WARNING: the message "break-in alerts are being taken out" could not be sent from localhost. The removal goes on.'), r.n[-900:])
+    check(WHO, "a16 a file of yours in the watcher's folder: it stays, its folder stays, and the run stops and names the folder",
+          r.rc != 0 and r.has("After the removal of the break-in alerts, these are still on localhost: %s/%s" % (L, BK_DIR))
+          and r.has("left %s/%s" % (L, BK_DIR)) and r.has("Login alerts are not touched by this")
+          and bk_things(lab) == [BK_DIR, BK_DIR + "/notes-of-mine.txt"], (r.rc, bk_things(lab), r.n[-900:]))
+    check(WHO, "a16 ... every file the real watcher's source names for its folder went (each with its .new), and a note about a login "
+               "that the sender had only begun to write: the removal list of the role knows them all",
+          half and bk_things(lab) == [BK_DIR, BK_DIR + "/notes-of-mine.txt"], (half, watcher_names(), bk_things(lab)))
+    eq(WHO, "a16 ... the watcher was stopped after the sender had its new settings, then systemd was told",
+       lab.calls(), ["restart auto-sec-alert.service", "restart auto-sec-login-watch.service", "stop " + BK_UNIT, "daemon-reload",
+                     "reset-failed " + BK_UNIT])
+    stopped = lab.marks()
+    check(WHO, "a16 ... all of it while the mark of a running auto_sec run was fresh: the stopped watcher sends no 'the watcher was stopped'",
+          [(verb, u) for verb, u, _age in stopped] == [("restart", "auto-sec-alert.service"), ("restart", "auto-sec-login-watch.service"),
+                                                       ("stop", BK_UNIT)] and all(age is not None and age < 300 for _v, _u, age in stopped),
+          stopped)
+    os.remove(lab.path(BK_DIR + "/notes-of-mine.txt"))
+    ctx.sink.new(wait=2)
+    r = lab.play(rm)
+    check(WHO, "a16 the next removal run takes the empty folder out and has nothing else to do",
+          r.rc == 0 and r.has("remove: the break-in watcher's own files in %s/%s, then the folders that are empty: %s/%s" % (L, BK_DIR, L, BK_DIR))
+          and not r.has("network-call: one last message") and not r.has("stop: " + BK_UNIT) and bk_things(lab) == [] and lab.calls() == [],
+          (r.rc, bk_things(lab), r.n[-900:]))
+    st = lab.status()
+    eq(WHO, "a16 login alerts stay and work: on, no problem, and the settings say breakin = false",
+       (st.get("verdict"), st.get("breakin_verdict"), st.get("problems"), lab.conf("detect.conf", "detect").get("breakin"),
+        r.after["bk_report"], r.after["status"]["verdict"]),
+       ("on", "off", [], "false", "taken out by this run (-e detection_breakin_remove=true)", "on"))
+    lab.event(fixture(kind="accepted", method="password", user="root"))
+    msgs = ctx.sink.new(wait=15)
+    check(WHO, "a16 ... a root login with a password still sends its alert, and no note for the watcher is kept any more",
+          len(msgs) == 1 and "root logged in over SSH with a PASSWORD" in msgs[0] and not os.path.exists(lab.path(LOGINS)), msgs)
+    r = lab.play(rm)
+    check(WHO, "a16 a removal run where nothing of the break-in alerts is left: no change, and it says so",
+          r.rc == 0 and r.has("08 detection: no change") and r.has("removal: nothing of auto_sec's break-in alerts is on this server")
+          and lab.calls() == [] and ctx.sink.new() == [], (r.rc, r.n[-600:]))
+    lab.stop()                  # this lab is done
+
+    # the whole removal in one run, on the lab of a14: the messages and their order
+    lab = bk_installed(ctx, "bk_lab", "bk-rm2")
+    if lab is None:
+        return
+    L = lab.root
+    watcher_files(lab, every=True)
+    timer(ctx, lab, "a16, the lab of a14")
+    half_note(lab)
+    r = lab.play(bk(ctx, detection_breakin=False, detection_breakin_remove=True))
+    msgs = ctx.sink.new(wait=8, want=2)
+    check(WHO, "a16 the removal in one run passes: first the message that break-in alerts are being taken out, then the test message",
+          r.rc == 0 and len(msgs) == 2
+          and msgs[0].startswith("auto_sec: break-in alerts are being taken out of localhost by an auto_sec run (-e detection_breakin_remove=true)")
+          and "Login alerts stay." in msgs[0] and msgs[1].startswith("auto_sec test "), (r.rc, msgs, r.n[-1200:]))
+    eq(WHO, "a16 ... nothing of the break-in part is left: no unit, link, file, folder, and no note about a login",
+       (bk_things(lab), lab.calls()),
+       ([], ["restart auto-sec-alert.service", "restart auto-sec-login-watch.service", "stop " + BK_UNIT, "daemon-reload",
+             "reset-failed " + BK_UNIT]))
+    check(WHO, "a16 ... the result says it, and login alerts are on",
+          r.has("Break-in alerts are out of localhost. Login alerts stay and keep working") and lab.status().get("verdict") == "on"
+          and lab.status().get("problems") == [], lab.status())
+    lab.stop()                  # this lab is done
+
+    # everything at once: -e detection_remove=true on a server with break-in alerts
+    lab = Lab(ctx, "bk-all")
+    L = lab.root
+    pristine = snap(L)
+    r = lab.play(bk(ctx, detection_test_alert=False))
+    if not eq(WHO, "a16 (lab) an install with break-in alerts", r.rc, 0):
+        info(WHO, "log: " + r.n[-1500:])
+        return
+    watcher_files(lab, every=True)
+    quiet_login(ctx, lab)
+    r = lab.play(OFF_BK, args=["-e", "autosec_plan_only=true"])
+    units = UNITS + [BK_UNIT]
+    lines = (["08 detection: network-call: one last message, from the server to api.telegram.org: login alerts are being taken out"]
+             + ["stop: " + u for u in units]
+             + ["remove: %s/%s (a link)" % (L, BK_LINK), "remove: %s/%s" % (L, BK_UNIT_FILE), "remove: %s/%s" % (L, BK_CONF),
+                "remove: %s/%s" % (L, BK_BIN), "remove: %s/usr/local/sbin/auto-sec-detect" % L,
+                "remove: auto_sec's own files in %s/var/spool/auto-sec/events, %s/var/lib/auto-sec/detect, %s/%s and %s/%s, then the folders "
+                "that are empty: %s/etc/auto-sec, %s/var/spool/auto-sec, %s/var/spool/auto-sec/events, %s/var/lib/auto-sec/detect, %s/%s, %s/%s"
+                % (L, L, L, LOGINS, L, BK_DIR, L, L, L, L, L, BK_DIR, L, LOGINS),
+                "daemon-reload: systemd (the detection units are gone)",
+                "server: 0 files, 0 packages, 1 services (re)started, 0 firewall rules, 1 outside service(s) called, 20 removed, 6 unit(s) stopped"])
+    eq(WHO, "a16 the removal of everything, plan only: the watcher's unit, link, files and folders are listed with the rest",
+       ([ln for ln in lines if not r.has(ln)], r.rc, r.out and r.out["bk_report"]), ([], 0, "being taken out by this run (-e detection_remove=true)"))
+    pid = r.plan_id()
+    lab.marks()
+    half_note(lab)
+    r = lab.play(dict(OFF_BK, autosec_require_approval=True), args=["-e", "autosec_approve=" + pid])
+    msgs = ctx.sink.new(wait=5)
+    check(WHO, "a16 the removal of everything passes with the id of that plan as your OK, with one last message (login alerts are being "
+               "taken out)",
+          r.rc == 0 and bool(pid) and r.plan_id() == pid and len(msgs) == 1
+          and msgs[0].startswith("auto_sec: login alerts are being taken out of localhost"), (r.rc, pid, r.plan_id(), msgs, r.n[-1200:]))
+    stopped = lab.marks()
+    check(WHO, "a16 ... every unit was stopped while the mark of a running auto_sec run was fresh",
+          sorted(u for verb, u, _age in stopped if verb == "stop") == sorted(units + ["auto-sec-alive.service", "auto-sec-check.service"])
+          and all(age is not None and age < 300 for _v, _u, age in stopped), stopped)
+    eq(WHO, "a16 ... systemd: the watcher is stopped first, then the others, then daemon-reload",
+       lab.calls(), ["stop " + " ".join(reversed(units)) + " auto-sec-alive.service auto-sec-check.service", "daemon-reload",
+                     "reset-failed auto-sec-notify@*.service " + BK_UNIT])
+    eq(WHO, "a16 ... the lab tree is as it was before the install, but for two empty folders others may share",
+       (diff(pristine, snap(L)), r.after["bk_report"], r.after["report"]),
+       (["etc/systemd/system/paths.target.wants", "var/lib/auto-sec"], "taken out by this run (-e detection_remove=true)",
+        "taken out by this run (-e detection_remove=true)"))
+
+    # the secrets, once more over every run of the suite, with an install of both parts at -vvv --diff
+    lab = Lab(ctx, "bk-vvv")
+    r = lab.play(bk(ctx), args=["-vvv", "--diff"])
+    eq(WHO, "a16 an install with break-in alerts at -vvv --diff passes", r.rc, 0)
+    ctx.sink.new(wait=3)
+    check(WHO, "a16 the Telegram token is in no output of any run of this suite (%d runs)" % len(ctx.logs),
+          all(TOKEN not in log and TOKEN.split(":")[1] not in log for log in ctx.logs))
+    check(WHO, "a16 it is in the sender's settings file, and in no file of the break-in part",
+          TOKEN in read(lab.path("etc/auto-sec/detect.conf"))
+          and [rel for rel, (kind, _m, _h) in snap(lab.root).items() if kind == "file" and rel != "etc/auto-sec/detect.conf"
+               and TOKEN.encode() in open(lab.path(rel), "rb").read()] == [])
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ansible", required=True)
@@ -1187,10 +2021,19 @@ def main():
         for fn in GROUPS:
             if a.only and not any(fn.__name__.startswith(o) for o in a.only.split(",")):
                 continue
+            made = len(ctx.labs)
             try:
                 fn(ctx)
             except Exception:  # noqa: BLE001 - one broken group must not hide the others
                 check(WHO, "%s: the checks of this group ran to the end" % fn.__name__, False, traceback.format_exc()[-900:])
+            # A group's senders end with the group. The lab has no timer that runs the checker, and
+            # a sender says so in the chat after its first 10 minutes ("the checker ... is not
+            # running"). All labs share one fake Telegram, so the message of a sender that was left
+            # running would land in the middle of a later group's checks. (A lab that a later group
+            # goes on with is kept, and plays the timer itself: see timer().)
+            for lab in ctx.labs[made:]:
+                if not lab.kept:
+                    lab.stop()
     finally:
         ctx.close()
     print("test_role: %d passed, %d failed" % (pam.COUNT["pass"], pam.COUNT["fail"]))

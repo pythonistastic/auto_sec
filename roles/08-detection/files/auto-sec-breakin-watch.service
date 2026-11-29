@@ -1,0 +1,47 @@
+# Written by auto_sec (role 08). auto_sec changes this file only while this line is first.
+#
+# The watcher of auto_sec's break-in alerts. The kernel tells it about
+# every program that is started; once a minute it looks at the places
+# intruders use to come back. When something is new or strange it writes
+# one small notice file into /var/spool/auto-sec/events, and the sender
+# (auto-sec-alert.service) turns that into a Telegram message. It only
+# receives notices from the kernel: it cannot stop, slow or refuse any
+# program. It restarts by itself. When it stops or fails, a unit of its
+# own says so (auto-sec-notify@.service), and the checker says so again
+# within 5 minutes (auto-sec-check.timer).
+[Unit]
+Description=auto_sec break-in alerts: the watcher
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/auto-sec-breakin watch
+Restart=always
+RestartSec=5
+ExecStopPost=-/usr/bin/systemctl --no-block start auto-sec-notify@%n.service
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+# It talks to the kernel only: no internet address family, and no IP traffic at all.
+RestrictAddressFamilies=AF_NETLINK AF_UNIX
+IPAddressDeny=any
+# The four rights it needs, and no other: fanotify marks, the process
+# connector, reading every file, reading other processes' /proc entries.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+MemoryMax=200M
+ReadWritePaths=/var/spool/auto-sec /var/lib/auto-sec/breakin
+
+[Install]
+WantedBy=multi-user.target

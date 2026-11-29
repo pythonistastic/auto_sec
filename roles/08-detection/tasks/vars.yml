@@ -10,6 +10,12 @@
 #          would be told (auto_sec 0.5 stayed silent there).
 #   R08-2  detection_remove (a one-off -e switch) only together with
 #          detection_enabled: false
+#   R08-9  detection_breakin: true needs detection_enabled: true: break-in
+#          alerts go out through the sender of the login alerts
+#   R08-10 detection_breakin_remove (a one-off -e switch) only together
+#          with detection_breakin: false, and with detection_enabled: true
+#          (it leaves login alerts working; -e detection_remove=true takes
+#          everything out)
 #   and the shape of every detection_* value.
 #
 # Sets, on every host:
@@ -22,6 +28,12 @@
 #   _det_test_forced     bool  -e detection_test_alert=true was passed
 #   _det_test_install    bool  a test message when detection is installed or changed
 #   _det_ci_api          str   auto_sec's own CI only: the fake Telegram's address
+#   _det_breakin_wanted  bool  detection_breakin
+#   _det_breakin_remove  bool  detection_breakin_remove
+#   _det_breakin_days    int   detection_breakin_learning_days
+#   _det_breakin_commands  bool  detection_breakin_commands
+#   _det_breakin_recon   bool  detection_breakin_recon
+#   _det_breakin_ignore  list  unit names or patterns
 
 - name: "Detection vars: the on/off switches are true or false"
   ansible.builtin.assert:
@@ -38,9 +50,25 @@
       detection_remove ({{ detection_remove | default(false) | string | truncate(20) }}) must each be
       true or false. Nothing has been changed.
 
-# The values reach /etc/auto-sec/detect.conf (an INI file) and a systemd
-# timer, so each one has a strict shape. root is refused as a quiet
-# account: a root login is quiet only over SSH, with a key you list.
+- name: "Detection vars: the break-in switches are true or false"
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - (detection_breakin | default(false) | string | lower) in _det_bool_words
+      - (detection_breakin_commands | default(true) | string | lower) in _det_bool_words
+      - (detection_breakin_recon | default(true) | string | lower) in _det_bool_words
+      - (detection_breakin_remove | default(false) | string | lower) in _det_bool_words
+    fail_msg: >-
+      detection_breakin ({{ detection_breakin | default(false) | string | truncate(20) }}),
+      detection_breakin_commands ({{ detection_breakin_commands | default(true) | string | truncate(20) }}),
+      detection_breakin_recon ({{ detection_breakin_recon | default(true) | string | truncate(20) }}) and
+      detection_breakin_remove ({{ detection_breakin_remove | default(false) | string | truncate(20) }}) must each be
+      true or false. Nothing has been changed.
+
+# The values reach /etc/auto-sec/detect.conf and /etc/auto-sec/breakin.conf
+# (INI files) and a systemd timer, so each one has a strict shape. root is
+# refused as a quiet account: a root login is quiet only over SSH, with a
+# key you list.
 - name: "Detection vars: check every value"
   ansible.builtin.set_fact:
     _det_var_errors: >-
@@ -85,6 +113,21 @@
       {%- if rs is not match('^[0-9]{3,4}$') or (rs | int) < 120 or (rs | int) > 1800 -%}
       {%- set _ = errs.append('detection_revert_seconds must be a whole number from 120 to 1800') -%}
       {%- endif -%}
+      {%- set ld = detection_breakin_learning_days | default(7) | string -%}
+      {%- if ld is not match('^[0-9]{1,2}$') or ld is search('[\r\n]') or (ld | int) < 1 or (ld | int) > 30 -%}
+      {%- set _ = errs.append('detection_breakin_learning_days must be a whole number from 1 to 30') -%}
+      {%- endif -%}
+      {%- set iu = detection_breakin_ignore_units | default([]) -%}
+      {%- if iu is string or iu is mapping or iu is not sequence -%}
+      {%- set _ = errs.append('detection_breakin_ignore_units must be a list of unit names, for example [backup-job.service, "my-*.service"]') -%}
+      {%- else -%}
+      {%- for u in iu -%}
+      {%- if u is not string or u is not match(_det_unit_glob_re) or u is search('[\r\n]') -%}
+      {%- set _ = errs.append('detection_breakin_ignore_units item ' ~ loop.index ~ ' is not a unit name (letters, digits and @ . _ : -, with * and ? as wildcards, at most 128 characters)') -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- if iu | length > 64 -%}{%- set _ = errs.append('detection_breakin_ignore_units holds more than 64 names') -%}{%- endif -%}
+      {%- endif -%}
       {{ errs }}
 
 - name: "Detection vars: the detection_* values are valid"
@@ -128,6 +171,12 @@
       {{ (_det_test_cli | bool) and (detection_test_alert | default(true) | string | lower) in _det_yes_words }}
     _det_test_install: "{{ (detection_test_alert | default(true) | string | lower) in _det_yes_words }}"
     _det_ci_api: ""
+    _det_breakin_wanted: "{{ (detection_breakin | default(false) | string | lower) in _det_yes_words }}"
+    _det_breakin_remove: "{{ (detection_breakin_remove | default(false) | string | lower) in _det_yes_words }}"
+    _det_breakin_days: "{{ detection_breakin_learning_days | default(7) | int }}"
+    _det_breakin_commands: "{{ (detection_breakin_commands | default(true) | string | lower) in _det_yes_words }}"
+    _det_breakin_recon: "{{ (detection_breakin_recon | default(true) | string | lower) in _det_yes_words }}"
+    _det_breakin_ignore: "{{ detection_breakin_ignore_units | default([]) | map('string') | unique | list }}"
     # Start values of what the preflight sets, so every later task finds them.
     _det_role_runs: false
     _det_installed: false
@@ -139,6 +188,16 @@
     _det_notes: []
     _det_hook_on: "{{ (detection_login_hook | default(true) | string | lower) in _det_yes_words }}"
     _det_report: "{{ 'not checked in this run' if (detection_enabled | default(false) | string | lower) in _det_yes_words else 'off (detection_enabled: false)' }}"
+    # Break-in alerts: on in this run (the preflight also looks at what an
+    # earlier run installed), their status, and what the report shows.
+    _det_breakin_on: >-
+      {{ (detection_breakin | default(false) | string | lower) in _det_yes_words
+         and (detection_breakin_remove | default(false) | string | lower) not in _det_yes_words }}
+    _det_breakin_there: false
+    _det_bk_status: {}
+    _det_bk_report: "{{ 'not checked in this run' if (detection_breakin | default(false) | string | lower) in _det_yes_words else 'off (detection_breakin: false)' }}"
+    _det_bk_learned: []
+    _det_bk_quiet: []
 
 - name: "Detection R08-2: detection_remove only with detection_enabled: false"
   ansible.builtin.assert:
@@ -148,6 +207,35 @@
       [R08-2] detection_remove and detection_enabled are both true for {{ inventory_hostname }}. To take
       login alerts out, set detection_enabled: false in host_vars and run once with
       -e detection_remove=true. To keep them, drop -e detection_remove. Nothing has been changed.
+
+- name: "Detection R08-9: break-in alerts need login alerts (detection_enabled: true)"
+  ansible.builtin.assert:
+    quiet: true
+    that: not ((_det_breakin_wanted | bool) and not (_det_enabled | bool))
+    fail_msg: >-
+      [R08-9] detection_breakin is true for {{ inventory_hostname }}, but detection_enabled is false.
+      Break-in alerts send their messages through the sender of the login alerts, so they need
+      detection_enabled: true. Set detection_enabled: true, or set detection_breakin: false.
+      {{ 'To take everything out with -e detection_remove=true, set detection_breakin: false as well. '
+         if (_det_remove | bool) else '' }}Nothing has been changed.
+
+- name: "Detection R08-10: detection_breakin_remove only with detection_breakin: false and detection_enabled: true"
+  when: _det_breakin_remove | bool
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - not (_det_breakin_wanted | bool)
+      - (_det_enabled | bool) or (_det_remove | bool)
+    fail_msg: >-
+      [R08-10] {{ ('detection_breakin_remove and detection_breakin are both true for ' ~ inventory_hostname
+                   ~ '. To take break-in alerts out, set detection_breakin: false in host_vars and run once with'
+                   ~ ' -e detection_breakin_remove=true. To keep them, drop -e detection_breakin_remove.')
+                  if (_det_breakin_wanted | bool) else
+                  ('detection_breakin_remove is set for ' ~ inventory_hostname ~ ', but detection_enabled is false.'
+                   ~ ' This switch takes only the break-in alerts out and leaves login alerts working, so it needs'
+                   ~ ' detection_enabled: true in the same run. To take everything out, login alerts too, use'
+                   ~ ' -e detection_remove=true instead.') }}
+      Nothing has been changed.
 
 - name: "Detection R08-1: login alerts need a Telegram bot token and a chat id"
   when: _det_enabled | bool
@@ -207,7 +295,9 @@
   ansible.builtin.set_fact:
     _det_ci_api: "{{ autosec_ci_detect_api }}"
 
-# Names of later stages of 0.7. They do nothing in this release.
+# Names of later stages. They do nothing in this release. (The "a login
+# looks around" alert, which 0.7 listed here as detection_recon, is part
+# of the break-in alerts now: detection_breakin_recon.)
 - name: "Detection N08-7: settings this release does not have yet"
   when: _det_later | length > 0
   ansible.builtin.debug:
@@ -215,4 +305,4 @@
       [N08-7] INFO: {{ _det_later | join(', ') }} {{ 'is' if (_det_later | length == 1) else 'are' }} set,
       but this release has no such feature yet: nothing is installed or removed for it.
   vars:
-    _det_later: "{{ query('ansible.builtin.varnames', '^(detection_recon|detection_remove_legacy)$') | sort }}"
+    _det_later: "{{ query('ansible.builtin.varnames', '^(detection_remove_legacy)$') | sort }}"

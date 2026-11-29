@@ -301,7 +301,9 @@ a strict pattern check or a filter (printable ASCII, braces replaced by `?`).
   `ufw status verbose` and `fail2ban-client status` is written into the report, after it
   is filtered (printable ASCII, a backtick becomes `'`, braces become `?`). The report is
   a file for you, written only on the controller (`reports/`, 0600), never on the server
-  and never read by auto_sec again.
+  and never read by auto_sec again. (0.8 adds two more texts from the server to the
+  report, under the same filter: what the break-in watcher learned and the watched
+  places that changed. See "What break-in alerts read and write" below.)
 
 ### What login alerts read and write (role 08, 0.7)
 
@@ -425,7 +427,8 @@ client chooses parts of them (an account name, a host name, a command line).
 - sudo's line holds the working folder and the command, which the user chose. A line
   with more than one ` ; USER=` or ` ; COMMAND=` cannot be read safely: the message then
   says exactly that, and names no target account. Of a command only the program's name
-  is used, and only to decide "is it a shell". Arguments are never stored or sent.
+  is used, and only to decide "is it a shell". Arguments are never stored or sent by
+  login alerts. (Break-in alerts, 0.8, do show commands: see the next section.)
 - An event from the journal and an event from the hook belong to one login when they
   carry the same process id, which comes from journald and from `/proc`, not from the
   line's text.
@@ -438,6 +441,240 @@ alert) and nothing more that we know of. **What root on the server can do:** eve
 including switching the alerts off; the "watcher stopped" message and the checker make
 that visible only if the attacker does not also block them. Login alerts are not a
 defence against root.
+
+### What break-in alerts read and write (role 08, 0.8)
+
+Break-in alerts are off unless `detection_breakin: true` is set (with
+`detection_enabled: true`). They differ from login alerts in one point that matters here:
+**their messages do show commands that were run on the server**, after a rule has hidden
+every word that could be a password. Everything below follows from that.
+
+There are two sides again: what a run reads, and what the installed watcher does on the
+server afterwards.
+
+**What a run reads**, on top of what it reads for login alerts. All of it is only
+compared, shown, or used to refuse a run. There is **one documented exception, for file
+content**: two lists from the watcher go into the report (the status and the learned
+list below).
+
+- **auto_sec's own files.** The same shell command as for login alerts also looks at the
+  three files of the break-in part (the watcher, its settings, its unit), its folder, its
+  boot link and the sender's folder of login markers: absent, a file (SHA-256, and a yes
+  or no about the header line), a folder (mode and owner) or a link.
+- **The kernel probe**, only with `detection_breakin: true`. The preflight puts a copy of
+  the watcher into its scratch folder (`/run/auto-sec/det-sim`, tmpfs, root only, removed
+  again) and runs `python3 -I <copy> probe`. The probe asks the kernel for the two kinds
+  of notices the watcher needs (it subscribes to process events and sets one fanotify
+  mark on the root file system; to see that process events really arrive it starts one
+  child process of its own, which ends at once), closes both again and prints one line.
+  It reads no settings, writes nothing and leaves nothing behind, so it also runs in
+  `--check`. The run reads that line strictly: one JSON object with exactly three
+  yes-or-no fields and one short text, or it counts as no answer. A "no" stops the run
+  before any change (R08-8). The text is shown after the usual filter.
+- **The watcher's status.** When the watcher and its settings are auto_sec's own files,
+  the run asks the installed `auto-sec-breakin status --json`. Of the answer it takes
+  fixed words (`on`, `dead`, `absent`; `learning`, `armed`), a yes or no, one line of
+  text, and up to 20 lines about watched places that changed while no alert was sent.
+  The line and those 20 lines are shown in the plan's notes (N08-11) and in the report,
+  each after the filter (printable ASCII, braces replaced by `?`, cut to a fixed length).
+  After an install the run asks once more, until the answer is `on` (M08-7).
+- **What the watcher learned (the exception).** Only when the report is part of the run,
+  the preflight asks `auto-sec-breakin learned --json`: unit names and the paths of the
+  programs each service started. Up to 40 services with 12 programs each are written
+  into the report, after the same filter as the report's `ufw` text (printable ASCII, a
+  backtick becomes `'`, braces become `?`), cut, and inside a code block. A unit name or
+  a program path can be chosen by whoever can start a program on the server, so this is
+  host text in a file. The same holds for the lines about changed places from the
+  status, which go into the report in a second code block. The file is for you to read,
+  written only on the controller (`reports/`, 0600), never on the server, and auto_sec
+  never reads it again.
+- The installed program runs as root on the server, and whoever is root there can change
+  it. Its answers are treated like any other host data: nothing of them becomes a
+  variable value or part of a command, and the lab tests feed the role an
+  `auto-sec-breakin` that answers with braces, control characters, wrong types and far
+  too much.
+
+**What the run writes on the server** is in the plan before the first file is written.
+`/etc/auto-sec/breakin.conf` holds four values from your variables, each checked for its
+shape (a number from 1 to 30, two yes-or-no values, unit names that match a strict
+pattern). It holds no secret. A fifth line, `test_mode = true`, is written only in
+auto_sec's own CI, under the same guard as the fake Telegram address. It lets a test end
+the learning time at once, and it shortens the quiet time after the watcher's first
+start from 15 minutes to one. `status` says TEST MODE loudly, and so does the plan.
+
+**The watcher** (`/usr/local/sbin/auto-sec-breakin`, run as root by
+`auto-sec-breakin-watch.service`).
+
+What it reads:
+
+- **Two kinds of notices from the kernel.** Process events (the process connector, a
+  netlink socket): every fork, exec and exit, with process ids. And fanotify
+  `FAN_OPEN_EXEC` notices: the file a process opens to run it, with one mark per file
+  system. Both are notifications, not permission events: the watcher cannot hold up,
+  slow or refuse any program, and when it dies the server runs on as before.
+- **`/proc`**, for a process that started a program: its cgroup (this names the
+  service), its command line, the path of its program, its parent and its working
+  folder. To decide whether a service answers the network: the list of listening TCP
+  sockets (`/proc/net/tcp`, `/proc/net/tcp6`), and the program names and open files of
+  the processes in that service's own cgroup, only to see whether one of them is a
+  known server program or holds such a socket. For a login's greeting
+  (the commands `pam_motd` runs at every SSH login, which must not count as "looking
+  around"): the environment of that one `run-parts` process, only to see that it holds
+  nothing but a `PATH`. No environment is kept or sent.
+- **The watched places, once a minute**, through process 1's view of the file system
+  (`/proc/1/root`): the `authorized_keys` files (and the key files the SSH server's
+  `AuthorizedKeysFile` setting names), the shell start files, `~/.ssh/environment`,
+  `~/.pam_environment`, `~/.forward`, `~/.procmailrc` and the own systemd units of root
+  and of every account; the SSH server's
+  settings; `/etc/passwd`, `/etc/group`, `/etc/shadow`; the sudo, doas and polkit rules;
+  cron and at jobs; systemd's unit files, timers and boot links; the files that run at
+  every start or login (`/etc/ld.so.preload`, `/etc/profile.d`, `/etc/pam.d` and
+  others); and the system's hook folders (modprobe, tmpfiles, sysctl, binfmt, xinetd
+  and inetd, network hooks, bash completion). The full table is `PLACES` in the
+  program. Keys that a program hands out (`AuthorizedKeysCommand`) are not seen;
+  `status` says so. Before it touches a path that an
+  account can shape, the watcher reads the mount table and stays away from a file
+  system an account mounted there (one that never answers would stop it); such a mount
+  over a watched place is told once. Of a file it
+  keeps the type, size, mode, owner and times and a cut SHA-256 of its first megabyte;
+  of a link its target; of a key its type, its SHA256 fingerprint, a short hash of its
+  options, and its comment; of an account its name, user id and shell.
+- **dpkg's records** (`/var/lib/dpkg/status`, `/var/lib/dpkg/info/*.md5sums`, the lock
+  files), only when a watched file under `/etc` or systemd's unit folders changed: a
+  file that matches the checksum its package recorded is an update, not an alert.
+- **Login sessions** (`/run/systemd/sessions/*`): the process that opened a session, the
+  account, the remote host, the terminal. And the **login markers** the sender writes
+  for it (next item but one).
+- Its own settings, its own folder, the mark of a running auto_sec run
+  (`/run/auto-sec/detect-planned`) and the names of the server's top folders.
+
+What it keeps, all of it in `/var/lib/auto-sec/breakin` (0700 root; every file 0600):
+
+- `known.json`: which service started which program, with the time it was first seen.
+- `places.json`: what the watched places looked like at the last look (the values
+  listed above), and the changes that were not told yet.
+- `key`: 32 random bytes, made on this server at the first start.
+- `status.json` and `watch.alive`: what `status`, the daily message and the checker read.
+- **Passwords: exactly what is kept.** For each account in `/etc/shadow` the watcher
+  keeps three things: whether there is a password (none, locked or set), the day the
+  file says it was last changed, and a **keyed fingerprint** of the password field. The
+  fingerprint is HMAC-SHA256 over the field as it stands in the file (that is the stored
+  hash of the password, not the password), keyed with the 32 random bytes of `key`, and
+  cut to 12 hex digits. It can answer one question only: "is this field the same as
+  last time?". **The field itself is never written to any file of the watcher, never put
+  into a message, and never printed by `status` or `learned`.** The lab test searches
+  every file and every notice of the watcher for it. Nobody can test password guesses
+  against 12 digits of a keyed hash without the key, and the key is readable only by
+  root, who can read `/etc/shadow` itself. (`places.json` also holds 8 hex digits that
+  name the key, so that a new key does not make every password look changed.)
+
+**The login markers** (`/var/lib/auto-sec/detect/logins/<process id>`, 0700 root, files
+0600). With `breakin = true` in its settings the sender writes one small file per SSH or
+console login: `q` (a quiet login) or `l` (one that sent an alert), the login's time and
+the account's name. The watcher reads them to know which login sessions are yours: a
+quiet login sends no "is looking around", and for its first 60 minutes the changes it
+makes to watched places are not sent at once (they are told in one message afterwards).
+Only root can write there, so only root can make a login look quiet.
+
+**What goes to Telegram** (to your own chat, through the sender; the watcher itself has
+no network access at all):
+
+- The name of a service, the path of a program, the command line it was started with
+  after the hiding rule, and the name of the program that started it.
+- The path of a changed file in a watched place; an account's name, user id and shell;
+  a key's type, fingerprint and comment; the account and the remote address of a login.
+- Counts and times.
+- **Never:** the content of a file, the password field or its fingerprint, an
+  environment variable, auto_sec's own token.
+- Every value is cut to printable ASCII and a fixed length before it is kept or sent,
+  by the watcher and again by the sender. A message has at most 3000 characters and 60
+  lines.
+
+**The hiding rule, and its limits.** A command line can hold a secret that someone typed
+into it. So a message does not show a command the way it was typed. The rule (`show()`
+in the program) works like this:
+
+- **Always hidden:** what follows a switch whose name says "secret" (`--password`,
+  `--token`, the `-p` of mysql and the like); the `user:password@` part of an address
+  and the values after its `?`; what `echo`, `printf`, `htpasswd` and their like print
+  or store; the pattern of `grep`, `sed` and `awk`; code given to `python -c`,
+  `perl -e`, `php -r` or `node -e` (a message shows `[code hidden: N characters;
+  addresses in it: ...]` in its place); the text of a here-document.
+- **Shown:** the program's name; switches; IP addresses; addresses (URLs) of known
+  kinds, with the parts of them that look like words or file names; plain file paths in
+  the server's real top folders; and, next to a short list of plain system tools only
+  (`id`, `ps`, `ls`, `cat`, `chmod`, `kill`, `systemctl`, `useradd`, `apt-get`, `tar`
+  and some more), loose names and short numbers.
+- **Everything else is hidden as `***`.** Next to every other program (mysql, docker,
+  npm, curl, a program auto_sec does not know) a loose word is hidden, whatever it is.
+- A long command is shown with its beginning and its end.
+
+The limits:
+
+- A secret **is shown** when it is a loose word and: looks exactly like a plain file
+  path in a real folder; looks exactly like an IP address, also with a login name in
+  front (`bob@10.20.30.40`); looks like a host name with a known ending; looks like an
+  internet address whose parts look like words; looks like a switch; stands next to one
+  of the plain system tools (`cat hunter2`); is the value of a switch that is known as
+  harmless and looks like a name (`ssh -p WORD`, `docker run --name WORD`,
+  `curl --proxy WORD`); is the first loose word behind a program with sub-commands, or
+  stands where a program's name stands (`vault hunter2`, `python3 -m hunter2`); or is
+  written as `$NAME` in shell text outside single quotes (it is shown as the variable
+  the shell reads).
+- auto_sec reads a command the way it expects the program to read it. A program it
+  reads wrongly can show more than it should. So the rule hides whatever it is not sure
+  of, and the price is that harmless words are hidden too.
+- The rule has a test of its own (`tests/detection/semantics/test_show.py`): 769
+  commands with secrets of 164 shapes (125,347 tries, none shown outside the limits
+  above), and 7,136 made-up passwords in 24 places (171,241 tries, nothing shown, whole
+  or in pieces). An independent reviewer broke the first version of the rule. It was
+  built again and tried again in two rounds; what those found is fixed and in the
+  tests. A kind of command that is in none of them can still show a secret.
+- With `detection_breakin_commands: false` no command line is put into a message, only
+  the program's path.
+- A secret that a message showed is in your Telegram chat. Change it.
+
+**The trust boundary.**
+
+- The watcher runs as root, with four capabilities and no other (fanotify marks, the
+  process connector, reading every file, reading other processes' `/proc` entries). Its
+  unit allows no network address family but netlink and UNIX sockets and no IP traffic,
+  mounts the system read-only for it, and lets it write only into `/var/spool/auto-sec`
+  and `/var/lib/auto-sec/breakin`.
+- Only root can write its folder, the queue and the login markers (all 0700 root). An
+  ordinary account, or the account of a web app, cannot forge a notice, change what was
+  learned or make a login quiet.
+- What such an account **can** shape is what the watcher reads about it: a command line,
+  the name of a file it creates, the comment of a key, the name of a program. So every
+  such value is cut to printable characters and a fixed length, and no value is ever
+  run: the watcher starts no shell, and the only other program it starts is `systemctl
+  is-active` with fixed words, for `status`.
+- **What an attacker with such an account can do:** make noise, and try to stay under
+  the rules. The README lists the ways that stay open ("The limits, said plainly"): no
+  new program and no change in a watched place; a place to stay that is not on the
+  list; a known program whose content was changed; code that runs inside a shell or
+  another interpreter the service already uses; a service that is not seen as a network
+  service; getting in during the learning days without a dangerous sign; a shell that
+  systemd itself starts as root for a service. A name can be borrowed: a process that
+  builds a view of the file system of its own (a user namespace with its own mounts)
+  can put its file at the path of a known program, and who can change where a path
+  leads between a start and the watcher's look can make a script look like a known
+  one. Programs in containers and of a user's own systemd are counted, not judged.
+  What is new in the first 10 minutes after a boot comes as a note, not as an alert.
+  A file system the watcher cannot look into (mounted by an account over a watched
+  place, FUSE, NFS and their like) hides what lies behind it; the mount is told once.
+  The command line in a message is what a process says about itself a moment after
+  its start: a process can change it, or be gone before it is read.
+- Independent reviews found ways around the first version of the watcher and broke the
+  first version of the rule that hides passwords. Both were built again and tried
+  again before the release. More ways may exist. Break-in alerts make a break-in much
+  harder to hide; they do not make it impossible.
+- **What root on the server can do:** everything. Stop the watcher, delete what it
+  learned, write a quiet marker, change the program. The "watcher stopped" message and
+  the checker make that visible only if the attacker does not block them too. Break-in
+  alerts are not a defence against root, and where a web app runs as root, a hole in it
+  gives root at once.
+- Break-in alerts notice a break-in after its first command. They do not prevent one.
 
 A new use of host data as an argument, a value or file content needs the same kind of
 written exception here, and a review. Treat anything else that crosses this line as a
