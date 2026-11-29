@@ -18,12 +18,14 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: Measure
-        run: sudo -n --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash lab/breakin/run.sh
+      # Rounds 1 and 2 were lab/breakin/run.sh (the measurements). Round 4
+      # is assume.sh: the assumptions the real build rests on.
+      - name: Check the assumptions
+        run: sudo -n --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash lab/breakin/assume.sh
       - name: Keep the raw events
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: lab-breakin-${{ matrix.os }}
-          path: /tmp/lab-breakin/out
+          name: lab-assume-${{ matrix.os }}
+          path: /tmp/lab-assume/out
           if-no-files-found: ignore
