@@ -10,7 +10,18 @@ changes. auto_sec is a personal research project, not a production service — s
 
 ## [Unreleased]
 
-_Nothing yet._
+### Fixed
+
+- **Taking login alerts out could leave one unit marked "failed".** The
+  removal (`-e detection_remove=true`) stops the checker and the daily
+  message. One of them that was at work in that very second ended with
+  a signal, and `systemctl --failed` then listed it, with its file
+  already gone. The removal now forgets the failed mark of every unit
+  it stopped. Nothing else changes: it was a mark in systemd's list,
+  not something that kept running. In 0.7.0 and 0.8.0, `sudo systemctl
+  reset-failed auto-sec-check.service auto-sec-alive.service` clears it.
+  Found by GitHub's live test of 0.8.0, where one of two runs on Ubuntu
+  22.04 hit that second.
 
 ## [0.8.0] - 2026-11-30
 

@@ -123,13 +123,19 @@
       changed_when: true
 
     # A "the watcher was stopped" unit that started after its program was
-    # deleted has failed: forget it too. And a break-in watcher that had
-    # failed before the removal.
+    # deleted has failed: forget it too. And every unit that X4 stopped.
+    # The checker and the daily message are short jobs: one that is at
+    # work in the second of the stop ends with a signal, and systemd
+    # counts that as failed. A unit that had failed before the removal
+    # would stay in systemd's list as well, with its file gone. (A name
+    # that systemd no longer knows only gets a line on stderr: systemctl
+    # goes on with the next one.)
     - name: "Detection removal X6: forget the stop messages of this removal"
       ansible.builtin.command:
         argv: >-
           {{ [_det_systemctl, 'reset-failed', 'auto-sec-notify@*.service']
-             + (_det_plan.rm_stop | select('in', _det_breakin_units) | list) }}
+             + (_det_plan.rm_stop | reverse | list)
+             + ['auto-sec-alive.service', 'auto-sec-check.service'] }}
       changed_when: false
       failed_when: false
 

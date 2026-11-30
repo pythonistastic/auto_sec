@@ -1020,9 +1020,10 @@ def a7_journal_only(ctx):
     msgs = ctx.sink.new(wait=5)
     check(WHO, "a7 one last message says that login alerts are being taken out",
           len(msgs) == 1 and msgs[0].startswith("auto_sec: login alerts are being taken out of localhost by an auto_sec run"), msgs)
-    eq(WHO, "a7 systemd: the units stopped, then daemon-reload",
+    eq(WHO, "a7 systemd: the units stopped, then daemon-reload, then every stopped unit's failed mark is forgotten",
        lab.calls(), ["stop " + " ".join(reversed(UNITS)) + " auto-sec-alive.service auto-sec-check.service", "daemon-reload",
-                     "reset-failed auto-sec-notify@*.service"])
+                     "reset-failed auto-sec-notify@*.service " + " ".join(reversed(UNITS))
+                     + " auto-sec-alive.service auto-sec-check.service"])
     check(WHO, "a7 the sender is gone", not os.path.exists("/proc/%d" % lab.sender_pid()) if lab.sender_pid() else True)
     left = diff(pristine, snap(L))
     eq(WHO, "a7 after the removal the lab tree is as it was before the install, but for two empty folders others may share",
@@ -1984,9 +1985,11 @@ def a16_breakin_removal(ctx):
     check(WHO, "a16 ... every unit was stopped while the mark of a running auto_sec run was fresh",
           sorted(u for verb, u, _age in stopped if verb == "stop") == sorted(units + ["auto-sec-alive.service", "auto-sec-check.service"])
           and all(age is not None and age < 300 for _v, _u, age in stopped), stopped)
-    eq(WHO, "a16 ... systemd: the watcher is stopped first, then the others, then daemon-reload",
+    eq(WHO, "a16 ... systemd: the watcher is stopped first, then the others, then daemon-reload, then every stopped unit's failed "
+            "mark is forgotten",
        lab.calls(), ["stop " + " ".join(reversed(units)) + " auto-sec-alive.service auto-sec-check.service", "daemon-reload",
-                     "reset-failed auto-sec-notify@*.service " + BK_UNIT])
+                     "reset-failed auto-sec-notify@*.service " + " ".join(reversed(units))
+                     + " auto-sec-alive.service auto-sec-check.service"])
     eq(WHO, "a16 ... the lab tree is as it was before the install, but for two empty folders others may share",
        (diff(pristine, snap(L)), r.after["bk_report"], r.after["report"]),
        (["etc/systemd/system/paths.target.wants", "var/lib/auto-sec"], "taken out by this run (-e detection_remove=true)",
