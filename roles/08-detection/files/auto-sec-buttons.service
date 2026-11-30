@@ -1,0 +1,69 @@
+# Written by auto_sec (role 08). auto_sec changes this file only while this line is first.
+#
+# The listener of auto_sec's buttons. It asks Telegram whether a button
+# under an alert was pressed: an outgoing call, no port is opened. It
+# checks who pressed and writes a small order file, "this account pressed
+# button X". What X does was written down by the sender when the alert
+# went out, and the acting program (auto-sec-act.service) reads it there,
+# never from the order. This unit is the only one that reads data from the
+# internet, so it is kept small: it can write into its own two folders and
+# nowhere else, and it has no right beyond that. It restarts by itself.
+# When it stops or fails, a unit of its own says so
+# (auto-sec-notify@.service), and the checker says so again within 5
+# minutes (auto-sec-check.timer).
+[Unit]
+Description=auto_sec buttons: the listener
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/auto-sec-detect listen
+Restart=always
+RestartSec=5
+ExecStopPost=-/usr/bin/systemctl --no-block start auto-sec-notify@%n.service
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+# Only the calls into the kernel that an ordinary service needs.
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
+# It runs as root, because the settings file with the bot's token is
+# root's. But it has none of root's special rights: it cannot read a file
+# that belongs to another account and is closed to others, and it sees no
+# process but its own.
+CapabilityBoundingSet=
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=100M
+# Places it never needs, and that hold what root itself keeps closed:
+# passwords, sudo's rules, the keys of the SSH server, of web certificates
+# and of VPNs, what the hosting provider left behind, containers, backups,
+# logs, cron's tables, and the folders where web apps usually live. They
+# are not there for this unit. (A list like this is never complete: a
+# secret that root keeps somewhere else stays readable for it.)
+InaccessiblePaths=-/etc/shadow -/etc/shadow- -/etc/gshadow -/etc/gshadow- -/etc/sudoers -/etc/sudoers.d -/etc/ssh
+InaccessiblePaths=-/etc/ssl/private -/etc/letsencrypt -/etc/wireguard -/etc/openvpn -/etc/ipsec.secrets -/etc/ipsec.d
+InaccessiblePaths=-/etc/netplan -/etc/cloud -/var/lib/cloud -/var/lib/docker -/var/lib/containerd -/var/lib/private
+InaccessiblePaths=-/var/lib/snapd -/var/backups -/var/log -/var/mail -/var/spool/cron -/var/www
+InaccessiblePaths=-/boot -/opt -/srv -/mnt -/media
+# The orders it writes, and its own state. Not the action records: it must
+# not be able to change what a button does.
+ReadWritePaths=/var/spool/auto-sec/orders /var/lib/auto-sec/detect/listen
+
+[Install]
+WantedBy=multi-user.target

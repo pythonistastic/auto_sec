@@ -1,0 +1,30 @@
+# Written by auto_sec (role 08). auto_sec changes this file only while this line is first.
+#
+# The acting program of auto_sec's buttons. It works through the orders
+# that wait, and ends. For each one it reads what to do from the sender's
+# record, checks it again, and does one of three things: stop a service
+# (systemctl), end a login session (loginctl), lock an SSH key line, and
+# with that block an address (fail2ban-client). The result goes into the
+# queue, and the sender sends it. It has no network. It is not shut into
+# its own folders like the other units: it edits key files in the homes
+# and talks to systemd, logind and fail2ban. When it fails, a unit of its
+# own says so (auto-sec-notify@.service).
+[Unit]
+Description=auto_sec buttons: the acting program
+OnFailure=auto-sec-notify@%n.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/auto-sec-act run
+TimeoutStartSec=300
+NoNewPrivileges=true
+PrivateTmp=true
+IPAddressDeny=any
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectClock=true
+RestrictRealtime=true
+LockPersonality=true
+SystemCallArchitectures=native
+UMask=0077

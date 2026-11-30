@@ -299,7 +299,13 @@ class Lab:
             parts = data[:-1].split(b"\0")
             assert all(b"=" in p for p in parts), parts
             raw = dict(p.split(b"=", 1) for p in parts)
-            assert sorted(raw) == sorted([b"v", b"src", b"kind", b"tag", b"ts", b"short", b"text", b"end"]), sorted(raw)
+            # (0.9: a notice can also carry a hint for auto_sec's buttons, in these six fields and no other)
+            hint = sorted(set(raw) & {b"act", b"unit", b"user", b"fp", b"ses", b"app"})
+            assert sorted(set(raw) - set(hint)) == sorted([b"v", b"src", b"kind", b"tag", b"ts", b"short", b"text", b"end"]), sorted(raw)
+            assert [k for k in (b"act", b"unit", b"user", b"fp", b"ses", b"app") if k in raw] == \
+                [p.split(b"=", 1)[0] for p in parts[5:5 + len(hint)]], parts[:12]      # after ts, before short and text
+            assert not hint or raw.get(b"act") in (b"stop_unit", b"lock_key", b"not_me"), raw
+            assert all(v and all(32 < c < 127 for c in v) for k, v in raw.items() if k in hint), raw
             assert all(c == 10 or 32 <= c < 127 for c in raw[b"text"]), raw[b"text"]
             assert all(32 <= c < 127 for c in raw[b"short"]), raw[b"short"]
             assert 0 < len(raw[b"text"]) <= 3000 and 0 < len(raw[b"short"]) <= 160
@@ -2178,6 +2184,48 @@ class TestSignB(WithWatcher):
         self.ticks(2)
         self.assertEqual([t.split("\n")[0] for t in self.lab.texts()], ["The service api.service started a command line:"])
 
+    def test_an_alert_about_a_service_names_it_for_a_stop_button(self):
+        """0.9: an alert about one .service carries a hint for auto_sec's buttons (act=stop_unit, unit); the text stays as it was; systemd-run's units and notes get none"""
+        self.shell(200)
+        t = self.lab.clock.t
+        self.ticks(2)
+        got = self.lab.notices()
+        self.assertEqual([(n["tag"], n.get("act"), n.get("unit")) for n in got], [("exec", "stop_unit", "web.service")])
+        self.assertEqual([k for k in ("user", "fp", "ses", "app") if k in got[0]], [])
+        self.assertEqual(got[0]["text"].split("\n")[0], "The service web.service started a command line:")
+        self.assertEqual(got[0]["ts"], "%d" % t)
+        # the file: the hint stands behind ts, and short and text come last, as they always did
+        self.assertTrue(mod.write_notice("exec", "one line", "09:00 UTC short", T0, {"act": "stop_unit", "unit": "web.service"}))
+        name = os.listdir(self.lab.queue)[0]
+        self.assertEqual(self.lab.read("/var/spool/auto-sec/events/" + name),
+                         b"v=1\0src=notice\0kind=breakin\0tag=exec\0ts=1795000000\0act=stop_unit\0unit=web.service\0"
+                         b"short=09:00 UTC short\0text=one line\0end=1\0")
+        self.lab.notices()
+        # a value of a hint is cut to printable characters like every other value; an empty one is left out
+        self.assertTrue(mod.write_notice("recon", "x", "s", T0, {"act": "not_me", "user": "ro\x00ot\n", "ses": "", "app": None,
+                                                                 "other": "never written"}))
+        got = self.lab.notices()
+        self.assertEqual((got[0]["act"], got[0]["user"], "ses" in got[0], "app" in got[0]), ("not_me", "ro?ot?", False, False))
+        # the one name that stands for all of systemd-run's units is no unit a button could stop
+        self.assertEqual(mod.stop_hint("web.service"), {"act": "stop_unit", "unit": "web.service"})
+        self.assertEqual((mod.stop_hint("run-*.service"), mod.stop_hint("session-7.scope"), mod.stop_hint("")), (None, None, None))
+        run = "/system.slice/run-u77.service"
+        self.lab.proc(300, cgroup=run, exe="/usr/bin/node", argv=["node", "x.js"], ppid=1, fds=["/dev/null", "socket:[5555]"])
+        self.shell(301, 300, cgroup=run)
+        self.ticks(2)
+        got = self.lab.notices()
+        self.assertEqual([(n["text"].split("\n")[0], "act" in n, "unit" in n) for n in got],
+                         [("The service run-*.service started a command line:", False, False)])
+        # a note is no alert: no hint
+        self.w.out.put("info", "a note", "short", T0)
+        self.assertEqual([k for k in self.lab.notices()[0] if k in ("act", "unit", "user", "fp", "ses", "app")], [])
+        # the watcher itself knows of no button and does not act: nothing in it ends a session, blocks
+        # an address, sends a signal or makes a keyboard
+        with open(PROGRAM, encoding="utf-8") as fh:
+            src = fh.read()
+        for word in ("terminate-session", "banip", "os.kill", "inline_keyboard", "callback"):
+            self.assertNotIn(word, src, word)
+
 
 class TestSignC(WithWatcher):
     LOOK = (("/usr/bin/id", ["id"]), ("/usr/bin/whoami", ["whoami"]), ("/usr/bin/uname", ["uname", "-a"]),
@@ -2413,6 +2461,13 @@ class TestSignC(WithWatcher):
         self.assertEqual(len(mod.INSPECT), 49)
         self.assertEqual(len(mod.WHO_AM_I), 10)
         self.assertTrue(mod.WHO_AM_I < mod.INSPECT)
+
+    def test_a_service_that_looks_around_names_itself_for_a_stop_button(self):
+        """0.9: the alert about a service that looks around carries the same hint (act=stop_unit, unit)"""
+        self.look(self.LOOK)
+        got = self.lab.notices()
+        self.assertEqual([(n["tag"], n.get("act"), n.get("unit")) for n in got], [("exec", "stop_unit", "web.service")])
+        self.assertEqual(got[0]["text"].split("\n")[0], "The service web.service is looking around:")
 
 
 class TestBytes(unittest.TestCase):
@@ -3287,11 +3342,128 @@ class TestPlaces(WithPlaces):
         self.lab.write("/var/www/.ssh/authorized_keys", KEY + "\n")
         self.assertEqual(self.look(), ["A new SSH key can log in as www-data: ED25519 SHA256:%s (comment: lab@example.com) in "
                                        "/var/www/.ssh/authorized_keys" % KEY_FP])
-        # a comment that tries to be a second line
+        # a comment that tries to be a second line (it ends at a NUL byte, as the line does for the SSH server)
         evil, evil_fp = made_key("ssh-ed25519", 11)
-        self.lab.write("/root/.ssh/authorized_keys", rsa + "\n" + KEY + "\n" + evil + " x\x1b[2K\rIf this was not you\x00\n")
-        self.assertEqual(self.look(), ["A new SSH key can log in as root: ED25519 SHA256:%s (comment: x?[2K?If this was not you?) in "
+        self.lab.write("/root/.ssh/authorized_keys", rsa + "\n" + KEY + "\n" + evil + " x\x1b[2K\rIf this was not you\x00 more\n")
+        self.assertEqual(self.look(), ["A new SSH key can log in as root: ED25519 SHA256:%s (comment: x?[2K?If this was not you) in "
                                        "/root/.ssh/authorized_keys" % evil_fp])
+
+    def test_a_key_line_is_read_the_way_the_ssh_server_reads_it(self):
+        """no key that the SSH server takes is missed: a NUL byte behind the key, other white space inside it, tabs between the words, a line far down, options in quotes. And what is no key line for the server is none here"""
+        ed, ed_fp = made_key("ssh-ed25519", 21, "one")
+        rsa, rsa_fp = made_key("ssh-rsa", 22)
+        ec, ec_fp = made_key("ecdsa-sha2-nistp256", 23)
+        typ, b64 = ed.split()[:2]
+        one = [("ED25519", ed_fp, "", "one")]
+        self.assertEqual(mod.parse_keys(ed), one)
+        self.assertEqual(mod.parse_keys(ed.encode()), one)                 # (bytes or text)
+        # the line ends at a NUL byte
+        self.assertEqual(mod.parse_keys("%s %s\0 not a comment" % (typ, b64)), [("ED25519", ed_fp, "", "")])
+        self.assertEqual(mod.parse_keys("%s %s one\0two" % (typ, b64)), one)
+        self.assertEqual(mod.parse_keys("%s %s\0\n%s\n" % (typ, b64, rsa)), [("ED25519", ed_fp, "", ""), ("RSA", rsa_fp, "", "")])
+        self.assertEqual(mod.parse_keys("\0%s %s one" % (typ, b64)), [])
+        # white space inside the key that the server skips: a carriage return, a form feed, a vertical tab
+        for gap in ("\r", "\f", "\v", "\r\f\v"):
+            self.assertEqual(mod.parse_keys("%s %s%s%s one" % (typ, b64[:20], gap, b64[20:])), one, repr(gap))
+            self.assertEqual(mod.parse_keys("%s %s%s one" % (typ, b64, gap)), one, repr(gap))
+        self.assertEqual(mod.parse_keys("%s %s\r\n%s\r\n" % (typ, b64, rsa)), [("ED25519", ed_fp, "", ""), ("RSA", rsa_fp, "", "")])
+        # blanks and tabs part the words, and may stand in front of the line
+        self.assertEqual(mod.parse_keys(" \t %s\t\t%s \t one  \n" % (typ, b64)), one)
+        # nothing else may stand in front: for the server such a line is no key line
+        for front in ("\r", "\f", "\v", "\xa0", " "):
+            self.assertEqual(mod.parse_keys("%s%s %s one" % (front, typ, b64)), [], repr(front))
+        # every line is read, however far down it is
+        self.assertEqual(mod.parse_keys("# padding\n" * 5000 + ed + "\n"), one)
+        self.assertEqual(mod.parse_keys("\n" * 100000 + ed), one)
+        # options: blanks inside quotes, an escaped quote, a quote that never ends, a key type as an option
+        opts = 'command="echo \\"hi there\\"",no-pty'
+        self.assertEqual(mod.parse_keys("%s %s" % (opts, ed)), [("ED25519", ed_fp, opts, "one")])
+        self.assertEqual(mod.parse_keys('from="203.0.113.0/24"\t%s' % ed), [("ED25519", ed_fp, 'from="203.0.113.0/24"', "one")])
+        self.assertEqual(mod.parse_keys('command="never ends %s' % ed), [])
+        self.assertEqual(mod.parse_keys('command="a\\" %s' % ed), [])
+        self.assertEqual(mod.parse_keys("ssh-ed25519 %s" % ed), [("ED25519", ed_fp, "ssh-ed25519", "one")])
+        # the key in base64, with its "=" at the end or without
+        padded = ec.split()[1]
+        self.assertTrue(padded.endswith("=") and not padded.endswith("=="))
+        self.assertEqual(mod.parse_keys(ec), [("ECDSA", ec_fp, "", "")])
+        self.assertEqual(mod.parse_keys("ecdsa-sha2-nistp256 " + padded.rstrip("=")), [("ECDSA", ec_fp, "", "")])
+        # what is no key: one word, no base64, a key of another type than it says, a comment line
+        for line in (typ, typ + " ", typ + " !!!", "%s %s" % (typ, rsa.split()[1]), "# " + ed, "nothing here", ""):
+            self.assertEqual(mod.parse_keys(line), [], line[:40])
+        # no more than `most` keys are given back
+        many = "\n".join(made_key("ssh-ed25519", n)[0] for n in range(30, 40))
+        self.assertEqual((len(mod.parse_keys(many)), len(mod.parse_keys(many, 3))), (10, 3))
+
+    def test_a_key_far_down_or_behind_a_nul_byte_is_seen(self):
+        """a key that tries to hide: behind thousands of comment lines, in front of a NUL byte, with a carriage return inside it"""
+        root = "/root/.ssh/authorized_keys"
+        far, far_fp = made_key("ssh-ed25519", 31, "far down")
+        nul, nul_fp = made_key("ssh-rsa", 32)
+        cr, cr_fp = made_key("ssh-ed25519", 33)
+        self.lab.write(root, KEY + "\n" + "# nothing to see here\n" * 3000 + far + "\n")
+        self.assertEqual(self.look(), ["A new SSH key can log in as root: ED25519 SHA256:%s (comment: far down) in %s" % (far_fp, root)])
+        self.assertEqual(self.last.get("act"), "lock_key")                 # (one new key: it can have its button)
+        self.lab.write(root, KEY + "\n" + far + "\n" + nul + "\0x\n" + cr[:30] + "\r" + cr[30:] + "\n")
+        self.assertEqual(self.look(), [
+            "A new SSH key can log in as root: RSA SHA256:%s (comment: none) in %s" % (nul_fp, root),
+            "A new SSH key can log in as root: ED25519 SHA256:%s (comment: none) in %s" % (cr_fp, root)])
+        self.assertEqual(self.look(), [])
+
+    def test_a_key_file_that_holds_more_than_is_read(self):
+        """a key file of more than 1 MB, or with more than 2000 keys: said once and first, because a key further down would not be seen; said again only when the file was short in between"""
+        root = "/root/.ssh/authorized_keys"
+        said = ("The key file /root/.ssh/authorized_keys of root holds more than auto_sec reads (%s): a key further down can "
+                "log in and is not seen here. Look at this file.")
+        hid = made_key("ssh-ed25519", 41, "hidden")[0]
+        big = KEY + "\n" + ("#" + "x" * 98 + "\n") * 10486 + hid + "\n"     # (the new key lies behind the first MB)
+        self.assertGreater(len(big) - len(hid), 1 << 20)
+        self.lab.write(root, big)
+        self.assertEqual(self.look(), [said % "its first MB"])
+        self.assertTrue(self.last["short"].endswith(" place: a key file of root is too long to be read whole"))
+        self.assertIsNone(self.last.get("act"))                            # (no button: there is no key to lock)
+        self.assertEqual(self.places()["keys"][root], ["root", ["!more " + root, "ED25519 SHA256:%s|" % KEY_FP]])
+        self.assertEqual(self.look(), [])
+        self.lab.write(root, big + "# one more line\n")
+        self.assertEqual(self.look(), [])
+        self.restart()
+        self.assertEqual(self.look(), [])
+        # a key within the first MB of such a file is seen, and it can have its button
+        near, near_fp = made_key("ssh-rsa", 42)
+        self.lab.write(root, KEY + "\n" + near + "\n" + big)
+        self.assertEqual(self.look(), ["A new SSH key can log in as root: RSA SHA256:%s (comment: none) in %s" % (near_fp, root)])
+        self.assertEqual(self.last.get("act"), "lock_key")
+        # short again, then long again: said again, and it stands first
+        self.lab.write(root, KEY + "\n" + near + "\n")
+        self.assertEqual(self.look(), [])
+        again, again_fp = made_key("ssh-ed25519", 43)
+        self.lab.write(root, KEY + "\n" + near + "\n" + again + "\n" + big)
+        self.assertEqual(self.look(), [said % "its first MB", "A new SSH key can log in as root: ED25519 SHA256:%s (comment: none) in %s"
+                                       % (again_fp, root)])
+        self.assertEqual(self.last.get("act"), "lock_key")                 # (still one new key, and its line is shown)
+        # more keys than are kept: the first 2000 are looked at, and the file is said
+        deploy = "/home/deploy/.ssh/authorized_keys"
+        lines = ["ssh-ed25519 %s n%d" % (base64.b64encode(blob(b"ssh-ed25519", n.to_bytes(32, "big"))).decode(), n)
+                 for n in range(1, 2002)]
+        self.lab.write(deploy, "\n".join(lines) + "\n")
+        alert = self.look()
+        self.assertEqual(alert[0], said.replace("/root/.ssh/authorized_keys of root", deploy + " of deploy") % "2000 keys")
+        self.assertTrue(alert[1].startswith("A new SSH key can log in as deploy: ED25519 SHA256:"), alert[1])
+        self.assertRegex(alert[-1], r"^\.\.\. and [0-9]+ more$")
+        self.assertTrue(self.last["short"].endswith(" place: a key file of deploy is too long to be read whole (and 2000 more)"))
+        got = self.places()["keys"][deploy][1]
+        self.assertEqual((len(got), got[0]), (2001, "!more " + deploy))
+        self.assertEqual(self.look(), [])
+
+    def test_a_key_file_that_is_too_long_at_the_first_look(self):
+        """the first look writes down what is there; a key file that holds more than is read is told all the same, in the note after the first 15 minutes"""
+        os.unlink(self.lab.path("/var/lib/auto-sec/breakin/places.json"))
+        self.lab.write("/root/.ssh/authorized_keys", KEY + "\n" + ("#" + "x" * 98 + "\n") * 10486)
+        self.restart(stop=False)                           # (a watcher that finds nothing written down)
+        self.assertTrue(self.w.places.first)
+        self.assertEqual(self.both(), ([], []))            # its very first look
+        self.assertEqual(self.both(1000), ([], ["The key file /root/.ssh/authorized_keys of root holds more than auto_sec reads (its "
+                                                "first MB): a key further down can log in and is not seen here. Look at this file."]))
+        self.assertEqual(self.both(), ([], []))
 
     def test_the_ssh_servers_settings(self):
         """sshd_config, a file in sshd_config.d, sshrc and an account's ~/.ssh/rc"""
@@ -3995,6 +4167,38 @@ class TestPlaces(WithPlaces):
             self.lab.clock.t += 1000
             self.assertEqual(len(self.look()), 1)
 
+    def test_one_new_key_names_itself_for_a_lock_button(self):
+        """0.9: the alert about ONE new SSH key carries a hint (act=lock_key, user, fp); with two new keys, or a key line that is not shown, there is none"""
+        rsa, rsa_fp = made_key("ssh-rsa", 7, "deploy@laptop")
+        ed2, ed2_fp = made_key("ssh-ed25519", 10, "backup key")
+        ec, ec_fp = made_key("ecdsa-sha2-nistp256", 8)
+
+        def hint():
+            return tuple(self.last.get(k) for k in ("act", "user", "fp")) + tuple(k in self.last for k in ("unit", "ses", "app"))
+
+        # one new key: the hint names the account and the fingerprint, the one ssh-keygen prints
+        self.lab.write("/root/.ssh/authorized_keys", KEY + "\n" + rsa + "\n")
+        self.assertEqual(len(self.look()), 1)
+        self.assertEqual(hint(), ("lock_key", "root", "SHA256:" + rsa_fp, False, False, False))
+        self.assertRegex(self.last["fp"], r"^SHA256:[A-Za-z0-9+/]{43}$")
+        # one new key and another change in the same look: still one key, still the hint
+        self.lab.write("/home/deploy/.ssh/authorized_keys", 'no-pty,command="/bin/true x" ' + ed2 + "\n")
+        self.lab.write("/etc/cron.d/also", "* * * * * root /bin/true\n")
+        self.assertEqual(len(self.look()), 2)
+        self.assertEqual(hint(), ("lock_key", "deploy", "SHA256:" + ed2_fp, False, False, False))
+        # two new keys in one message: "this key" would mean nothing. No hint.
+        ed3, _fp3 = made_key("ssh-ed25519", 12)
+        self.lab.write("/root/.ssh/authorized_keys", KEY + "\n" + rsa + "\n" + ec + "\n" + ed3 + "\n")
+        self.assertEqual(len(self.look()), 2)
+        self.assertEqual(hint(), (None, None, None, False, False, False))
+        # a change that is no key: no hint
+        self.lab.write("/etc/cron.d/more", "* * * * * root /bin/true\n")
+        self.assertEqual(self.look(), ["A new scheduled job: /etc/cron.d/more"])
+        self.assertEqual(hint(), (None, None, None, False, False, False))
+        # a key that goes away is never an alert (this is what locking a key looks like from here)
+        self.lab.write("/root/.ssh/authorized_keys", KEY + "\n# auto_sec locked this key (x, button 0123abcd): " + rsa + "\n" + ec + "\n")
+        self.assertEqual(self.look(), [])
+
 
 class TestPackages(WithPlaces):
     def setUp(self):
@@ -4574,6 +4778,87 @@ class TestQuiet(WithPlaces):
         self.assertEqual((w.count["errors"], w.places.count["errors"]), (0, 0))
         mod.ROOT = detect.ROOT = self.lab.root
 
+    # ---- 0.9: a key that auto_sec's own buttons put back
+    HEAD_BUTTONS = ("Watched places changed while auto_sec itself was at work (a run, a quiet login, the first 15 minutes "
+                    "after the watcher was installed, or one of its buttons):")
+    LAST_BUTTONS = "Nothing to do if that was your auto_sec run, or your own \"undo\" of a button. If it was neither, look at the server now."
+
+    def changed(self, what, fp, path, ago=0):
+        """One line of /var/lib/auto-sec/act/changed, as auto-sec-act writes it before it changes a key file."""
+        t = self.lab.clock.t - ago
+        full = self.lab.path("/var/lib/auto-sec/act/changed")
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "a", encoding="ascii") as fh:
+            fh.write("%s %d %s SHA256:%s %s\n" % (mod.stamp(t), t, what, fp, path))
+
+    def test_a_key_that_undo_puts_back_is_told_in_the_note_not_as_an_alert(self):
+        """0.9: `auto-sec-act undo` puts a locked key back: no break-in alert, one line in the note about auto_sec's own changes"""
+        rsa, rsa_fp = made_key("ssh-rsa", 7, "deploy@laptop")
+        self.lab.write("/root/.ssh/authorized_keys", KEY + "\n" + rsa + "\n")
+        self.assertEqual(len(self.look()), 1)
+        # the button locks the key: the line becomes a comment. A key that goes away sends nothing.
+        self.changed("lock", rsa_fp, "/root/.ssh/authorized_keys")
+        self.lab.write("/root/.ssh/authorized_keys", KEY + "\n# auto_sec locked this key (x, button 0123abcd): " + rsa + "\n")
+        self.assertEqual(self.look(), [])
+        # undo: the line is back. auto-sec-act said so first, with the key's fingerprint.
+        self.lab.clock.t += 600
+        self.changed("undo", rsa_fp, "/root/.ssh/authorized_keys", ago=-20)        # (20 s before the look that sees it)
+        self.lab.write("/root/.ssh/authorized_keys", KEY + "\n" + rsa + "\n")
+        t = self.lab.clock.t + 60
+        self.lab.clock.t = t
+        self.w.places.check_now()
+        got = self.lab.notices()
+        self.assertEqual([n["tag"] for n in got], ["info"])
+        line = "auto_sec's buttons put a key back (undo): root can log in again with RSA SHA256:%s in /root/.ssh/authorized_keys" % rsa_fp
+        self.assertEqual(got[0]["text"].split("\n"), [self.HEAD_BUTTONS, "- " + line, self.span(t, t), self.LAST_BUTTONS])
+        self.assertEqual([k for k in got[0] if k in ("act", "unit", "user", "fp", "ses", "app")], [])
+        self.assertEqual(self.quiet(), [line])                                     # and it is in the list for the plan
+        counts = self.w.status()["counts"]
+        self.assertEqual((counts["places_quiet"], counts["places_told"], counts["places_said"]), (1, 1, 1))
+        self.assertEqual(self.look(), [])                                          # said once
+
+    def test_only_the_key_that_undo_named_and_only_for_five_minutes(self):
+        """0.9: another key in the same file in the same minutes is an alert; so is the same key 6 minutes later, a key after a "lock" line, and a key in another file"""
+        rsa, rsa_fp = made_key("ssh-rsa", 7)
+        ed2, ed2_fp = made_key("ssh-ed25519", 10, "not the owner's")
+        root, deploy = "/root/.ssh/authorized_keys", "/home/deploy/.ssh/authorized_keys"
+        # undo puts rsa back, and somebody adds a key of their own to the same file at the same time
+        self.changed("undo", rsa_fp, root)
+        self.lab.write(root, KEY + "\n" + rsa + "\n" + ed2 + "\n")
+        self.lab.clock.t += 60
+        self.w.places.check_now()
+        got = self.lab.notices()
+        self.assertEqual([n["tag"] for n in got], ["place", "info"])
+        self.assertEqual(got[0]["text"].split("\n")[1:-2], [
+            "- A new SSH key can log in as root: ED25519 SHA256:%s (comment: not the owner's) in %s" % (ed2_fp, root)])
+        self.assertEqual((got[0]["act"], got[0]["user"], got[0]["fp"]), ("lock_key", "root", "SHA256:" + ed2_fp))
+        self.assertEqual((got[1]["text"].split("\n")[0], got[1]["text"].split("\n")[-1]), (self.HEAD_BUTTONS, self.LAST_BUTTONS))
+        self.assertIn("put a key back (undo): root can log in again with RSA SHA256:%s" % rsa_fp, got[1]["text"])
+        # the same key, taken out and put in again 6 minutes after the undo: an alert like any other
+        self.lab.write(root, KEY + "\n" + ed2 + "\n")
+        self.assertEqual(self.look(), [])
+        self.lab.clock.t += 300
+        self.lab.write(root, KEY + "\n" + ed2 + "\n" + rsa + "\n")
+        self.assertEqual(self.look(), ["A new SSH key can log in as root: RSA SHA256:%s (comment: none) in %s" % (rsa_fp, root)])
+        # a "lock" line gives a key no cover: who puts a locked key back by hand is an alert
+        self.lab.write(root, KEY + "\n" + ed2 + "\n")
+        self.assertEqual(self.look(), [])
+        self.changed("lock", rsa_fp, root)
+        self.lab.write(root, KEY + "\n" + ed2 + "\n" + rsa + "\n")
+        self.assertEqual(len(self.look()), 1)
+        # an undo for one file says nothing about another file, or about another account
+        self.changed("undo", rsa_fp, root)
+        self.lab.write(deploy, rsa + "\n")
+        self.assertEqual(self.look(), ["A new SSH key can log in as deploy: RSA SHA256:%s (comment: none) in %s" % (rsa_fp, deploy)])
+        # lines that are no lines of auto-sec-act are not read as one, and a file that is not there is no error
+        with open(self.lab.path("/var/lib/auto-sec/act/changed"), "a", encoding="utf-8") as fh:
+            fh.write("junk\n\n%d undo SHA256:%s %s\nundo\n" % (self.lab.clock.t + 60, ed2_fp, deploy) + "x" * 70000 + "\n")
+        self.lab.write(deploy, rsa + "\n" + ed2 + "\n")
+        self.assertEqual(len(self.look()), 1)
+        os.unlink(self.lab.path("/var/lib/auto-sec/act/changed"))
+        self.assertEqual(self.w.places.by_buttons(self.lab.clock.t), {})
+        self.assertEqual(self.look(), [])
+
 
 class TestRecon(WithWatcher):
     PERSON = (("/usr/bin/id", ["id"]), ("/usr/bin/uname", ["uname", "-a"]), ("/usr/bin/ps", ["ps", "aux"]),
@@ -4937,6 +5222,21 @@ class TestRecon(WithWatcher):
         self.shell(200)                                    # alert 1 goes on
         self.ticks(2)
         self.assertEqual(len(self.lab.notices()), 1)
+
+    def test_the_alert_names_the_login_for_a_not_me_button(self):
+        """0.9: the alert about a login that looks around carries a hint (act=not_me, user, ses, app: the session and the process that opened it)"""
+        self.login()
+        self.typed(self.PERSON[:8])
+        got = self.lab.notices()
+        self.assertEqual([(n["tag"], n.get("act"), n.get("user"), n.get("ses"), n.get("app")) for n in got],
+                         [("recon", "not_me", "root", "7", "4999")])
+        self.assertEqual(["unit" in got[0], "fp" in got[0]], [False, False])
+        # a session of systemd's other kind of number, another account
+        self.login("c3", 5100, user="deploy", rhost="")
+        self.typed(self.PERSON[:8], n="c3", leader=5100, first=6200)
+        got = self.lab.notices()
+        self.assertEqual([(n.get("act"), n.get("user"), n.get("ses"), n.get("app")) for n in got], [("not_me", "deploy", "c3", "5100")])
+        self.assertEqual(got[0]["text"].split("\n")[0], "The console login of deploy is looking around:")
 
 
 class FakeKernel:

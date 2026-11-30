@@ -31,6 +31,8 @@ Commands (each one is a systemd unit of its own):
   goodbye        says that an auto_sec run takes login alerts out.
   goodbye-breakin   says that an auto_sec run takes only the break-in
                  alerts out (login alerts stay).
+  listen         the listener of the buttons (auto-sec-buttons.service,
+                 0.9): asks Telegram whether a button was pressed.
   status [--json]   what runs, the last event and message, the queue.
 
 Never quiet: a console login, a root SSH login without a quiet key, a
@@ -58,6 +60,30 @@ its notices into the same queue. This program's part in it:
 A watcher that is down is a problem the checker tells you about. It does
 not make login alerts "dead": they work without it.
 
+Buttons (0.9, only with `buttons = true` in detect.conf). Some alerts get
+buttons, and the owner presses one in Telegram. Three programs have a
+part in that, each with rights of its own. They are kept apart on purpose:
+  - The sender (`send`) writes down what each button would do, from the
+    server's own facts: one small record per button in
+    /var/lib/auto-sec/detect/actions, written before the alert goes out.
+    It also keeps the last SSH and console logins in logins.json.
+  - The listener (`listen`) asks Telegram for presses. It checks who
+    pressed and which button, asks for a second tap, and then writes a
+    small order file into /var/spool/auto-sec/orders: "this account
+    pressed button X". It writes there and into its own folder
+    /var/lib/auto-sec/detect/listen, nowhere else. It changes no record.
+  - The acting program (/usr/local/sbin/auto-sec-act, a file of its own,
+    without network) takes the order, reads what to do from the sender's
+    record, never from the order, checks every value again and acts. Its
+    result comes back through the queue as a notice, and the sender
+    sends it.
+So the part that reads data from the internet can only say "button X was
+pressed". What X does was fixed when the alert went out. This program
+itself still ends no session, blocks no address and locks no key.
+A press counts only from an account that may press (button_users; or the
+chat itself, when it is a private chat), in the chat of the alerts, for a
+button of the last 24 hours, and once.
+
 Limits, said plainly: if Telegram cannot be reached, nothing here can
 tell you. Whoever is root on this server can stop every one of these
 units, or change this file. This program guards against a login nobody
@@ -77,6 +103,7 @@ itself puts neither the token nor a password into any message.
 taken under DIR, and systemctl/journalctl from DIR/stub.
 """
 import configparser
+import fnmatch
 import json
 import os
 import re
@@ -96,6 +123,11 @@ QUEUE = "/var/spool/auto-sec/events"
 STATE = "/var/lib/auto-sec/detect"
 MARKS = "logins"           # a folder in STATE: how each login was judged, for the break-in watcher
 BREAKIN = "/var/lib/auto-sec/breakin"       # the break-in watcher's own folder: only read here
+ACTIONS = "actions"        # a folder in STATE: one record per button, what it would do (written by the sender)
+LOGINS_FILE = "logins.json"                 # in STATE: the last SSH and console logins, for the acting program
+LISTEN = "listen"          # a folder in STATE: the listener's own state and its heartbeat
+ORDERS = "/var/spool/auto-sec/orders"       # the listener writes an order here; the acting program takes it
+ACT = "/var/lib/auto-sec/act"               # the acting program's own folder: only read here
 PLANNED = "/run/auto-sec/detect-planned"
 PAM_SESSION = "/etc/pam.d/common-session"
 PROFILE = "/usr/share/pam-configs/auto-sec-login-alert"
@@ -124,6 +156,24 @@ MARKS_MAX = 2000           # login markers that are kept at once
 MARK_KEEP = 2 * 86400      # a marker stays for 2 days, and longer while its process lives
 PID_MAX = 4194304          # Linux gives out no process id as large as this
 STATUS_MAX = 262144        # bytes that are read of the break-in watcher's status file
+# The buttons (0.9).
+ROWS_MAX = 4               # buttons under one message
+RECORDS_MAX = 200          # action records that are kept at once
+RECORD_MAX = 8192          # bytes of one record
+BUTTON_LIFE = 86400        # a button works for 24 hours ...
+RECORD_KEEP = 86400        # ... and its record is removed one day after that
+BUTTONS_LINE = "Buttons work for 24 hours."
+LOGINS_MAX = 200           # recent logins that are kept in logins.json ...
+LOGINS_KEEP = 2 * 86400    # ... and for how long
+ARM_TIME = 60              # the second tap ("Yes") must come within a minute
+ORDERED_KEEP = 2 * 86400   # a button that became an order is remembered for 2 days
+ORDERS_MAX = 30            # orders that may wait at once
+POLL = 50                  # seconds Telegram may keep one question open (long polling)
+POLL_HTTP = 65             # seconds the listener waits for that answer
+UPDATES_MAX = 100          # presses that are read of one answer ...
+ANSWER_MAX = 262144        # ... and bytes
+CONFLICT_LONG = 600        # another program asks with this bot for longer than this: a problem
+LISTEN_QUIET = 600         # the listener got no answer from Telegram for longer than this: a problem
 
 WATCH = "auto-sec-login-watch.service"
 SENDER = "auto-sec-alert.service"
@@ -131,6 +181,28 @@ PATHUNIT = "auto-sec-alert.path"
 ALIVE_TIMER = "auto-sec-alive.timer"
 CHECK_TIMER = "auto-sec-check.timer"
 BREAKIN_UNIT = "auto-sec-breakin-watch.service"
+BUTTONS_UNIT = "auto-sec-buttons.service"
+ACT_PATH = "auto-sec-act.path"
+
+# What a button can act on. The same shapes are checked again by the acting
+# program (auto-sec-act), which trusts no record.
+KINDS = ("not_me", "stop_unit", "lock_key")
+CODE = re.compile(r"[0-9a-f]{32}")
+UNIT_NAME = re.compile(r"[A-Za-z0-9:_.@][A-Za-z0-9:_.@-]{0,199}\.service")
+USER_NAME = re.compile(r"[a-z_][a-z0-9_.-]{0,31}\$?")
+KEY_PRINT = re.compile(r"SHA256:[A-Za-z0-9+/]{43}")
+SESSION_ID = re.compile(r"c[0-9]{1,11}|[0-9]{1,12}")
+# Units that never get a "Stop" button (and that auto-sec-act never stops):
+# the way in (SSH, the consoles, a VPN), what the system itself needs, the
+# network, the firewall (stopping it takes its rules away), the disks,
+# auto_sec's own. Every unit that is not a .service is on this list too.
+NEVER_STOP = ("ssh.service", "sshd.service", "ssh@*.service", "sshd@*.service", "dropbear.service", "systemd-*",
+              "dbus*.service", "user@*.service", "getty@*.service", "serial-getty@*.service", "console-getty.service",
+              "container-getty@*.service", "networking.service", "NetworkManager.service", "network-manager.service",
+              "wg-quick@*.service", "tailscaled.service", "openvpn*.service", "cloud-init*.service", "ufw.service",
+              "nftables.service", "netfilter-persistent.service", "firewalld.service", "iptables.service",
+              "ip6tables.service", "fail2ban.service", "auditd.service", "multipathd.service", "iscsid.service",
+              "open-iscsi.service", "lvm2-*", "zfs-*", "auto-sec-*", "auto_sec-*", "init.scope")
 
 # The programs whose lines sensor B reads, by the path the journal
 # recorded for the process (_EXE: set by journald, not by the client).
@@ -158,15 +230,16 @@ EVENT_NAME = re.compile(r"^[hjn]\.[0-9A-Za-z-]{4,80}\.ev$")
 EVENT_MAX = 16384
 EVENT_KEYS = ("v", "src", "kind", "svc", "user", "ruser", "tty", "rhost", "port", "method", "keytype",
               "fp", "app", "ses", "auid", "ruid", "byuid", "ts", "cmd", "odd", "unit", "why",
-              "tag", "short", "text", "end")
+              "tag", "short", "text", "act", "end")
 FIELD_MAX = 1024           # characters of one field of an event ...
 TEXT_MAX = 3000            # ... and of the text of a break-in notice
 TEXT_LINES = 60            # lines of that text
 SHORT_MAX = 160            # characters of its one-line form
 # A break-in notice says what it is about (tag). The sender writes the
-# message's first line from it; the rest is the watcher's text.
+# message's first line from it; the rest is the watcher's text. ("act": the
+# result of a pressed button, written by auto-sec-act.)
 BREAKIN_HEAD = {"exec": "auto_sec break-in alert", "place": "auto_sec break-in alert",
-                "recon": "auto_sec alert", "info": "auto_sec"}
+                "recon": "auto_sec alert", "info": "auto_sec", "act": "auto_sec"}
 CUT_LINE = "... (cut here: the notice was longer)"
 
 RE_ACCEPTED = re.compile(
@@ -271,6 +344,14 @@ def load_conf():
         "login_hook": get("login_hook").lower() != "false",
         # true: the break-in watcher (auto-sec-breakin) is installed too.
         "breakin": get("breakin").lower() == "true",
+        # true: alerts get buttons (0.9), and the listener asks Telegram for presses.
+        "buttons": get("buttons").lower() == "true",
+        # The Telegram accounts that may press, by their numbers.
+        "button_users": {int(x) for x in get("button_users").split() if re.fullmatch(r"[1-9][0-9]{0,18}", x)},
+        # More units that never get a "Stop" button (names; * and ? are taken).
+        "never_stop": [x for x in get("never_stop").split() if re.fullmatch(r"[A-Za-z0-9@._:*?-]{1,128}", x)][:64],
+        # Keys that are never locked, next to the quiet keys.
+        "never_lock": set(get("never_lock").split()),
         "api": API,
         "test_mode": False,
         "bad": [],
@@ -293,27 +374,31 @@ def load_conf():
 
 
 # ------------------------------------------------------------------- Telegram
-def tg_send(conf, text):
-    """One message. Returns (True, message id) or (False, {"error", "retry"}).
+def tg_call(conf, method, payload, timeout=0, most=65536):
+    """One call of Telegram's Bot API: a JSON POST. Returns (True, the result)
+    or (False, {"error", "retry", "code"}); code is the HTTP status, or 0.
 
-    Never prints or returns the URL: it holds the token.
+    Never prints or returns the URL: it holds the token. No more than `most`
+    bytes of an answer are read: a longer one is an error, and the first
+    bytes of it come back as "head".
     """
     if conf is None or conf["bad"]:
-        return False, {"error": "not configured", "retry": 0}
-    body = json.dumps({"chat_id": conf["chat"], "text": text[:4000],
-                       "disable_web_page_preview": True}).encode()
+        return False, {"error": "not configured", "retry": 0, "code": 0}
     try:
         # Inside the try: an error of urllib's that names the address would
         # otherwise end in a traceback in the journal, with the token in it.
-        req = urllib.request.Request(conf["api"] + "/bot" + conf["token"] + "/sendMessage", data=body,
+        body = json.dumps(payload).encode()
+        req = urllib.request.Request(conf["api"] + "/bot" + conf["token"] + "/" + method, data=body,
                                      headers={"Content-Type": "application/json", "User-Agent": "auto_sec-detect"})
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(req, timeout=HTTP_TIMEOUT) as resp:
-            data = json.loads(resp.read(65536).decode("utf-8", "replace"))
+        with opener.open(req, timeout=timeout or HTTP_TIMEOUT) as resp:
+            raw = resp.read(most + 1)
+        if len(raw) > most:
+            return False, {"error": "answer too long", "retry": 0, "code": 0, "head": raw[:300].decode("ascii", "replace")}
+        data = json.loads(raw.decode("utf-8", "replace"))
         if isinstance(data, dict) and data.get("ok") is True:
-            res = data.get("result")
-            return True, (res.get("message_id") if isinstance(res, dict) else None)
-        return False, {"error": "Telegram said no", "retry": 0}
+            return True, data.get("result")
+        return False, {"error": "Telegram said no", "retry": 0, "code": 0}
     except urllib.error.HTTPError as exc:
         retry = 0
         try:
@@ -323,9 +408,52 @@ def tg_send(conf, text):
             retry = 0
         if exc.code == 429 and retry <= 0:
             retry = 5
-        return False, {"error": "HTTP %d" % exc.code, "retry": max(0, min(retry, 900))}
-    except Exception as exc:  # noqa: BLE001 - a failed send must never stop the caller
-        return False, {"error": type(exc).__name__, "retry": 0}
+        return False, {"error": "HTTP %d" % exc.code, "retry": max(0, min(retry, 900)), "code": exc.code}
+    except Exception as exc:  # noqa: BLE001 - a failed call must never stop the caller
+        return False, {"error": type(exc).__name__, "retry": 0, "code": 0}
+
+
+def tg_send(conf, text, markup=None):
+    """One message. Returns (True, message id) or (False, {"error", "retry"}).
+
+    markup: the buttons under the message ({"inline_keyboard": [...]}).
+    Without it the request is the one of 0.8, byte for byte.
+    """
+    payload = {"chat_id": conf["chat"] if conf else "", "text": text[:4000], "disable_web_page_preview": True}
+    if markup is not None:
+        payload["reply_markup"] = markup
+    ok, got = tg_call(conf, "sendMessage", payload)
+    if ok:
+        return True, (got.get("message_id") if isinstance(got, dict) else None)
+    return False, {"error": got["error"], "retry": got["retry"]}
+
+
+def tg_id(value):
+    """A number of Telegram's (an account, a chat, a message, an update), or None."""
+    if isinstance(value, int) and not isinstance(value, bool) and -(1 << 62) < value < (1 << 62):
+        return value
+    return None
+
+
+def may_press(conf):
+    """The Telegram accounts whose presses count.
+
+    The accounts the owner named (button_users). When none is named and the
+    chat is a private chat with the bot (a positive number), the chat
+    itself: its number is the owner's account. In a group or a channel with
+    no account named, nobody.
+    """
+    if conf["button_users"]:
+        return set(conf["button_users"])
+    if re.fullmatch(r"[1-9][0-9]{0,18}", conf["chat"]):
+        return {int(conf["chat"])}
+    return set()
+
+
+def never_stop(unit, more=()):
+    """Is this a unit that never gets a "Stop" button? (The built-in list,
+    the owner's own names, and everything that is not a .service.)"""
+    return not unit.endswith(".service") or any(fnmatch.fnmatchcase(unit, p) for p in NEVER_STOP + tuple(more))
 
 
 def send_now(conf, text, tries=2):
@@ -624,12 +752,134 @@ def breakin_line(now):
     return line
 
 
+def read_small(path, most):
+    """The bytes of a small plain file that another program wrote, or None.
+
+    Never a link, a pipe or a device, and never more than `most` bytes: the
+    reader must not hang or fill its memory because of what it finds.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        chunks, left = [], most + 1
+        while left > 0:
+            chunk = os.read(fd, min(65536, left))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            left -= len(chunk)
+        return b"".join(chunks) if left > 0 else None
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def load_record(code):
+    """One action record (what a button would do), or None.
+
+    The sender wrote it. The listener and the status only read it. A file
+    that is not a plain file, is too big or has not the shape of a record
+    is no record. (The acting program has a reader of its own, and checks
+    every field again before it acts.)
+    """
+    if not isinstance(code, str) or not CODE.fullmatch(code):
+        return None
+    raw = read_small(os.path.join(P(STATE), ACTIONS, code + ".json"), RECORD_MAX)
+    try:
+        data = json.loads(raw.decode("utf-8", "replace")) if raw is not None else None
+    except (ValueError, RecursionError):
+        data = None
+    if not isinstance(data, dict) or data.get("v") != 1 or data.get("code") != code or data.get("kind") not in KINDS:
+        return None
+    rec = {"v": 1, "code": code, "kind": data["kind"]}
+    for key in ("t", "made", "expires", "msg", "row", "pid"):
+        rec[key] = tg_id(data.get(key)) or 0
+    for key, most in (("label", 80), ("about", 200), ("user", 64), ("ses", 12), ("rhost", 255), ("method", 40),
+                      ("fp", 110), ("unit", 210)):
+        rec[key] = safe(data[key], most) if isinstance(data.get(key), str) else ""
+    return rec
+
+
+def record_names():
+    """The codes of the action records that are there (1000 at most are looked at)."""
+    out = []
+    try:
+        with os.scandir(os.path.join(P(STATE), ACTIONS)) as listing:
+            for n, entry in enumerate(listing):
+                if n >= 1000:
+                    break
+                if entry.name.endswith(".json") and CODE.fullmatch(entry.name[:-5]):
+                    out.append(entry.name[:-5])
+    except OSError:
+        pass
+    return out
+
+
+def is_done(code):
+    """Did the acting program already take this button? (It makes <code>.done before it acts.)"""
+    return os.path.lexists(os.path.join(P(ACT), code + ".done"))
+
+
+def listener_said():
+    """What the listener wrote about itself (listen/state.json).
+
+    The sender, the checker and the status only read it, and trust nothing
+    in it: a plain file of no more than STATUS_MAX bytes, every value
+    checked for its type. A missing file gives zeros.
+    """
+    raw = read_small(os.path.join(P(STATE), LISTEN, "state.json"), STATUS_MAX)
+    try:
+        st = json.loads(raw.decode("utf-8", "replace")) if raw is not None else {}
+    except (ValueError, RecursionError):
+        st = {}
+    if not isinstance(st, dict):
+        st = {}
+    day = st.get("day") if isinstance(st.get("day"), str) else ""
+    today = day == time.strftime("%Y-%m-%d", time.gmtime())
+
+    def count(key):
+        return max(0, int(num(st.get(key))))
+
+    return {"started": num(st.get("started")), "last_ok": num(st.get("last_ok")),
+            "conflict_since": num(st.get("conflict_since")), "pressed": count("pressed"), "refused": count("refused"),
+            "pressed_today": count("day_pressed") if today else 0, "refused_today": count("day_refused") if today else 0}
+
+
+def last_order():
+    """The last line of the acting program's own list of what it did (done.log), cleaned, or ""."""
+    path = os.path.join(P(ACT), "done.log")
+    try:
+        size = os.lstat(path).st_size
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return ""
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return ""
+        os.lseek(fd, max(0, size - 4096), os.SEEK_SET)
+        lines = os.read(fd, 4096).decode("utf-8", "replace").strip().split("\n")
+        return safe(lines[-1], 300)
+    except OSError:
+        return ""
+    finally:
+        os.close(fd)
+
+
 EMPTY_DAY = {"alerts": 0, "quiet": 0, "by_root": 0, "hook": 0, "journal": 0, "hook_only": 0,
              "journal_only": 0, "hook_failed": 0, "lost": 0, "late": 0,
              "breakin": 0, "recon": 0, "bad_notice": 0}
 
 
 # Every field of a waiting alert, with the value a missing one gets.
+# (With buttons on, an alert can have two more: "pid", the process id in the
+# login's key when it is a number, which the "Not me" button needs to find
+# the login's session; and "code", the record of its button. Without
+# buttons neither is kept, and a waiting alert is what it was in 0.8.)
 ITEM_SHAPE = {"t": 0.0, "family": "", "svc": "", "user": "", "by": "", "tty": "", "rhost": "", "method": "",
               "keytype": "", "fp": "", "cmd": "", "door": "other", "gap": "", "hook": False, "journal": False,
               "damaged": False, "odd": False}
@@ -661,7 +911,48 @@ def stored_item(a):
         it["ready"] = num(a["ready"])
     if a.get("follow") is True:
         it["follow"] = True
+    if 1 < num(a.get("pid")) < PID_MAX:
+        it["pid"] = int(num(a["pid"]))
+    if isinstance(a.get("code"), str) and CODE.fullmatch(a["code"]):
+        it["code"] = a["code"]      # the record of its button: a message that is tried again keeps it
     return it
+
+
+def hint_of(tag, kind, unit="", user="", fp="", pid=0, ses=""):
+    """The button a break-in notice can have, from the watcher's hint: what
+    it would act on, or None.
+
+    The watcher wrote the hint, and this side checks it again: only these
+    three pairs of notice and action, and only values of the right shape.
+    With None the notice goes out as before, without a button.
+    """
+    def text(value, pattern):
+        return value if isinstance(value, str) and pattern.fullmatch(value) else ""
+
+    user = text(user, USER_NAME)
+    if tag == "exec" and kind == "stop_unit" and text(unit, UNIT_NAME):
+        return {"kind": kind, "unit": unit}
+    if tag == "place" and kind == "lock_key" and user and text(fp, KEY_PRINT):
+        return {"kind": kind, "user": user, "fp": fp}
+    if tag == "recon" and kind == "not_me" and user:
+        pid = pid if tg_id(pid) is not None and 1 < pid < PID_MAX else 0
+        ses = text(ses, SESSION_ID)
+        if pid or ses:
+            return {"kind": kind, "user": user, "pid": pid, "ses": ses}
+    return None
+
+
+def stored_logins(value):
+    """The recent logins from logins.json, with every field this version reads."""
+    out = []
+    for x in value if isinstance(value, list) else []:
+        if isinstance(x, dict) and 1 < num(x.get("pid")) < PID_MAX and num(x.get("t")) > 0:
+            out.append({"t": int(num(x["t"])), "pid": int(num(x["pid"])), "quiet": x.get("quiet") is True,
+                        "user": safe(x["user"], 64) if isinstance(x.get("user"), str) else "",
+                        "rhost": safe(x["rhost"], 255) if isinstance(x.get("rhost"), str) else "",
+                        "method": safe(x["method"], 40) if isinstance(x.get("method"), str) else "",
+                        "fp": safe(x["fp"], 110) if isinstance(x.get("fp"), str) else ""})
+    return out[-LOGINS_MAX:]
 
 
 def notice_item(tag, text, short, t):
@@ -686,6 +977,14 @@ def stored_notice(b):
     nt = notice_item(b.get("tag"), b.get("text"), b.get("short"), float(num(b.get("t"))))
     if nt is not None and num(b.get("ready")):
         nt["ready"] = num(b["ready"])
+    act = b.get("act")
+    if nt is not None and isinstance(act, dict):
+        # what its button would act on (only kept with buttons on), and that button's record
+        hint = hint_of(nt["tag"], act.get("kind"), act.get("unit"), act.get("user"), act.get("fp"), act.get("pid"), act.get("ses"))
+        if hint is not None:
+            nt["act"] = hint
+            if isinstance(b.get("code"), str) and CODE.fullmatch(b["code"]):
+                nt["code"] = b["code"]
     return nt
 
 
@@ -725,6 +1024,11 @@ def load_state():
         "said": {k: num(v) for k, v in of("said", dict).items() if isinstance(k, str)},
         "started": num(st.get("started")),
         "installed": num(st.get("installed")),
+        # The buttons (0.9), for the daily message: the results of pressed
+        # buttons since the last one, and the listener's count of refused
+        # presses at that time.
+        "buttons": {"pressed": max(0, int(num(of("buttons", dict).get("pressed")))),
+                    "refused_seen": max(0, int(num(of("buttons", dict).get("refused_seen"))))},
     }
 
 
@@ -735,7 +1039,7 @@ class Sender:
     def __init__(self, conf, now=time.time, send=None):
         self.conf = conf
         self.now = now
-        self.send = send or (lambda text: tg_send(conf, text))
+        self.send = send or (lambda text, markup=None: tg_send(conf, text, markup))
         self.state = load_state()
         self.groups = {}       # (family, key) -> {"first": t, "events": [...]}
         self.done = {}         # (family, key) -> (time, alert item or None)
@@ -745,6 +1049,9 @@ class Sender:
         self.marks = None      # login markers in their folder; None: not counted yet
         self.next_prune = 0.0
         self.mark_said = 0.0
+        self.logins = None     # the recent logins (logins.json); None: not read yet
+        self.next_tidy = 0.0   # when the action records are tidied next
+        self.record_said = 0.0
 
     # ---- reading the queue
     def scan(self):
@@ -834,7 +1141,10 @@ class Sender:
         item, sent = self.finish(key[0], evs)
         self.done[key] = (self.now(), item if sent else None, {e["kind"] for e in evs})
         if item is not None:
+            if self.conf["buttons"] and tg_id(key[1]) is not None and 1 < key[1] < PID_MAX:
+                item["pid"] = key[1]    # the process id in the login's key: "Not me" finds the session by it
             self.mark(key, item, not sent)
+            self.remember(item, not sent)
         self.dirty = True       # the counts changed, also for a quiet login
 
     def late(self, key, ev):
@@ -847,12 +1157,17 @@ class Sender:
             # The alert said "key or password not known". Say it now.
             more = dict(item, method=ev["method"], fp=ev["fp"], keytype=ev["keytype"], follow=True)
             more.pop("ready", None)
+            more.pop("code", None)      # (the follow-up has no button of its own)
             quiet = self.is_quiet(more)
             if not quiet:
                 self.state["alerts"].append(more)
             # sshd's line can turn a login that looked loud into a quiet one:
-            # the marker follows what is known now.
+            # the marker follows what is known now. So do the list of recent
+            # logins and the record of the first alert's button: "Not me"
+            # can then lock the key that sshd named.
             self.mark(key, more, quiet)
+            self.remember(more, quiet)
+            self.relearn(item, more)
             self.done[key] = (when, more, kinds)
 
     # ---- one login
@@ -879,6 +1194,7 @@ class Sender:
             if full or now - g["first"] >= wait:
                 self.close(key)
         self.prune()
+        self.tidy()
 
     def finish(self, family, evs):
         """One login is complete: count it and decide.
@@ -1072,6 +1388,195 @@ class Sender:
             kept = kept[cut:]
         self.marks = len(kept)
 
+    # ---- buttons (0.9): the recent logins, and one record per button
+    def recent(self):
+        """The recent logins, read from logins.json once."""
+        if self.logins is None:
+            self.logins = stored_logins(read_json(os.path.join(P(STATE), LOGINS_FILE), {}).get("logins"))
+        return self.logins
+
+    def remember(self, item, quiet):
+        """Keep an SSH or console login in the list of recent logins (logins.json).
+
+        Only with buttons on. The acting program reads the list: it ends
+        the other open sessions of a key that it locks, and it blocks no
+        address that a quiet login is open from.
+        """
+        if not self.conf["buttons"] or item["door"] not in ("ssh", "console") or not item.get("pid"):
+            return
+        now = self.now()
+        # (method: what sshd said, publickey or password; "console" for a login on the console)
+        entry = {"t": int(item["t"]), "pid": item["pid"], "user": item["user"], "rhost": item["rhost"],
+                 "method": "console" if item["door"] == "console" else item["method"], "fp": item["fp"], "quiet": bool(quiet)}
+        # A process id is one login at a time: an older login under the same number is over.
+        kept = [x for x in self.recent() if x["pid"] != entry["pid"] and -300 <= now - x["t"] <= LOGINS_KEEP]
+        self.logins = kept[-(LOGINS_MAX - 1):] + [entry]
+        if not write_json(os.path.join(P(STATE), LOGINS_FILE), {"v": 1, "logins": self.logins}):
+            self.grumble("cannot write the list of recent logins")
+
+    def relearn(self, item, more):
+        """sshd's line came after the alert went out: the record of the
+        alert's button learns how the login was made (key or password)."""
+        rec = load_record(item.get("code")) if self.conf["buttons"] else None
+        if rec is not None and rec["kind"] == "not_me" and not rec["method"]:
+            rec["method"] = more["method"]
+            rec["fp"] = more["fp"] if KEY_PRINT.fullmatch(more["fp"]) else ""
+            write_json(os.path.join(P(STATE), ACTIONS, rec["code"] + ".json"), rec)
+
+    def grumble(self, text):
+        """A problem with the buttons' own files, for the journal: at most one line in 10 minutes."""
+        if self.now() - self.record_said >= 600:
+            self.record_said = self.now()
+            log(text)
+
+    def wants_button(self, it):
+        """Does this login get a "Not me" button? An SSH or console login
+        whose process id is known: the button ends that login's session.
+        Not a damaged or odd record, and not the follow-up "More on the
+        SSH login" (the first message has the button)."""
+        return (it["door"] in ("ssh", "console") and not it["damaged"] and not it["odd"] and not it.get("follow")
+                and 1 < it.get("pid", 0) < PID_MAX and bool(USER_NAME.fullmatch(it["user"])))
+
+    def login_facts(self, it):
+        """What the "Not me" button of a login would act on, and what the result will call it."""
+        f = {"kind": "not_me", "user": it["user"], "pid": it["pid"], "rhost": it["rhost"], "method": it["method"],
+             "fp": it["fp"]}
+        if it["door"] == "ssh" and not f["method"]:
+            # sshd's line may have come in the meantime: the list of recent logins has it then
+            for x in self.recent():
+                if (x["pid"], x["t"], x["user"]) == (it["pid"], int(it["t"]), it["user"]):
+                    f["method"], f["fp"] = x["method"], x["fp"]
+        when = time.strftime("%H:%M UTC", time.gmtime(it["t"]))
+        if it["door"] == "console":
+            f["method"] = "console"     # (no key and no address belong to it: only its session is ended)
+            about = "the console login of %s (%s)" % (it["user"], when)
+        else:
+            about = "the SSH login of %s%s (%s)" % (it["user"], (" from " + it["rhost"][:80]) if it["rhost"] else "", when)
+        return f, about
+
+    def notice_facts(self, hint):
+        """The same for the button of a break-in notice: (facts, label, about), or None when
+        the owner's lists say that this unit is never stopped or this key never locked."""
+        if hint["kind"] == "stop_unit":
+            unit = hint["unit"]
+            if never_stop(unit, self.conf["never_stop"]):
+                return None
+            return hint, "Stop " + (unit if len(unit) <= 40 else unit[:37] + "..."), "the service " + unit
+        if hint["kind"] == "lock_key":
+            if hint["fp"] in self.conf["quiet_keys"] or hint["fp"] in self.conf["never_lock"]:
+                return None
+            return hint, "Lock this key", "the SSH key %s of %s" % (hint["fp"], hint["user"])
+        # A login that looks around. The watcher names the session; how the
+        # login was made (its address, its key) is in the list of recent logins.
+        f = dict(hint, rhost="", method="", fp="")
+        for x in self.recent():
+            if hint["pid"] and (x["pid"], x["user"]) == (hint["pid"], hint["user"]):
+                f.update(rhost=x["rhost"], method=x["method"], fp=x["fp"])
+        return f, "Not me", "the login of %s%s that looked around" % (hint["user"], (" from " + f["rhost"][:80]) if f["rhost"] else "")
+
+    def rows(self, kind, n):
+        """The buttons under the message that goes out now: [(label, code)].
+
+        Each button has a record that says what it would do. The record is
+        written here, before the message is sent: a press can never come
+        before its record. A message that is tried again keeps its records.
+        """
+        want = []
+        if kind == "alerts":
+            for it in [it for it in self.state["alerts"][:n] if self.wants_button(it)][:ROWS_MAX]:
+                facts, about = self.login_facts(it)
+                label = "Not me" if n == 1 else "Not me: %s %s" % (it["user"], time.strftime("%H:%M", time.gmtime(it["t"])))
+                want.append((it, facts, label, about))
+        elif kind == "breakin":
+            nt = self.state["breakins"][0]
+            got = self.notice_facts(nt["act"]) if nt.get("act") else None
+            if got is not None:
+                want.append((nt,) + got)
+        out = []
+        for holder, facts, label, about in want:
+            code = self.record(holder, facts, label, about, len(out))
+            if code:
+                out.append((label, code))
+        return out
+
+    def record(self, holder, facts, label, about, row):
+        """The action record of one button: written now, or still there from
+        an earlier try of the same message. Returns its code, or "" when
+        it cannot be written (the alert then goes out without that button)."""
+        now = int(self.now())
+        folder = os.path.join(P(STATE), ACTIONS)
+        old = load_record(holder.get("code"))
+        if old is not None and old["kind"] != facts["kind"]:
+            old = None
+        rec = {"v": 1, "code": old["code"] if old else os.urandom(16).hex(), "kind": facts["kind"],
+               "t": int(holder["t"]), "made": old["made"] if old else now, "expires": old["expires"] if old else now + BUTTON_LIFE,
+               "label": safe(label, 80), "about": safe(about, 200), "msg": old["msg"] if old else 0, "row": row,
+               "user": facts.get("user", ""), "pid": facts.get("pid", 0), "ses": facts.get("ses", ""),
+               "rhost": safe(facts.get("rhost", ""), 255), "method": safe(facts.get("method", ""), 40),
+               "fp": facts.get("fp", "") if KEY_PRINT.fullmatch(facts.get("fp", "")) else "", "unit": facts.get("unit", "")}
+        if rec != old:
+            if old is None:
+                try:
+                    if not os.path.isdir(folder):
+                        os.mkdir(folder, 0o700)
+                except OSError:
+                    pass
+                self.tidy(room=1)
+            if not write_json(os.path.join(folder, rec["code"] + ".json"), rec):
+                self.grumble("cannot write the record of a button: the alert goes out without it")
+                return ""
+        holder["code"] = rec["code"]
+        return rec["code"]
+
+    def sent(self, rows, msg):
+        """The message with these buttons went out: its id goes into their
+        records, and their 24 hours begin now."""
+        now = int(self.now())
+        for _label, code in rows:
+            rec = load_record(code)
+            if rec is not None:
+                rec.update(msg=msg if tg_id(msg) is not None and msg > 0 else 0, made=now, expires=now + BUTTON_LIFE)
+                write_json(os.path.join(P(STATE), ACTIONS, code + ".json"), rec)
+
+    def forget(self, holders):
+        """These alerts were given up (they are kept as one line each): the
+        records of their buttons go."""
+        for holder in holders:
+            code = holder.pop("code", "")
+            if isinstance(code, str) and CODE.fullmatch(code):
+                try:
+                    os.unlink(os.path.join(P(STATE), ACTIONS, code + ".json"))
+                except OSError:
+                    pass
+
+    def tidy(self, room=0):
+        """Tidy the action records, at most once a minute (or when a new one
+        needs room). A record goes one day after it expired, and the
+        oldest beyond RECORDS_MAX."""
+        if not self.conf["buttons"]:
+            return
+        now = self.now()
+        if not room and now < self.next_tidy:
+            return
+        self.next_tidy = now + 60
+        folder = os.path.join(P(STATE), ACTIONS)
+        kept = []
+        for code in record_names():
+            rec = load_record(code)
+            if rec is not None and now - rec["expires"] <= RECORD_KEEP:
+                kept.append((rec["made"], code))
+                continue
+            try:
+                os.unlink(os.path.join(folder, code + ".json"))
+            except OSError:
+                pass
+        kept.sort()
+        for _made, code in kept[:max(0, len(kept) - (RECORDS_MAX - room))]:
+            try:
+                os.unlink(os.path.join(folder, code + ".json"))
+            except OSError:
+                pass
+
     # ---- messages
     @staticmethod
     def headline(it):
@@ -1141,11 +1646,21 @@ class Sender:
             if nt is None:
                 self.state["day"]["bad_notice"] += 1
                 return
+            if self.conf["buttons"] and kind == "breakin":
+                # The watcher's hint: what a button under this notice could act
+                # on. Checked here, and kept only when it fits. (A notice whose
+                # file was damaged gets no button.)
+                hint = hint_of(nt["tag"], f.get("act"), f.get("unit"), f.get("user"), f.get("fp"),
+                               to_int(f.get("app")) or 0, f.get("ses"))
+                if hint is not None:
+                    nt["act"] = hint
             self.state["breakins"].append(nt)
             if nt["tag"] in ("exec", "place"):
                 self.state["day"]["breakin"] += 1
             elif nt["tag"] == "recon":
                 self.state["day"]["recon"] += 1
+            elif nt["tag"] == "act":
+                self.state["buttons"]["pressed"] += 1       # the result of a pressed button: counted apart
         else:
             self.state["day"]["bad_notice"] += 1    # a notice this version does not know
 
@@ -1167,6 +1682,12 @@ class Sender:
         if self.conf["breakin"]:
             lines.append("- break-in watch: " + breakin_line(self.now()))
             lines.append("- break-in alerts: %d; logins that looked around: %d" % (d["breakin"], d["recon"]))
+        if self.conf["buttons"]:
+            # (the listener counts the presses it refused; what was refused before the last daily message is left out)
+            refused = listener_said()["refused"]
+            if refused >= st["buttons"]["refused_seen"]:
+                refused -= st["buttons"]["refused_seen"]
+            lines.append("- buttons pressed: %d; presses that were refused: %d" % (st["buttons"]["pressed"], refused))
         if d["bad_notice"]:
             lines.append("- notices that could not be read and were dropped: %d" % d["bad_notice"])
         if d["lost"]:
@@ -1251,6 +1772,7 @@ class Sender:
             (old if i < over or now - it.get("ready", now) > GIVE_UP else keep).append(it)
         if old:
             st["alerts"] = keep
+            self.forget(old)        # (their buttons were never shown, or their message never went out)
             un = st["unsent"]
             un["since"] = un["since"] or min(it.get("ready", now) for it in old)
             un["count"] += len(old)
@@ -1271,6 +1793,7 @@ class Sender:
             (old if i < over or now - nt.get("ready", now) > BREAKIN_KEEP else keep).append(nt)
         if old:
             st["breakins"] = keep
+            self.forget(old)
             un = st["unsent"]
             first = min(nt.get("ready", now) for nt in old)
             un["since"] = min(un["since"], first) if un["since"] else first
@@ -1288,9 +1811,19 @@ class Sender:
         text, n, kind, listed = self.compose()
         if not text:
             return False
-        ok, info = self.send(text)
+        # With buttons on, an alert that can have buttons gets them: their
+        # records first, then the message with one row for each, and one
+        # last line that says how long they work.
+        rows = self.rows(kind, n) if self.conf["buttons"] and kind in ("alerts", "breakin") else []
+        if rows:
+            ok, info = self.send(text + "\n\n" + BUTTONS_LINE, {"inline_keyboard": [
+                [{"text": label, "callback_data": "a:" + code}] for label, code in rows]})
+        else:
+            ok, info = self.send(text)
         self.dirty = True
         if ok:
+            if rows:
+                self.sent(rows, info)
             if kind == "alerts":
                 del st["alerts"][:n]
             elif kind == "breakin":
@@ -1301,6 +1834,8 @@ class Sender:
                     st["last_alive"] = now
                     st["day"] = dict(EMPTY_DAY)
                     st["day_from"] = now
+                    if self.conf["buttons"]:
+                        st["buttons"] = {"pressed": 0, "refused_seen": listener_said()["refused"]}
             if listed:
                 st["unsent"] = {"count": 0, "since": 0, "lines": [], "flood": False, "flood_breakin": False, "breakin": False}
             st["last_sent"] = now
@@ -1368,6 +1903,370 @@ def cmd_send(conf):
         s.save()
         time.sleep(0.2)
     s.shutdown()
+    return 0
+
+
+# ------------------------------------------------------- buttons: the listener
+class Halt(BaseException):
+    """The stop signal came while the listener waited for Telegram: the wait is cut."""
+
+
+class Late(Exception):
+    """Telegram took far longer than the time limit of one question: the wait is given up."""
+
+
+WAITING = [False, 0.0]         # the listener waits for Telegram's answer right now; since when (monotonic)
+
+
+class Listener:
+    """Asks Telegram for presses of the buttons, and turns a confirmed press into an order.
+
+    It decides nothing about what a button does: that is in the sender's
+    record. It checks where the press came from, who pressed and which
+    button, asks for a second tap, and then writes "this account pressed
+    button X". It writes into its own folder and into the folder of the
+    orders, nowhere else, and it changes no record.
+    """
+
+    def __init__(self, conf, now=time.time, call=None):
+        self.conf = conf
+        self.now = now
+        self.call = call or (lambda method, payload, timeout=0, most=65536: tg_call(conf, method, payload, timeout, most))
+        self.folder = os.path.join(P(STATE), LISTEN)
+        self.chat = int(conf["chat"]) if re.fullmatch(r"-?[0-9]{1,32}", conf["chat"]) else None
+        self.may = may_press(conf)
+        self.state = self.load()
+        self.state["started"] = now()
+        self.dirty = True
+        self.backoff = 0       # seconds waited after the last error (twice as long each time)
+        self.small = False     # the last answer was too long: one press at a time is asked for
+        self.said = float("-inf")      # when a problem was last written to the journal (monotonic)
+
+    def load(self):
+        """The listener's own state file, in the shape this version reads."""
+        st = read_json(os.path.join(self.folder, "state.json"), {})
+
+        def table(key, test, value):
+            got = st.get(key)
+            if not isinstance(got, dict):
+                return {}
+            return {k: value(v) for k, v in list(got.items())[:1000] if isinstance(k, str) and test(k, v)}
+
+        day = st.get("day")
+        return {
+            "v": 1, "started": 0, "offset": max(0, tg_id(st.get("offset")) or 0), "last_ok": num(st.get("last_ok")),
+            "conflict_since": num(st.get("conflict_since")),
+            # the first tap of a button: until when the second one counts, and from whom
+            "armed": table("armed", lambda k, v: CODE.fullmatch(k) and isinstance(v, dict) and num(v.get("until")) > 0
+                           and (tg_id(v.get("by")) or 0) > 0, lambda v: {"until": num(v["until"]), "by": v["by"]}),
+            # the buttons that became an order, and when
+            "ordered": table("ordered", lambda k, v: CODE.fullmatch(k) and num(v) > 0, num),
+            # the accounts that were told that they may not press, and when
+            "told": table("told", lambda k, v: re.fullmatch(r"[0-9]{1,19}", k) and num(v) > 0, num),
+            "pressed": max(0, int(num(st.get("pressed")))), "refused": max(0, int(num(st.get("refused")))),
+            "stale": max(0, int(num(st.get("stale")))), "other": max(0, int(num(st.get("other")))),
+            "errors": max(0, int(num(st.get("errors")))),
+            "day": day if isinstance(day, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day) else "",
+            "day_pressed": max(0, int(num(st.get("day_pressed")))), "day_refused": max(0, int(num(st.get("day_refused")))),
+        }
+
+    def save(self):
+        if not self.dirty:
+            return
+        now, st = self.now(), self.state
+        st["armed"] = {k: v for k, v in st["armed"].items() if now <= v["until"]}
+        st["told"] = {k: v for k, v in st["told"].items() if 0 <= now - v < 60}
+        kept = sorted((v, k) for k, v in st["ordered"].items() if 0 <= now - v <= ORDERED_KEEP)[-500:]
+        st["ordered"] = {k: v for v, k in kept}
+        if write_json(os.path.join(self.folder, "state.json"), st):
+            self.dirty = False
+
+    def count(self, what):
+        """Count a press: pressed (it became an order), refused (the wrong chat, or an account
+        that may not press), stale (a button that no longer works), other, errors."""
+        st = self.state
+        today = time.strftime("%Y-%m-%d", time.gmtime(self.now()))
+        if st["day"] != today:
+            st["day"], st["day_pressed"], st["day_refused"] = today, 0, 0
+        st[what] += 1
+        if what in ("pressed", "refused"):
+            st["day_" + what] += 1
+        self.dirty = True
+
+    def grumble(self, text):
+        """A problem, for the journal: at most one line a minute."""
+        if time.monotonic() - self.said >= 60:
+            self.said = time.monotonic()
+            log(text)
+
+    # ---- asking Telegram
+    def poll(self):
+        """One question to Telegram, and the work on its answer. Returns the
+        seconds to wait before the next question."""
+        ask = {"offset": self.state["offset"], "timeout": POLL, "allowed_updates": ["callback_query"]}
+        if self.small:
+            ask["limit"] = 1
+        began = time.monotonic()
+        WAITING[0], WAITING[1] = True, began
+        try:
+            if STOP:
+                raise Halt()
+            ok, got = self.call("getUpdates", ask, POLL_HTTP, ANSWER_MAX)
+        finally:
+            WAITING[0] = False
+        if ok and not isinstance(got, list):
+            ok, got = False, {"error": "odd answer", "retry": 0, "code": 0}
+        if not ok:
+            return self.failed(got)
+        st = self.state
+        st["last_ok"] = self.now()
+        st["conflict_since"] = 0
+        self.dirty = True
+        moved = False
+        for upd in got[:UPDATES_MAX]:
+            uid = tg_id(upd.get("update_id")) if isinstance(upd, dict) else None
+            if uid is None or uid < st["offset"]:
+                continue        # not an update, or one that was handled before
+            try:
+                self.handle(upd)
+            except Exception as exc:  # noqa: BLE001 - one odd press must never stop the listener
+                self.count("errors")
+                self.grumble("a press could not be handled (%s)" % type(exc).__name__)
+            st["offset"] = uid + 1
+            moved = True
+            self.dirty = True
+            self.save()         # after every press: one that was handled is not taken a second time
+        if got and not moved:
+            return self.failed({"error": "odd answer", "retry": 0, "code": 0})
+        self.backoff = 0
+        if not got:
+            self.small = False
+            # An empty answer normally comes after POLL seconds. One that comes
+            # at once must not turn this loop into a stream of questions.
+            return 1 if time.monotonic() - began < 1 else 0
+        return 0
+
+    def failed(self, info):
+        """Telegram gave no usable answer. Returns how long to wait.
+
+        409: another program asks with this bot, or the bot has a webhook.
+        That is remembered (the checker says it after 10 minutes), and the
+        question is asked again in a minute; the webhook is never removed
+        from here. 401: the token is not taken; five minutes. 429:
+        Telegram's own "retry after". Everything else: 5 seconds, then
+        twice as long each time, a minute at most.
+        """
+        st = self.state
+        code = info.get("code", 0)
+        if info.get("error") == "answer too long":
+            if not self.small:
+                self.small = True       # the same question again, for one press at a time
+                return 0
+            # One press alone is too long to read. It is skipped by its
+            # number, which stands at the very start of the answer.
+            m = re.match(r'\s*\{\s*"ok"\s*:\s*true\s*,\s*"result"\s*:\s*\[\s*\{\s*"update_id"\s*:\s*([0-9]{1,18})\s*[,}]',
+                         info.get("head", ""))
+            if m and int(m.group(1)) >= st["offset"]:
+                st["offset"] = int(m.group(1)) + 1
+                self.count("other")
+                self.save()
+                return 0
+        self.grumble("no usable answer from Telegram (%s)" % safe(info.get("error", ""), 40))
+        if code == 409:
+            if not st["conflict_since"]:
+                st["conflict_since"] = self.now()
+                self.dirty = True
+            return 60
+        if code == 401:
+            return 300
+        if info.get("retry"):
+            return info["retry"]
+        self.backoff = min(60, max(5, self.backoff * 2))
+        return self.backoff
+
+    def answer(self, qid, text, alert=False):
+        """The short text Telegram shows to the one who pressed. A failed answer changes nothing."""
+        ok, _info = self.call("answerCallbackQuery", {"callback_query_id": qid, "text": text[:200], "show_alert": alert})
+        if not ok:
+            self.count("errors")
+
+    def keyboard(self, mid, rows):
+        """Put these rows of buttons under a message (no rows: the buttons go). A failed edit changes nothing."""
+        ok, _info = self.call("editMessageReplyMarkup", {"chat_id": self.conf["chat"], "message_id": mid,
+                                                         "reply_markup": {"inline_keyboard": rows}})
+        if not ok:
+            self.count("errors")
+
+    def first_rows(self, mid, code=""):
+        """The first keyboard of a message: one row for each of its buttons
+        that still works. It is made from the sender's records, not from
+        what Telegram sent. (A message whose buttons are all used or too
+        old gets none: its keyboard goes.)"""
+        now, recs = self.now(), []
+        for name in record_names():
+            rec = load_record(name)
+            if rec is None or now >= rec["expires"] or name in self.state["ordered"] or is_done(name):
+                continue
+            if (rec["msg"] and rec["msg"] == mid) or name == code:
+                recs.append(rec)
+        recs.sort(key=lambda r: (r["row"], r["t"], r["code"]))
+        return [[{"text": r["label"] or "Button", "callback_data": "a:" + r["code"]}] for r in recs[:ROWS_MAX]]
+
+    def waiting(self):
+        """How many orders wait for the acting program right now."""
+        try:
+            return len([name for name in os.listdir(P(ORDERS)) if not name.startswith(".")])
+        except OSError:
+            return 0
+
+    def order(self, code, who, name, now):
+        """Write the order: "this account pressed button <code>". Nothing
+        more is in it: what the button does is in the sender's record. In
+        the form of an event file, written under another name and then
+        renamed, so that no order is ever half there."""
+        ident = "%013d-%s" % (int(now * 1000), os.urandom(6).hex())
+        tmp = os.path.join(P(ORDERS), ".tmp." + ident)
+        pairs = (("code", code), ("by", "%d" % who), ("name", safe(name, 40) if isinstance(name, str) else ""),
+                 ("ts", "%d" % now))
+        blob = b"v=1\0" + b"".join(("%s=%s" % pair).encode("ascii", "replace") + b"\0" for pair in pairs) + b"end=1\0"
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(blob)
+            os.replace(tmp, os.path.join(P(ORDERS), "o.%s.ord" % ident))
+            return True
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return False
+
+    # ---- one press
+    def handle(self, upd):
+        """One update from Telegram. Only a press of a button is looked at,
+        and it counts only when every check holds, in this order: the chat,
+        the account, the button's data, its record, its message."""
+        cq = upd.get("callback_query")
+        if not isinstance(cq, dict):
+            return self.count("other")
+        qid, frm, msg, data = cq.get("id"), cq.get("from"), cq.get("message"), cq.get("data")
+        if not (isinstance(qid, str) and re.fullmatch(r"[0-9A-Za-z_-]{1,64}", qid) and isinstance(frm, dict)
+                and isinstance(msg, dict) and isinstance(msg.get("chat"), dict) and isinstance(data, str)):
+            return self.count("other")
+        who, mid, chat = tg_id(frm.get("id")), tg_id(msg.get("message_id")), tg_id(msg["chat"].get("id"))
+        if who is None or who <= 0 or mid is None or mid <= 0 or chat is None:
+            return self.count("other")
+        now, st = self.now(), self.state
+        # 1. The chat of the alerts, and no other. A press from somewhere else is counted and not answered.
+        if self.chat is None or chat != self.chat:
+            return self.count("refused")
+        # 2. An account that may press. Any other is told so, with its own
+        #    number (that is how the owner of a group or a channel learns
+        #    which number to name), at most once a minute. Nothing else happens.
+        if who not in self.may:
+            self.count("refused")
+            told = st["told"] = {k: v for k, v in st["told"].items() if 0 <= now - v < 60}
+            if str(who) not in told and len(told) < 200:
+                told[str(who)] = now
+                self.answer(qid, "This Telegram account may not press auto_sec's buttons on %s. Its number is %d."
+                            % (self.conf["host"], who), True)
+            return None
+        # 3. The button's data: a:, y: or n: and a code. 4. Its record: there,
+        #    not too old, not used. 5. The message the record was sent with.
+        m = re.fullmatch(r"([ayn]):([0-9a-f]{32})", data)
+        code = m.group(2) if m else ""
+        rec = load_record(code) if m else None
+        if rec is not None and (now >= rec["expires"] or is_done(code) or (rec["msg"] and rec["msg"] != mid)):
+            rec = None
+        if rec is None:
+            self.count("stale")
+            st["armed"].pop(code, None)
+            self.keyboard(mid, self.first_rows(mid))
+            return self.answer(qid, "This button no longer works.")
+        if code in st["ordered"]:
+            # The order is written and the result is on its way: nothing is written a second time.
+            self.keyboard(mid, self.first_rows(mid))
+            return self.answer(qid, "Working on it. The result comes as a message.")
+        tap = m.group(1)
+        if tap == "a":
+            # The first tap: nothing is done yet. The keyboard asks for the second one.
+            st["armed"][code] = {"until": now + ARM_TIME, "by": who}
+            self.dirty = True
+            self.keyboard(mid, [[{"text": "Yes: " + (rec["label"] or "do it"), "callback_data": "y:" + code}],
+                                [{"text": "No", "callback_data": "n:" + code}]])
+            return self.answer(qid, "Press Yes within a minute to do it.")
+        arm = st["armed"].pop(code, None)
+        self.dirty = True
+        if tap == "n":
+            self.keyboard(mid, self.first_rows(mid, code))
+            return self.answer(qid, "Nothing was done.")
+        # "Yes": only from the account that made the first tap, and within a minute of it.
+        if arm is None or arm["by"] != who or now > arm["until"]:
+            self.count("stale")
+            self.keyboard(mid, self.first_rows(mid, code))
+            return self.answer(qid, "Too late. Press the button again.")
+        if self.waiting() >= ORDERS_MAX:
+            self.keyboard(mid, self.first_rows(mid, code))
+            return self.answer(qid, "Too many buttons at once. Try again in a minute.")
+        if not self.order(code, who, frm.get("first_name"), now):
+            self.count("errors")
+            self.grumble("cannot write an order into %s" % ORDERS)
+            self.keyboard(mid, self.first_rows(mid, code))
+            return self.answer(qid, "auto_sec could not take this press. Try again in a minute.")
+        st["ordered"][code] = now
+        self.count("pressed")
+        self.save()             # (written down before Telegram is told: the same press never becomes two orders)
+        self.keyboard(mid, self.first_rows(mid))
+        return self.answer(qid, "Working on it. The result comes as a message.")
+
+
+def _halt(_signum, _frame):
+    """The stop signal for the listener. During the wait for Telegram it cuts
+    the wait; at any other moment the listener finishes what it is doing."""
+    STOP.append(1)
+    if WAITING[0]:
+        raise Halt()
+
+
+def _beat(_signum, _frame):
+    """Every 5 seconds, also in the middle of a wait: the heartbeat. And a
+    wait that takes far longer than the time limit of one question is cut."""
+    touch(LISTEN + "/alive")
+    if WAITING[0] and time.monotonic() - WAITING[1] > POLL_HTTP + 15:
+        raise Late()
+
+
+def cmd_listen(conf):
+    signal.signal(signal.SIGTERM, _halt)
+    signal.signal(signal.SIGINT, _halt)
+    if not conf["buttons"]:
+        # (The unit is installed only with buttons on. Should it run without: no question goes out.)
+        log("buttons are off (buttons = false in %s): Telegram is not asked" % CONF)
+        while not STOP:
+            time.sleep(1)
+        return 0
+    lis = Listener(conf)
+    signal.signal(signal.SIGALRM, _beat)
+    touch(LISTEN + "/alive")
+    signal.setitimer(signal.ITIMER_REAL, 5, 5)
+    log("listener started (%s): %d account(s) may press" % ("TEST MODE: " + conf["api"] if conf["test_mode"] else "Telegram",
+                                                             len(lis.may)))
+    try:
+        while not STOP:
+            try:
+                wait = lis.poll()
+            except Late:
+                wait = 5        # (the wait was cut outside the call itself: ask again in a moment)
+            lis.save()
+            end = time.monotonic() + wait
+            while not STOP and time.monotonic() < end:
+                time.sleep(max(0.05, min(1.0, end - time.monotonic())))
+    except Halt:
+        pass
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+    lis.save()
     return 0
 
 
@@ -1562,7 +2461,76 @@ def health(conf, now):
         if not readable:
             problems.append(["breakin:status", "the break-in watcher's status cannot be read (%s/status.json)" % BREAKIN])
         problems += [["breakin:%d" % i, "the break-in watcher says: " + text] for i, text in enumerate(said)]
+    if conf["buttons"]:
+        problems += buttons_problems(now)
     return problems, st, count
+
+
+def buttons_problems(now):
+    """What is wrong with the buttons right now: [[code, text], ...].
+
+    The listener's unit and its heartbeat, like the other services. The
+    unit that starts the acting program. An order that waits and is not
+    taken. A bot that another program uses too (after 10 minutes), and a
+    listener that gets no answer from Telegram. None of this stops an
+    alert: the verdict of the login alerts stays "on" (cmd_status).
+    """
+    out = []
+    state = unit_state(BUTTONS_UNIT)
+    if state != "active":
+        out.append(["unit:" + BUTTONS_UNIT, "the listener of the buttons is not running (%s: %s)" % (BUTTONS_UNIT, state)])
+    age = age_of("alive", now, STATE + "/" + LISTEN)
+    if age is None or age > 120:
+        out.append(["beat:buttons", "the listener of the buttons has not answered since %s" % (
+            stamp(now - age) if age is not None else "it was installed")])
+    state = unit_state(ACT_PATH)
+    if state != "active":
+        out.append(["unit:" + ACT_PATH, "a pressed button would not be acted on (%s: %s)" % (ACT_PATH, state)])
+    oldest = None
+    try:
+        for name in os.listdir(P(ORDERS)):
+            if not name.startswith("."):
+                mt = os.lstat(os.path.join(P(ORDERS), name)).st_mtime
+                oldest = mt if oldest is None else min(oldest, mt)
+    except OSError:
+        pass
+    if oldest is not None and now - oldest > 120:
+        out.append(["orders:stuck", "a pressed button waits since %s and was not acted on" % stamp(oldest)])
+    said = listener_said()
+    if said["conflict_since"] and now - said["conflict_since"] > CONFLICT_LONG:
+        out.append(["buttons:conflict", "another program is using this Telegram bot since %s, so the buttons do not work "
+                                        "(one bot can serve the buttons of one server only)" % stamp(said["conflict_since"])])
+    elif (age is not None and age <= 120 and said["started"] and now - said["started"] > LISTEN_QUIET
+          and now - said["last_ok"] > LISTEN_QUIET):
+        out.append(["buttons:answer", "the listener of the buttons got no answer from Telegram since %s" % (
+            stamp(said["last_ok"]) if said["last_ok"] else "it started")])
+    return out
+
+
+def buttons_lines(conf, now, found):
+    """The buttons for the status: (verdict, the one line, the lines that are printed).
+
+    "dead" when the listener is gone: no press is heard then. Login alerts
+    and break-in alerts work without it.
+    """
+    said = listener_said()
+    may = len(may_press(conf))
+    gone = [text for code, text in found if code in ("unit:" + BUTTONS_UNIT, "beat:buttons")]
+    heard = "last answer from Telegram %s" % stamp(said["last_ok"])
+    who = "%d account(s)" % may if may else "NOBODY (set detection_buttons_users)"
+    lines = ["buttons:       on",
+             "listener:      %s, %s" % (unit_state(BUTTONS_UNIT), heard),
+             "may press:     " + who]
+    if said["conflict_since"]:
+        lines.append("another program is using this bot since %s" % stamp(said["conflict_since"]))
+    lines.append("pressed today: %d, refused: %d" % (said["pressed_today"], said["refused_today"]))
+    lines.append("last order:    %s" % (last_order() or "none yet"))
+    if gone:
+        return "dead", "DEAD (%s)" % gone[0], lines
+    line = "on, %s, %s" % ("%d account(s) may press" % may if may else "but NOBODY may press (set detection_buttons_users)", heard)
+    if said["conflict_since"]:
+        line += ", another program is using this bot since %s" % stamp(said["conflict_since"])
+    return "on", line, lines
 
 
 def planned(now):
@@ -1650,9 +2618,9 @@ def cmd_stopped(conf, unit, result):
     if now - said.get(unit, 0) < 600:
         return 0
     # The services restart by themselves (Restart=always): the journal
-    # reader, the sender and the break-in watcher. The path and timer units
-    # do not.
-    if unit in (WATCH, SENDER, BREAKIN_UNIT):
+    # reader, the sender, the break-in watcher and the listener of the
+    # buttons. The path and timer units do not.
+    if unit in (WATCH, SENDER, BREAKIN_UNIT, BUTTONS_UNIT):
         more = "After a crash it starts again by itself; if it stays down, the checker says so within 5 minutes."
     else:
         more = "The checker says more within 5 minutes."
@@ -1716,7 +2684,14 @@ def cmd_status(conf, as_json):
         # When it is down, login alerts still work: the verdict above stays
         # "on", and the problem is in the list and in the line.
         "breakin_verdict": "off", "breakin_line": "",
+        # The buttons (0.9), in the same way: "off", "on" or "dead" (the
+        # listener is gone), one line, and how many accounts may press.
+        "buttons_verdict": "off", "buttons_line": "", "buttons_may_press": 0,
     }
+    shown = ["buttons:       off"]
+    if conf["buttons"]:
+        out["buttons_verdict"], out["buttons_line"], shown = buttons_lines(conf, now, found)
+        out["buttons_may_press"] = len(may_press(conf))
     if dead:
         out["line"] = "detection: DEAD since %s (%s)" % (stamp(since) if since else "it was installed", dead[0])
     else:
@@ -1743,6 +2718,8 @@ def cmd_status(conf, as_json):
         print("%-14s %s" % (unit.split(".")[0].replace("auto-sec-", "") + ":", unit_state(unit)))
     if conf["breakin"]:
         print("break-in:      %s" % out["breakin_line"])
+    for line in shown:
+        print(line)
     print("last event:    %s" % stamp(st["last_event"]))
     print("last message:  %s" % stamp(st["last_sent"]))
     print("last alive:    %s" % stamp(st["last_alive"]))
@@ -1785,6 +2762,8 @@ def main(argv):
         return cmd_goodbye(conf)
     if cmd == "goodbye-breakin":
         return cmd_goodbye_breakin(conf)
+    if cmd == "listen":
+        return cmd_listen(conf)
     if cmd == "status":
         return cmd_status(conf, "--json" in args)
     log("unknown command")

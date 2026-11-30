@@ -48,9 +48,20 @@ server does instead. What it finds it gives to the sender
      not an alert: it is told in one note afterwards. The SSH keys are
      the files the SSH server reads: ~/.ssh/authorized_keys and
      authorized_keys2, and what its settings name (AuthorizedKeysFile).
+     A key line is read the way the SSH server reads it. Of one key file
+     the first MB and 2000 keys are read: a file that holds more is said
+     once, because a key further down would not be seen.
      Keys that a program hands out (AuthorizedKeysCommand) are not
      seen: `status` says so.
   3  a login looks around: many inspection commands within a minute
+
+A notice can carry a hint for auto_sec's buttons (0.9): the service an
+alert 1 is about, the one new SSH key of an alert 2, the login session
+of an alert 3. The hint only names what a button under the message could
+act on. This program decides nothing about buttons, and it still acts on
+nothing itself. One more thing belongs to the buttons: a key that
+`auto-sec-act undo` puts back into a key file is not an alert 2. It is
+told in the note about auto_sec's own changes.
 
 How it sees a program start: two notifications of the kernel. The
 process connector (netlink) tells about every fork, exec and exit.
@@ -2943,14 +2954,34 @@ def clean_text(text):
     return "\n".join(lines[:58])[:TEXT_MAX].strip()
 
 
-def write_notice(tag, text, short, t):
+# A notice can carry a hint for auto_sec's buttons (0.9): what a button under the message could
+# act on. act=stop_unit with unit; act=lock_key with user and fp; act=not_me with user, ses (the
+# login session) and app (the process that opened it). The watcher only writes the hint down,
+# always, also when there are no buttons. It decides nothing about buttons and acts on
+# nothing: the sender checks the hint again, and another program (auto-sec-act) does the work.
+HINT_KEYS = ("act", "unit", "user", "fp", "ses", "app")
+# The key files that auto_sec's own buttons changed: one line per change, written by auto-sec-act.
+BUTTONS_CHANGED = "/var/lib/auto-sec/act/changed"
+BUTTONS_NEAR = 300             # such a change is the buttons' own for 5 minutes
+BUTTONS_LINE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8} UTC ([0-9]{1,12}) (lock|undo) (SHA256:[A-Za-z0-9+/]{43}) (/.{1,1000})")
+BUTTONS_MARK = "auto_sec's buttons "
+
+
+def stop_hint(unit):
+    """The hint of an alert about one service: its "Stop" button would stop that unit. (Not for
+    the one name that stands for all of systemd-run's units.)"""
+    return {"act": "stop_unit", "unit": unit} if unit.endswith(".service") and "*" not in unit else None
+
+
+def write_notice(tag, text, short, t, hint=None):
     """One notice for the sender: a small file in the queue, written under another name and then
     renamed, in the same form as auto-sec-detect's own notices. The sender adds the first line
-    with the server's name."""
+    with the server's name. hint: the fields of HINT_KEYS that this notice has, if any."""
     ident = new_id()
     tmp = os.path.join(P(QUEUE), ".tmp." + ident)
-    fields = (("src", "notice"), ("kind", "breakin"), ("tag", tag), ("ts", "%d" % t),
-              ("short", safe(short, SHORT_MAX)), ("text", clean_text(text)))
+    fields = (("src", "notice"), ("kind", "breakin"), ("tag", tag), ("ts", "%d" % t)) + tuple(
+        (key, safe(hint[key], 250)) for key in HINT_KEYS if hint and hint.get(key)) + (
+        ("short", safe(short, SHORT_MAX)), ("text", clean_text(text)))
     blob = b"v=1\0" + b"".join(("%s=%s" % pair).encode("ascii", "replace") + b"\0" for pair in fields) + b"end=1\0"
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -2978,8 +3009,8 @@ class Outbox:
         self.last_alert = 0      # when the last alert (not a note about learning) was written
         self.fail_since = 0
 
-    def put(self, tag, text, short, t):
-        self.waiting.append((tag, text, "%s %s" % (time.strftime("%H:%M UTC", time.gmtime(t)), short), t))
+    def put(self, tag, text, short, t, hint=None):
+        self.waiting.append((tag, text, "%s %s" % (time.strftime("%H:%M UTC", time.gmtime(t)), short), t, hint))
         if len(self.waiting) > 50:
             del self.waiting[0]
             self.dropped += 1
@@ -2987,8 +3018,8 @@ class Outbox:
 
     def retry(self):
         while self.waiting:
-            tag, text, short, t = self.waiting[0]
-            if not write_notice(tag, text, short, t):
+            tag, text, short, t, hint = self.waiting[0]
+            if not write_notice(tag, text, short, t, hint):
                 self.fail_since = self.fail_since or self.now()
                 return False
             del self.waiting[0]
@@ -3682,7 +3713,7 @@ class Judge:
                   "A network service does not do this by itself. It is what someone does right after a break-in "
                   "through a hole.",
                   "If this was not you, look at the server now."]
-        self.out.put("exec", "\n".join(lines), "break-in sign: %s is looking around" % unit, t)
+        self.out.put("exec", "\n".join(lines), "break-in sign: %s is looking around" % unit, t, stop_hint(unit))
         self.save_now = True
 
     @staticmethod
@@ -3784,7 +3815,7 @@ class Judge:
         if b["by"]:
             lines.append("started by: " + ", ".join(b["by"]))
         lines.append("time: " + both_times(b["first"]))
-        self.out.put("exec", "\n".join(lines + tail), short, b["first"])
+        self.out.put("exec", "\n".join(lines + tail), short, b["first"], stop_hint(unit))
         self.save_now = True
 
     def save(self):
@@ -3998,9 +4029,11 @@ class Recon:
             head = "The console login of %s" % who
             short = "%s on the console is looking around" % who
         self.count["said"] += 1
+        # (for a "Not me" button: the account, the session, and the process that opened it)
+        hint = {"act": "not_me", "user": s["user"], "ses": n, "app": "%d" % s["leader"] if s["leader"] else ""}
         self.out.put("recon", "\n".join([
             head + " is looking around:", looks_line(seen), "time: " + both_times(seen[0][0]),
-            "Someone who just got in often does this first. If this login was you, all is well."]), short, now)
+            "Someone who just got in often does this first. If this login was you, all is well."]), short, now, hint)
 
 
 # ======================================================================= alert 2
@@ -4074,45 +4107,65 @@ ADMIN_GROUPS = ("sudo", "admin", "wheel", "root", "adm", "docker", "lxd")
 # nothing made from a whole file of passwords is kept, also not when a link in somebody's home leads to it
 NO_DIGEST = ("/etc/shadow", "/etc/shadow-", "/etc/gshadow", "/etc/gshadow-")
 NO_LOGIN = ("/usr/sbin/nologin", "/sbin/nologin", "/usr/bin/nologin", "/bin/false", "/usr/bin/false", "/bin/sync")
-KEY_TYPE = re.compile(r"^(?:ssh-|ecdsa-sha2-|sk-)[a-z0-9@.-]{2,56}$")
+KEY_TYPE = re.compile(rb"(?:ssh-|ecdsa-sha2-|sk-)[a-z0-9@.-]{2,56}")
+# the options in front of a key: up to the first blank or tab outside "...", the way the SSH server reads them
+KEY_OPTIONS = re.compile(rb'(?:\\"|[^ \t"]|"(?:\\"|[^"])*(?:"|\Z))*')
+KEY_FILE_MOST = 1 << 20        # bytes of a key file that are read ...
+KEYS_MOST = 2000               # ... and keys of it that are kept
+KEYS_MORE = "!more"            # in a key file's list of keys: the file holds more than this program reads
 
 
-def parse_keys(text):
-    """The keys of an authorized_keys file -> [(type, SHA256 fingerprint, its options, comment)].
-    The fingerprint is the one `ssh-keygen -lf` prints: SHA-256 of the key's bytes, base64, no "="."""
+def key_at(text):
+    """The key at the start of these bytes, read the way the SSH server reads one: the type, blanks
+    or tabs, then the key in base64 up to the next blank or tab (other white space inside it is
+    skipped). Returns (the type, the key's bytes, what follows) or None."""
+    m = re.match(rb"([^ \t]+)[ \t]+([^ \t]+)", text)
+    if m is None or not KEY_TYPE.fullmatch(m.group(1)):
+        return None
+    word = re.sub(rb"[\r\n\v\f]", b"", m.group(2))
+    try:
+        blob = base64.b64decode(word + b"=" * (-len(word) % 4), validate=True)
+    except ValueError:
+        return None
+    kind = m.group(1)
+    if blob[:4] != struct.pack(">I", len(kind)) or blob[4:4 + len(kind)] != kind:
+        return None                                            # not a key of the type it claims: sshd skips it too
+    return kind.decode("ascii"), blob, text[m.end():]
+
+
+def parse_keys(data, most=KEYS_MOST):
+    """The keys of an authorized_keys file -> [(type, SHA256 fingerprint, its options, comment)],
+    `most` at the most. The fingerprint is the one `ssh-keygen -lf` prints: SHA-256 of the key's
+    bytes, base64, no "=".
+
+    A line is read the way the SSH server reads it, so that no key that can log in is missed
+    here: the line ends at a NUL byte; only blanks and tabs part its words; the key stands at its
+    start or behind its options; other white space inside the key is skipped. Every line is
+    read, however many there are. (A line that the SSH server would refuse for another reason,
+    like a wrong option, can still be shown here: one message too many, never one too few.)"""
+    if isinstance(data, str):
+        data = data.encode("utf-8", "replace")
     out = []
-    for line in text.split("\n")[:2000]:
-        line = line.strip()
-        if not line or line.startswith("#"):
+    for line in data.split(b"\n"):
+        text = line.split(b"\0", 1)[0].lstrip(b" \t")
+        if not text or text.startswith(b"#"):
             continue
-        options, rest = "", line
-        if not KEY_TYPE.match(line.split(None, 1)[0]):         # options first: up to the first blank outside "..."
-            i, quoted = 0, False
-            while i < len(line) and (quoted or line[i] not in " \t"):
-                if line[i] == "\\" and line[i + 1:i + 2] == '"':
-                    i += 1
-                elif line[i] == '"':
-                    quoted = not quoted
-                i += 1
-            options, rest = line[:i], line[i:].strip()
-        parts = rest.split(None, 2)
-        if len(parts) < 2 or not KEY_TYPE.match(parts[0]):
-            continue
-        try:
-            blob = base64.b64decode(parts[1], validate=True)
-        except ValueError:
-            continue
-        kind = parts[0].encode()
-        if blob[:4] != struct.pack(">I", len(kind)) or blob[4:4 + len(kind)] != kind:
-            continue                                           # not a key of the type it claims: sshd skips it too
-        name = parts[0].replace("-cert-v01@openssh.com", "").replace("@openssh.com", "")
+        options, got = b"", key_at(text)
+        if got is None:                                        # options first, then the key
+            i = KEY_OPTIONS.match(text).end()
+            options, got = text[:i], key_at(text[i:].lstrip(b" \t"))
+            if got is None:
+                continue
+        kind, blob, rest = got
+        name = kind.replace("-cert-v01@openssh.com", "").replace("@openssh.com", "")
         short = name[3:] if name.startswith("sk-") else name
         shown = {"ssh-rsa": "RSA", "ssh-dss": "DSA", "ssh-ed25519": "ED25519"}.get(
             short, "ECDSA" if short.startswith("ecdsa-") else safe(short, 20).upper())
         out.append((shown + ("-SK" if name.startswith("sk-") else ""),
-                    base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("="), options,
-                    safe(parts[2] if len(parts) > 2 else "", 60)))
-        if len(out) >= 200:
+                    base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("="),
+                    options.decode("utf-8", "replace"),
+                    safe(rest.strip(b" \t\r\v\f").decode("utf-8", "replace"), 60)))
+        if len(out) >= most:
             break
     return out
 
@@ -4599,6 +4652,27 @@ class Places:
                         lines.append(("The password of %s was changed" % name, "the password of %s was changed" % name))
         return accounts, admins, secrets, lines
 
+    def by_buttons(self, now):
+        """The keys that auto_sec's own buttons put back into a key file in the last 5 minutes:
+        path -> their fingerprints. The program that acts (auto-sec-act) writes one line for
+        each change of a key file: the time, lock or undo, the key, the path. Only an "undo"
+        counts here, and only for the key it names: a key that somebody else adds to the same
+        file in the same minutes is an alert like any other. (A lock needs nothing: a key
+        that goes away is never an alert.)"""
+        out = {}
+        try:
+            with open(P(BUTTONS_CHANGED), "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                fh.seek(max(0, fh.tell() - 65536))
+                text = fh.read(65536).decode("utf-8", "replace")
+        except OSError:
+            return out
+        for line in text.split("\n"):
+            match = BUTTONS_LINE.fullmatch(line)
+            if match and match.group(2) == "undo" and -60 <= now - int(match.group(1)) <= BUTTONS_NEAR:
+                out.setdefault(match.group(4), set()).add(match.group(3))
+        return out
+
     # ---- one look
     def start(self):
         if self.run is None:
@@ -4687,24 +4761,50 @@ class Places:
         lines = []                                             # (the line of the message, its short form)
         # SSH keys: a key that can log in as an account and could not at the last look
         keys, before = {}, {}
+        newkeys = []                                           # (its place in lines, the account, the fingerprint)
+        toolong = []                                           # key files that hold more than is read here
+        own, ours = self.by_buttons(now), []                   # what auto_sec's own buttons put back, and its lines
         for name, (account, ids) in old["keys"].items():
             before.setdefault(account, set()).update(ids)
         for name, account in keyfiles.items():
             if name in old["keys"] and files[name] is old["files"].get(name) and files[name][0] == "f":
                 keys[name] = old["keys"][name]
                 continue
-            data = self.slurp(reals.get(name) or name)
+            data = self.slurp(reals.get(name) or name, KEY_FILE_MOST + 1)
             if data is None:
                 keys[name] = old["keys"].get(name, [account, []])
                 continue
+            cut = len(data) > KEY_FILE_MOST
+            if cut:
+                data = data[:KEY_FILE_MOST].rsplit(b"\n", 1)[0]    # (its last line is only half there)
+            listed = parse_keys(data, KEYS_MOST + 1)
             ids = []
             unsaid = self.first or (quiet and name not in old["keys"])
-            for typ, mark, options, comment in parse_keys(data.decode("utf-8", "replace")):
+            if cut or len(listed) > KEYS_MOST:
+                # The file holds more than is read here: a key further down can log in and would
+                # not be seen. The owner must know that. Said once, also at the first look, and
+                # again only when the file was short in between.
+                ident = "%s %s" % (KEYS_MORE, name)
+                ids.append(ident)
+                if ident not in before.get(account, ()):
+                    before.setdefault(account, set()).add(ident)
+                    toolong.append(("The key file %s of %s holds more than auto_sec reads (%s): a key further down can "
+                                    "log in and is not seen here. Look at this file." % (
+                                        safe(name, 140), account, "its first MB" if cut else "%d keys" % KEYS_MOST),
+                                    "a key file of %s is too long to be read whole" % account))
+            for typ, mark, options, comment in listed[:KEYS_MOST]:
                 # a key with other limits (or none any more) is another key
                 ident = "%s SHA256:%s|%s" % (typ, mark, hashlib.sha256(options.encode()).hexdigest()[:8] if options else "")
                 ids.append(ident)
                 if ident not in before.get(account, ()) and not unsaid:
                     before.setdefault(account, set()).add(ident)
+                    if "SHA256:" + mark in own.get(name, ()) or "SHA256:" + mark in own.get(reals.get(name) or name, ()):
+                        # `auto-sec-act undo` put this key back a moment ago: the owner's own
+                        # doing, told in the note about auto_sec's own changes, not as an alert
+                        ours.append(BUTTONS_MARK + "put a key back (undo): %s can log in again with %s SHA256:%s in %s" % (
+                            account, typ, mark, safe(name, 200)))
+                        continue
+                    newkeys.append((len(lines), account, "SHA256:" + mark))
                     lines.append(("A new SSH key can log in as %s: %s SHA256:%s (comment: %s)%s in %s" % (
                         account, typ, mark, comment or "none", " (with options)" if options else "", safe(name, 200)),
                         "a new SSH key for %s" % account))
@@ -4772,14 +4872,17 @@ class Places:
                 "quiet": [q for q in old["quiet"] if 0 <= now - q[0] < 7 * DAY],
                 "untold": dict(old["untold"], lines=list(old["untold"]["lines"])), "hidden": hidden, "keycmd": keycmd}
         untold = base["untold"]
-        # (the first look writes down what is there; a place it cannot look into is said even then)
-        lines = [(safe(text, 300), short) for text, short in ([] if self.first else lines) + over]
+        # (the first look writes down what is there; a place it cannot look into, and a key file
+        # that is longer than what is read, are said even then. Such a key file stands first: in a
+        # long message it must not be among the lines that are left out.)
+        lines = [(safe(text, 300), short) for text, short in toolong + ([] if self.first else lines) + over]
+        ours = [] if self.first else [safe(text, 300) for text in ours]
         # Not sent at once: what a quiet login did (an auto_sec run, the owner's own trusted key),
         # what an auto_sec run on detection itself does, and the watcher's first 15 minutes on a
         # server (the run that installs it is still at work, and has no marker). Such changes
         # are kept, and told in one note as soon as none of the three holds any more: an
         # intruder must not be able to hide a change behind somebody's quiet login.
-        absorb = bool(lines or untold["count"]) and (
+        absorb = bool(lines or ours or untold["count"]) and (
             0 <= now - base["born"] < self.first_quiet or planned(now) or self.sessions.quiet_lately())
         if lines and absorb:
             self.count["quiet"] += len(lines)
@@ -4796,17 +4899,34 @@ class Places:
                 body.append("... and %d more" % (len(lines) - len(shown)))
             ago = "changed within the last minute" if 0 <= now - old["t"] <= 120 else "changed since " + stamp(old["t"])
             body += ["seen: %s (%s)" % (both_times(now), ago), "If this was not you, look at the server now."]
+            # One new key, and its line is shown: a "Lock this key" button would mean that key.
+            # (With two new keys in one message nobody could tell which one "this" is.)
+            hint = {"act": "lock_key", "user": newkeys[0][1], "fp": newkeys[0][2]} \
+                if len(newkeys) == 1 and len(toolong) + newkeys[0][0] < len(shown) else None
             self.out.put("place", "\n".join(body), "place: " + lines[0][1] + (
-                " (and %d more)" % (len(lines) - 1) if len(lines) > 1 else ""), now)
+                " (and %d more)" % (len(lines) - 1) if len(lines) > 1 else ""), now, hint)
+        if ours:
+            # What auto_sec's own buttons did is never an alert. It is kept like the changes of a
+            # quiet login, and told in the note below (or in the next one).
+            self.count["quiet"] += len(ours)
+            base["quiet"] = (base["quiet"] + [[int(now), text] for text in ours])[-20:]
+            untold["lines"] = (untold["lines"] + ours)[:20]
+            untold["count"] += len(ours)
+            untold["first"] = untold["first"] or int(now)
+            untold["last"] = int(now)
         if untold["count"] and not absorb:
             self.count["told"] += untold["count"]
             shown = fit(untold["lines"], 20)
-            body = ["Watched places changed while auto_sec itself was at work (a run, a quiet login, or the first 15 "
-                    "minutes after the watcher was installed):"] + ["- " + text for text in shown]
+            mine = any(text.startswith(BUTTONS_MARK) for text in untold["lines"])
+            body = ["Watched places changed while auto_sec itself was at work (a run, a quiet login, %sthe first 15 "
+                    "minutes after the watcher was installed%s):" % (("", ", or one of its buttons") if mine else ("or ", ""))]
+            body += ["- " + text for text in shown]
             if untold["count"] > len(shown):
                 body.append("... and %d more" % (untold["count"] - len(shown)))
             body += ["from %s to %s" % (both_times(untold["first"]), both_times(untold["last"])),
-                     "Nothing to do if that was your auto_sec run. If no run was going on then, look at the server now."]
+                     "Nothing to do if that was your auto_sec run%s, look at the server now." % (
+                         ", or your own \"undo\" of a button. If it was neither" if mine
+                         else ". If no run was going on then")]
             self.out.put("info", "\n".join(body), "watched places changed during an auto_sec run or a quiet login: "
                          "%d change(s)" % untold["count"], now)
             base["untold"] = {"lines": [], "count": 0, "first": 0, "last": 0}

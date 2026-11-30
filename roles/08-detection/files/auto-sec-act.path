@@ -1,0 +1,15 @@
+# Written by auto_sec (role 08). auto_sec changes this file only while this line is first.
+#
+# Starts the acting program of auto_sec's buttons when an order waits: the
+# owner pressed a button and confirmed it.
+[Unit]
+Description=auto_sec buttons: start the acting program when an order waits
+OnSuccess=auto-sec-notify@%n.service
+OnFailure=auto-sec-notify@%n.service
+
+[Path]
+DirectoryNotEmpty=/var/spool/auto-sec/orders
+Unit=auto-sec-act.service
+
+[Install]
+WantedBy=paths.target

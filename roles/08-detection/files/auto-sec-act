@@ -1,0 +1,1125 @@
+#!/usr/bin/python3 -I
+# Written by auto_sec (role 08). auto_sec changes this file only while this line is second.
+"""auto-sec-act - auto_sec's buttons: the program that acts.
+
+Installed by role 08 as /usr/local/sbin/auto-sec-act (root, 0700), only
+with detection_buttons: true. Python standard library only. It has no
+network: it talks to nobody outside this server.
+
+Some alerts of auto_sec have buttons. When the owner presses one in
+Telegram and confirms it, three programs work one after the other, each
+with rights of its own:
+  1  The sender (auto-sec-detect send) wrote down, when the alert went
+     out, what the button would do: an action record in
+     /var/lib/auto-sec/detect/actions, made from the server's own facts.
+  2  The listener (auto-sec-detect listen) reads the press from Telegram
+     and writes an order into /var/spool/auto-sec/orders: "this account
+     pressed button <code>". Nothing more is in an order.
+  3  This program takes the order. It reads WHAT TO DO from the sender's
+     record, never from the order, checks every value again, acts, and
+     writes the result into the queue as a notice. The sender sends it.
+So the program that reads data from the internet can only say "button X
+was pressed". It cannot say what X does.
+
+Commands:
+  run          work through the orders that wait (auto-sec-act.service,
+               started by auto-sec-act.path when an order is there)
+  undo CODE    put back what one button did: unlock the key lines, take
+               the block off the address. CODE is the code in the result
+               message (its first 8 characters are enough).
+  list         what was done in the last 30 days, and what can be undone
+
+What a button can do, and nothing else:
+  stop_unit  systemctl stop <unit>. Never a unit on the never-stop list
+             (SSH, systemd's own units, the network, the firewall,
+             auto_sec's own, and more). The unit is not disabled.
+  not_me     ends the login's session (loginctl terminate-session) and
+             the other open sessions that used the same key; locks the
+             key that was used; blocks the address for a while through
+             fail2ban's jail sshd, when that jail is active.
+  lock_key   locks one key of one account.
+Locking a key: its line in the account's key file becomes a comment that
+says so. No line is deleted, and every other byte of the file stays as it
+was. `undo` puts the line back.
+
+Each action happens at most once: before anything is done a file
+<code>.done is made, and an order for a code that has one is dropped.
+An order that waited longer than 10 minutes (this program could not be
+started in time) is not acted on any more: the result says so.
+
+Limits, said plainly: it ends what is still running. It does not undo
+what was already done on the server. It acts after the owner saw the
+message and pressed, not before. Whoever is root on this server can
+change this file or take the buttons out. A wrong press on your own login
+locks your own key: your provider's console is then the way in. A key
+file is found folder by folder, and no link on the way is followed (only
+the path of the home folder itself is taken as the system names it): a
+key file behind such a link is left alone, and the result says so.
+
+Trust: an order comes from the program that talks to the internet, so
+three things are taken from it and nothing else: which button, who
+pressed, when. The record comes from the sender, and every field of it
+is still checked again here. Other programs are started only through
+run_tool(): a list of words that this program put together itself, no
+shell, a clean environment, a time limit, and only from /usr/bin,
+/usr/sbin, /bin and /sbin. No text from Telegram, from an event or from a
+record is ever run. This program never sends a signal to a process
+itself: sessions are ended by loginctl, services by systemctl. (One of
+those tools that does not come back within its time limit is ended by
+Python's own subprocess call: a tool this program started, never
+another process.) It never deletes a file of the owner.
+
+--root DIR is for the tests only (tests/detection): every path is then
+taken under DIR, the tools from DIR/stub, the accounts from DIR/etc/passwd.
+"""
+import base64
+import configparser
+import errno
+import fcntl
+import fnmatch
+import hashlib
+import ipaddress
+import json
+import os
+import pwd
+import re
+import stat
+import subprocess
+import sys
+import time
+
+ROOT = ""
+
+CONF = "/etc/auto-sec/detect.conf"
+QUEUE = "/var/spool/auto-sec/events"
+ORDERS = "/var/spool/auto-sec/orders"              # written by the listener
+RECORDS = "/var/lib/auto-sec/detect/actions"       # written by the sender: what each button does
+LOGINS = "/var/lib/auto-sec/detect/logins.json"    # written by the sender: the last logins
+OWN = "/var/lib/auto-sec/act"                      # this program's own folder
+TOOL_DIRS = ("/usr/bin", "/usr/sbin", "/bin", "/sbin")
+CLEAN_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "LANG": "C"}
+
+ORDERS_RUN = 20            # orders that one run works through
+RUN_TIME = 120             # no new order is begun after this many seconds of one run (the unit ends a run after 300)
+ORDER_TIME = 150           # seconds the tools of one order may take in all
+ORDER_FRESH = 600          # an order that waited longer than this is not acted on any more
+ORDER_MAX = 1024           # bytes of an order
+RECORD_MAX = 8192          # bytes of a record
+KEY_FILE_MAX = 1 << 20     # bytes of a key file that is edited
+KEY_FILES = 8              # key files of one account that are looked at
+SESSIONS_MAX = 200         # login sessions that are looked at
+KEEP = 30 * 86400          # what was done is kept and listed for 30 days
+LOG_MAX = 262144           # bytes of done.log that are read
+PID_MAX = 4194303          # the largest process number a Linux kernel gives out
+RUNNING = ("active", "activating", "reloading", "refreshing")      # what `systemctl is-active` says of a unit that runs
+
+KINDS = ("not_me", "stop_unit", "lock_key")
+CODE = re.compile(r"[0-9a-f]{32}")
+ORDER_NAME = re.compile(r"o\.[0-9A-Za-z-]{4,80}\.ord")
+UNIT = re.compile(r"[A-Za-z0-9:_.@-]{1,200}\.service")
+USER = re.compile(r"[a-z_][a-z0-9_.-]{0,31}\$?")
+PRINT = re.compile(r"SHA256:[A-Za-z0-9+/]{43}")
+SESSION = re.compile(r"c[0-9]{1,11}|[0-9]{1,12}")
+UNIT_GLOB = re.compile(r"[A-Za-z0-9@._:*?-]{1,128}")
+# Units that are never stopped: the way in (SSH, the consoles, a VPN), what
+# the system itself needs, the network, the firewall (stopping it takes
+# its rules away), the disks, auto_sec's own. (The same list is in
+# auto-sec-detect, which gives such a unit no button.) Every unit that is
+# not a .service is never stopped either.
+NEVER_STOP = ("ssh.service", "sshd.service", "ssh@*.service", "sshd@*.service", "dropbear.service", "systemd-*",
+              "dbus*.service", "user@*.service", "getty@*.service", "serial-getty@*.service", "console-getty.service",
+              "container-getty@*.service", "networking.service", "NetworkManager.service", "network-manager.service",
+              "wg-quick@*.service", "tailscaled.service", "openvpn*.service", "cloud-init*.service", "ufw.service",
+              "nftables.service", "netfilter-persistent.service", "firewalld.service", "iptables.service",
+              "ip6tables.service", "fail2ban.service", "auditd.service", "multipathd.service", "iscsid.service",
+              "open-iscsi.service", "lvm2-*", "zfs-*", "auto-sec-*", "auto_sec-*", "init.scope")
+# The key types of OpenSSH that can stand in a key file.
+KEY_TYPES = (b"ssh-ed25519", b"ssh-rsa", b"ecdsa-sha2-nistp256", b"ecdsa-sha2-nistp384", b"ecdsa-sha2-nistp521",
+             b"sk-ssh-ed25519@openssh.com", b"sk-ecdsa-sha2-nistp256@openssh.com", b"ssh-dss")
+LOCKED = "# auto_sec locked this key (%s, button %s): "
+
+DEADLINE = [float("inf")]  # when the tools of the order at hand must be done (monotonic)
+
+
+def P(path):
+    return ROOT + path if ROOT else path
+
+
+def log(text):
+    print("auto-sec-act: " + text, file=sys.stderr, flush=True)
+
+
+def safe(value, limit=120):
+    """A value made fit to show or to write down: printable ASCII only."""
+    text = "".join(c if 32 < ord(c) < 127 or c == " " else "?" for c in str(value))
+    return text.strip()[:limit]
+
+
+def stamp(t):
+    return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(t))
+
+
+def lines_of(n):
+    return "%d line%s" % (n, "" if n == 1 else "s")
+
+
+def read_small(path, most):
+    """The bytes of a small plain file, or None: never a link, a pipe or a device, never more than `most` bytes."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        chunks, left = [], most + 1
+        while left > 0:
+            chunk = os.read(fd, min(65536, left))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            left -= len(chunk)
+        return b"".join(chunks) if left > 0 else None
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def read_tail(path, most):
+    """The last `most` bytes of one of this program's own lists, from the start of a line: b"" when
+    there is no such file."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return b""
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return b""
+        os.lseek(fd, max(0, st.st_size - most), os.SEEK_SET)
+        chunks, left = [], most
+        while left > 0:
+            chunk = os.read(fd, min(65536, left))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            left -= len(chunk)
+        data = b"".join(chunks)
+        return data.split(b"\n", 1)[-1] if st.st_size > most else data
+    except OSError:
+        return b""
+    finally:
+        os.close(fd)
+
+
+def read_json(path, most):
+    """A small JSON file that holds an object, or None."""
+    raw = read_small(path, most)
+    try:
+        data = json.loads(raw.decode("utf-8", "replace")) if raw is not None else None
+    except (ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def write_own(name, text):
+    """A file in this program's own folder: written under another name, then renamed."""
+    path = P(OWN + "/" + name)
+    try:
+        fd = os.open(path + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(path + ".new", path)
+        return True
+    except OSError:
+        return False
+
+
+def keep_lines(name, line, newest):
+    """Add one line to a list in this program's own folder (done.log, changed). Each line begins
+    with its time; lines older than `newest` seconds go, and so do the oldest beyond 2000."""
+    raw = read_tail(P(OWN + "/" + name), LOG_MAX)
+    first = stamp(time.time() - newest)
+    kept = [x for x in raw.decode("utf-8", "replace").split("\n") if x[:23] >= first][-1999:]
+    return write_own(name, "\n".join(kept + [line]) + "\n")
+
+
+def note(code, kind, by, outcome):
+    """One line per order in done.log: the time, the first 8 characters of the code, the kind,
+    who pressed, the outcome."""
+    keep_lines("done.log", "%s  %s  %s  by %s  %s" % (stamp(time.time()), (code or "-")[:8], kind or "-", by or "-",
+                                                     safe(outcome, 300)), KEEP)
+
+
+def note_change(what, fp, path):
+    """Tell the break-in watcher that a key file is about to change, and that this program does
+    it: one line per change in OWN/changed (the time, lock or undo, the key, the path). The
+    watcher does not send a key that `undo` puts back as a new key of an intruder."""
+    if not any(ord(c) < 32 or ord(c) > 126 for c in path):
+        keep_lines("changed", "%s %d %s %s %s" % (stamp(time.time()), time.time(), what, fp, path), 86400)
+
+
+# ================================================================== other programs
+def tool_path(name):
+    """Where one of the system's own tools is. Only the system's folders are looked into, never
+    what PATH says, and a name is a name: it leads into no other folder."""
+    for folder in ((ROOT + "/stub",) if ROOT else TOOL_DIRS):
+        path = folder + "/" + name
+        if re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,40}", name) and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return ""
+
+
+def run_tool(name, args, timeout):
+    """The one place where this program starts another program.
+
+    `name` is one of the system's own tools and `args` a list of words that
+    this program put together itself: fixed words, and values it has
+    checked. No shell, a clean environment, a time limit. Returns (the
+    exit code, what the tool printed); the code is -1 when the tool is not
+    there, could not be started or took too long.
+    """
+    path = tool_path(name)
+    left = DEADLINE[0] - time.monotonic()
+    if not path or left <= 0:
+        return -1, ""
+    try:
+        got = subprocess.run([path] + list(args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, env=CLEAN_ENV, cwd="/", timeout=min(timeout, left), check=False)
+    except (OSError, subprocess.SubprocessError):
+        return -1, ""
+    return got.returncode, got.stdout[:65536].decode("utf-8", "replace")
+
+
+# ======================================================================== settings
+def load_conf():
+    """What this program reads of detect.conf: the settings of the buttons, and the quiet keys.
+    None when the file cannot be read."""
+    cp = configparser.ConfigParser(interpolation=None, strict=False)
+    try:
+        with open(P(CONF), encoding="utf-8") as fh:
+            cp.read_file(fh)
+    except (OSError, configparser.Error, UnicodeError):
+        return None
+
+    def get(key):
+        return cp.get("detect", key, fallback="").strip()
+
+    return {"buttons": get("buttons").lower() == "true",
+            # false: "Not me" blocks no address
+            "block": get("block").lower() != "false",
+            # the owner's own units that are never stopped (names; * and ? are taken)
+            "never_stop": [x for x in get("never_stop").split() if UNIT_GLOB.fullmatch(x)][:64],
+            # keys that are never locked: the owner's list, and the quiet keys
+            "never_lock": set(get("never_lock").split()) | set(get("quiet_ssh_keys").split())}
+
+
+def never_stop(unit, more=()):
+    """Is this a unit that is never stopped?"""
+    return not unit.endswith(".service") or unit.startswith("-") or any(
+        fnmatch.fnmatchcase(unit, pattern) for pattern in NEVER_STOP + tuple(more))
+
+
+def account(user):
+    """(the home folder, the user id) of an account, or None. (With --root: from the lab's own
+    list of accounts.)"""
+    if ROOT:
+        try:
+            with open(ROOT + "/etc/passwd", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    f = line.rstrip("\n").split(":")
+                    if len(f) >= 7 and f[0] == user and re.fullmatch(r"[0-9]{1,10}", f[2]):
+                        return f[5], int(f[2])
+        except OSError:
+            pass
+        return None
+    try:
+        entry = pwd.getpwnam(user)
+    except KeyError:
+        return None
+    return entry.pw_dir, entry.pw_uid
+
+
+# ============================================================== orders and records
+def waiting_orders():
+    """(The names of the orders that wait, oldest first; did something stay that should not be
+    there). An order is a plain file whose name begins with its time. Anything else in the
+    folder that is not hidden (a link, a pipe, a folder, a file with another name) is no
+    order: it is removed, so that it cannot start this program again and again."""
+    names, stuck = [], False
+    try:
+        with os.scandir(P(ORDERS)) as listing:
+            entries = [entry.name for n, entry in enumerate(listing) if n < 1000]
+    except OSError:
+        return [], False
+    for name in sorted(entries):
+        path = P(ORDERS + "/" + name)
+        try:
+            st = os.lstat(path)
+            if ORDER_NAME.fullmatch(name) and stat.S_ISREG(st.st_mode):
+                names.append(name)
+            elif name.startswith("."):
+                if time.time() - st.st_mtime > 3600:   # a half-written order that was never renamed
+                    os.unlink(path)
+            elif stat.S_ISDIR(st.st_mode):
+                os.rmdir(path)
+            else:
+                os.unlink(path)
+        except OSError:
+            stuck = stuck or not name.startswith(".")
+    return names, stuck
+
+
+def read_order(path):
+    """An order, read with the strictness of an event file and more: a small plain file, v=1
+    first, end=1 last, and exactly the fields code, by, name and ts, each once. None for
+    anything else."""
+    data = read_small(path, ORDER_MAX)
+    if data is None or not data.startswith(b"v=1\0") or not data.endswith(b"\0end=1\0"):
+        return None
+    fields = {}
+    for part in data[:-1].split(b"\0")[1:-1]:
+        key, eq, value = part.partition(b"=")
+        key = key.decode("ascii", "replace")
+        if not eq or key not in ("code", "by", "name", "ts") or key in fields:
+            return None
+        fields[key] = value.decode("ascii", "replace")
+    if len(fields) != 4 or not CODE.fullmatch(fields["code"]) or not re.fullmatch(r"[1-9][0-9]{0,18}", fields["by"]) \
+            or not re.fullmatch(r"[0-9]{1,12}", fields["ts"]):
+        return None
+    return {"code": fields["code"], "by": fields["by"], "name": safe(fields["name"], 40), "ts": int(fields["ts"])}
+
+
+def load_record(code, now):
+    """The sender's record of a button, with every field checked again. Returns (the record, "")
+    or (None, why not): "no record", "damaged" or "expired"."""
+    rec = read_json(P(RECORDS + "/" + code + ".json"), RECORD_MAX)
+    if rec is None:
+        return None, "damaged" if os.path.lexists(P(RECORDS + "/" + code + ".json")) else "no record"
+
+    def text(key, most, pattern=None):
+        value = rec.get(key)
+        if not isinstance(value, str) or len(value) > most or value != safe(value, most):
+            return None
+        return value if pattern is None or value == "" or pattern.fullmatch(value) else None
+
+    def number(key, low, high):
+        value = rec.get(key)
+        return value if isinstance(value, int) and not isinstance(value, bool) and low <= value <= high else None
+
+    out = {"code": code, "kind": rec.get("kind"), "t": number("t", 1, 1 << 40), "expires": number("expires", 1, 1 << 40),
+           "label": text("label", 80), "about": text("about", 200), "user": text("user", 64, USER),
+           "ses": text("ses", 12, SESSION), "rhost": text("rhost", 255), "method": text("method", 40),
+           "fp": text("fp", 110, PRINT), "unit": text("unit", 210, UNIT), "pid": number("pid", 0, PID_MAX)}
+    if rec.get("v") != 1 or rec.get("code") != code or out["kind"] not in KINDS or None in out.values() or out["pid"] == 1:
+        return None, "damaged"
+    # what each kind cannot do without
+    need = {"stop_unit": bool(out["unit"]) and not out["unit"].startswith("-"),
+            "lock_key": bool(out["user"] and out["fp"]),
+            "not_me": bool(out["user"] and (out["pid"] or out["ses"]))}[out["kind"]]
+    if not need:
+        return None, "damaged"
+    if now >= out["expires"]:
+        return None, "expired"
+    return out, ""
+
+
+def recent_logins():
+    """The last logins, as the sender wrote them down (logins.json): one for each process id, the
+    newest. Every value is checked for its type."""
+    data = read_json(P(LOGINS), LOG_MAX) or {}
+    out = {}
+    for x in data.get("logins") if isinstance(data.get("logins"), list) else []:
+        if not isinstance(x, dict):
+            continue
+        pid, t = x.get("pid"), x.get("t")
+        if isinstance(pid, int) and not isinstance(pid, bool) and 1 < pid <= PID_MAX and isinstance(t, int) \
+                and not isinstance(t, bool) and t > 0 and all(isinstance(x.get(k), str) for k in ("user", "rhost", "method", "fp")):
+            if pid not in out or out[pid]["t"] <= t:
+                out[pid] = {"pid": pid, "t": t, "user": x["user"], "rhost": x["rhost"], "method": x["method"],
+                            "fp": x["fp"], "quiet": x.get("quiet") is True}
+    return list(out.values())
+
+
+def claim(code, text):
+    """Make <code>.done, before anything is done. True: this run has the button. False: it was
+    used before. None: the file cannot be written, and nothing is done."""
+    try:
+        fd = os.open(P(OWN + "/" + code + ".done"), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except FileExistsError:
+        return False
+    except OSError:
+        return None
+    with os.fdopen(fd, "w", encoding="ascii") as fh:
+        fh.write(text)
+    return True
+
+
+def save_undo(undo):
+    return write_own(undo["code"] + ".undo.json", json.dumps(undo))
+
+
+# ======================================================================== sessions
+def sessions():
+    """The login sessions that logind knows: [{"id", "name", "leader", "rhost"}], or None when
+    logind does not answer."""
+    code, out = run_tool("loginctl", ["list-sessions", "--no-legend"], 15)
+    if code != 0:
+        return None
+    found = []
+    for line in out.split("\n")[:SESSIONS_MAX]:
+        ident = line.split()[0] if line.split() else ""
+        if not SESSION.fullmatch(ident):
+            continue
+        code, shown = run_tool("loginctl", ["show-session", ident, "-p", "Id", "-p", "Name", "-p", "Leader", "-p", "RemoteHost",
+                                            "-p", "State"], 15)
+        f = dict(x.split("=", 1) for x in shown.split("\n") if "=" in x)
+        if code == 0 and f.get("Id") == ident:
+            leader = f.get("Leader", "")
+            found.append({"id": ident, "name": f.get("Name", ""), "rhost": f.get("RemoteHost", ""),
+                          "leader": int(leader) if re.fullmatch(r"[0-9]{1,7}", leader) else 0})
+    return found
+
+
+def started_after(pid, t):
+    """Did this process start later than the login at time t (with a minute to spare)? Then it is
+    not the login's process: another one got the same number since. False when nobody can say."""
+    try:
+        with open(P("/proc/%d/stat" % pid), encoding="ascii", errors="replace") as fh:
+            ticks = int(fh.read(4096).rsplit(")", 1)[1].split()[19])
+        with open(P("/proc/stat"), encoding="ascii", errors="replace") as fh:
+            boot = [int(line.split()[1]) for line in fh.read(1 << 20).split("\n") if line.startswith("btime ")][0]
+        return boot + ticks / os.sysconf("SC_CLK_TCK") > t + 60
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def same_login(s, user, pid, ses, t):
+    """Is this session the login that a record (or the list of the last logins) means? The same
+    account, and the session's number or the process that opened it, or both."""
+    if s["name"] != user or (ses and s["id"] != ses) or (pid and s["leader"] != pid) or not (ses or pid):
+        return False
+    return not (s["leader"] and started_after(s["leader"], t))
+
+
+def end_session(s, said, what):
+    ident = s["id"]
+    code, _out = run_tool("loginctl", ["terminate-session", ident], 30)
+    said.append("%s was ended (session %s)." % (what, ident) if code == 0 else
+                "loginctl could not end session %s (%s)." % (ident, what[0].lower() + what[1:]))
+    return code == 0
+
+
+# ======================================================================= key files
+def after_options(text):
+    """The rest of a key line behind its options: from the first blank outside "...", the way the
+    SSH server reads it."""
+    i, quoted = 0, False
+    while i < len(text) and (quoted or text[i:i + 1] not in (b" ", b"\t")):
+        if text[i:i + 2] == b'\\"':
+            i += 1
+        elif text[i:i + 1] == b'"':
+            quoted = not quoted
+        i += 1
+    return text[i:]
+
+
+def keys_on(line):
+    """The keys one line of a key file can stand for: [(fingerprint, is it a whole key line)].
+
+    The SSH server looks for a key in two places of a line: at its start,
+    and behind the options. Both are read here, in its way: the line ends
+    at a NUL byte, words are parted by blanks and tabs only, and other
+    white space inside the key is skipped. The fingerprint is SHA256: and
+    the base64 of the SHA-256 of the key's bytes, without the "=". A whole
+    key line has a key type that OpenSSH knows in front of a key of that
+    very type.
+    """
+    text = line.split(b"\0", 1)[0].lstrip(b" \t")
+    out = []
+    if not text.strip(b" \t\r\v\f") or text.startswith(b"#"):
+        return out
+    for rest in (text, after_options(text).lstrip(b" \t")):
+        words = re.split(rb"[ \t]+", rest, maxsplit=2)
+        if len(words) < 2:
+            continue
+        word = re.sub(rb"[\r\v\f]", b"", words[1])
+        try:
+            blob = base64.b64decode(word + b"=" * (-len(word) % 4), validate=True)
+        except ValueError:
+            continue
+        if blob:
+            whole = words[0] in KEY_TYPES and blob[:4] == len(words[0]).to_bytes(4, "big") and blob[4:4 + len(words[0])] == words[0]
+            out.append(("SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii").rstrip("="), whole))
+    return out
+
+
+def lock_in(data, fp, mark):
+    """Lock every line of a key file that holds this key. Returns (the new bytes, [(the locked
+    line, the line as it was)], how many whole key lines are left). The lines are parted at the
+    line feed only, and every byte that is not on a locked line stays as it was."""
+    out, changed, left = [], [], 0
+    for line in data.split(b"\n"):
+        found = keys_on(line)
+        if fp in [mine for mine, _whole in found]:
+            changed.append((mark + line, line))
+            out.append(mark + line)
+        else:
+            out.append(line)
+            left += 1 if any(whole for _mine, whole in found) else 0
+    return b"\n".join(out), changed, left
+
+
+def unlock_in(data, pairs):
+    """Put locked lines back: only a line that is still, byte for byte, the locked form that was
+    written. Returns (the new bytes, how many lines were put back)."""
+    back, out, n = dict(pairs), [], 0
+    for line in data.split(b"\n"):
+        if line in back:
+            out.append(back[line])
+            n += 1
+        else:
+            out.append(line)
+    return b"\n".join(out), n
+
+
+def key_files(user, home, uid):
+    """The key files the SSH server reads for this account: what its own settings say
+    (sshd -T, AuthorizedKeysFile), else the two usual ones."""
+    code, out = run_tool("sshd", ["-T", "-C", "user=%s,host=localhost,addr=127.0.0.1" % user], 15)
+    patterns = [".ssh/authorized_keys", ".ssh/authorized_keys2"]
+    for line in out.split("\n") if code == 0 else []:
+        words = line.split()
+        if words and words[0].lower() == "authorizedkeysfile":
+            patterns = [w for w in words[1:] if w.lower() != "none"]
+    files = []
+    for pattern in patterns[:KEY_FILES]:
+        path, i = "", 0
+        while i < len(pattern):                    # %h: the home, %u: the account, %U: its number, %%: a percent sign
+            word = pattern[i]
+            if word == "%":
+                i += 1
+                word = {"%": "%", "h": home, "u": user, "U": "%d" % uid}.get(pattern[i:i + 1], "\0")
+            path += word
+            i += 1
+        if not path.startswith("/"):
+            path = home.rstrip("/") + "/" + path
+        path = os.path.normpath(path)
+        if "\0" not in path and len(path) < 1000 and path not in files:
+            files.append(path)
+    return files
+
+
+def open_folder(path, home):
+    """Open the folder a key file is in. Returns (a descriptor of the folder, the file's name
+    there, "") or (None, "", why it is left alone); why is "" when there is no such folder.
+
+    An account shapes its own home: a link there can lead anywhere. So the
+    way goes down folder by folder, and no link is followed. Only the path
+    of the home folder itself is taken as the system names it.
+    """
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    home = home.rstrip("/")
+    if home and path.startswith(home + "/"):
+        start, parts = os.path.realpath(P(home)), path[len(home):].strip("/").split("/")
+    else:
+        start, parts = P("/"), path.strip("/").split("/")
+    try:
+        fd = os.open(start, flags)
+        for part in parts[:-1]:
+            try:
+                below = os.open(part, flags, dir_fd=fd)
+            finally:
+                os.close(fd)
+            fd = below
+    except OSError as exc:
+        return None, "", "" if exc.errno == errno.ENOENT else "a folder on the way to it is a link, or cannot be opened"
+    return fd, parts[-1], ""
+
+
+def read_key_file(fd, name, uid):
+    """One key file in its folder. Returns (its name there, its bytes, its stat, "") or (None,
+    None, None, why it is left alone); why is "" when there is no such file.
+
+    Only a plain file of at most 1 MiB that belongs to the account or to
+    root. A link is followed once, and only to a name in the same folder.
+    """
+    try:
+        st = os.lstat(name, dir_fd=fd)
+        if stat.S_ISLNK(st.st_mode):
+            name = os.readlink(name, dir_fd=fd)
+            if "/" in name or name in ("", ".", ".."):
+                return None, None, None, "it is a link that leads out of its folder"
+            st = os.lstat(name, dir_fd=fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, None, None, "it is not a plain file"
+        if st.st_uid not in (uid, 0):
+            return None, None, None, "it belongs to another account"
+        if st.st_size > KEY_FILE_MAX:
+            return None, None, None, "it is larger than 1 MiB"
+        ffd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd)
+    except FileNotFoundError:
+        return None, None, None, ""
+    except OSError:
+        return None, None, None, "it cannot be read"
+    try:
+        now = os.fstat(ffd)                        # (what was opened, not what was there a moment ago)
+        chunks, left = [], KEY_FILE_MAX + 1
+        while left > 0:
+            chunk = os.read(ffd, min(65536, left))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            left -= len(chunk)
+    except OSError:
+        return None, None, None, "it cannot be read"
+    finally:
+        os.close(ffd)
+    if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino) or left <= 0:
+        return None, None, None, "it changed while auto_sec looked at it"
+    return name, b"".join(chunks), st, ""
+
+
+def write_key_file(fd, name, data, st):
+    """Put new bytes in the place of a key file: written next to it under another name, with the
+    same owner and mode, synced, and renamed over it. True when that worked."""
+    tmp = ".auto-sec-act.%s.tmp" % os.urandom(8).hex()
+    try:
+        tfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=fd)
+    except OSError:
+        return False
+    try:
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(tfd, view):]
+            os.fchown(tfd, st.st_uid, st.st_gid)
+            os.fchmod(tfd, stat.S_IMODE(st.st_mode) & 0o777)   # (the read, write and run bits: no set-user-id bit is handed on)
+            os.fsync(tfd)
+        finally:
+            os.close(tfd)
+        now = os.lstat(name, dir_fd=fd)            # the file must still be the one that was read
+        if (now.st_dev, now.st_ino, now.st_size, now.st_mtime_ns) != (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns):
+            raise OSError(errno.EBUSY, "the key file changed")
+        os.rename(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+        os.fsync(fd)
+        return True
+    except OSError:
+        try:
+            os.unlink(tmp, dir_fd=fd)
+        except OSError:
+            pass
+        return False
+
+
+def lock_key(user, fp, code, undo, said):
+    """Lock one key of one account, in every key file the SSH server reads for it."""
+    who = account(user)
+    if who is None:
+        said.append("The account %s does not exist on this server. No key was locked." % user)
+        return
+    home, uid = who
+    mark = (LOCKED % (stamp(time.time()), code[:8])).encode("ascii")
+    locked = left = 0
+    for path in key_files(user, home, uid):
+        fd, name, why = open_folder(path, home)
+        if fd is None:
+            if why:
+                said.append("%s was left alone: %s." % (safe(path, 200), why))
+            continue
+        try:
+            name, data, st, why = read_key_file(fd, name, uid)
+            if name is None:
+                if why:
+                    said.append("%s was left alone: %s." % (safe(path, 200), why))
+                continue
+            new, changed, more = lock_in(data, fp, mark)
+            left += more
+            if not changed:
+                continue
+            # What will change is written down first (for `undo`, and for the break-in watcher).
+            undo["keys"].append({"user": user, "fp": fp, "path": path, "lines": [
+                [base64.b64encode(a).decode("ascii"), base64.b64encode(b).decode("ascii")] for a, b in changed]})
+            save_undo(undo)
+            note_change("lock", fp, path)
+            if write_key_file(fd, name, new, st):
+                locked += len(changed)
+                said.append("The key was locked: %s in %s." % (lines_of(len(changed)), safe(path, 200)))
+            else:
+                left += len(changed)
+                undo["keys"].pop()                 # nothing changed there: nothing to put back
+                save_undo(undo)
+                said.append("%s could not be written: the key was NOT locked there." % safe(path, 200))
+        finally:
+            os.close(fd)
+    if not locked:
+        said.append("The key was not found in %s's key files. It was NOT locked." % user)
+    elif not left:
+        said.append("No key that can log in as %s is left in its key files: if this locked you out, your provider's "
+                    "console is the way in." % user)
+
+
+# ========================================================================= actions
+def state_of(unit):
+    """What `systemctl is-active` says about a unit: one word, or "" when systemd does not answer."""
+    out = run_tool("systemctl", ["is-active", "--", unit], 15)[1].strip()
+    return out if re.fullmatch(r"[a-z-]{1,20}", out) else ""
+
+
+def stop_unit(rec, conf, undo, said):
+    unit = rec["unit"]
+    if never_stop(unit, conf["never_stop"]):
+        said.append("auto_sec never stops %s (it is on the never-stop list). Nothing was done." % unit)
+        return
+    state = state_of(unit)
+    if not state:
+        said.append("systemd did not answer about %s (systemctl). Nothing was done." % unit)
+        return
+    if state not in RUNNING:
+        said.append("%s is not running (systemd says: %s). Nothing was done." % (unit, state))
+        return
+    code, _out = run_tool("systemctl", ["stop", "--", unit], 120)
+    state = state_of(unit) or "not known"
+    if code == 0:
+        undo["unit"] = unit
+        said.append("%s was stopped. It is now: %s." % (unit, state))
+        said.append("It is not disabled. To start it again: systemctl start %s" % unit)
+    else:
+        said.append("systemctl stop %s did not end well. It is now: %s. Look at the server." % (unit, state))
+
+
+def not_me(rec, conf, undo, said):
+    logins = recent_logins()
+    found = sessions()
+    # 1. the login's session, and the other open sessions that used the same key
+    mine, more = [], []
+    for s in found or []:
+        if same_login(s, rec["user"], rec["pid"], rec["ses"], rec["t"]):
+            mine.append(s)
+        elif rec["method"] == "publickey" and rec["fp"] and any(
+                x["fp"] == rec["fp"] and x["user"] == rec["user"] and same_login(s, x["user"], x["pid"], "", x["t"])
+                for x in logins):
+            more.append(s)
+    # (asked before anything is ended: is a quiet login open from the same address?)
+    try:
+        ip = ipaddress.ip_address(rec["rhost"]) if "%" not in rec["rhost"] else None
+    except ValueError:
+        ip = None
+    address = str(ip) if ip is not None else ""
+    quiet = [x for x in logins if x["quiet"] and x["rhost"] == rec["rhost"] and (
+        found is None or any(same_login(s, x["user"], x["pid"], "", x["t"]) for s in found))]
+    if found is None:
+        said.append("logind did not answer (loginctl): the login was NOT ended.")
+    elif not mine:
+        said.append("The login had ended already.")
+    for s in mine:
+        end_session(s, said, "The login")
+    for s in more:
+        end_session(s, said, "Another open login with the same key")
+    # 2. the key that was used
+    if rec["method"] == "publickey":
+        if not rec["fp"]:
+            said.append("The key's fingerprint is not known: the key was NOT locked.")
+        elif rec["fp"] in conf["never_lock"]:
+            said.append("The key is one of your quiet keys, or on your list of keys that are never locked: it was NOT locked.")
+        else:
+            lock_key(rec["user"], rec["fp"], rec["code"], undo, said)
+    elif rec["method"] == "password":
+        said.append("The login was made with a password, not with a key: no key was locked. Change that account's "
+                    "password.")
+    elif rec["method"] != "console":
+        said.append("How the login was made is not known: no key was locked.")
+    # 3. the address
+    if not conf["block"] or rec["method"] == "console" or not rec["rhost"]:
+        return
+    if ip is None:
+        said.append("The address is not known as a number (%s): it was not blocked." % safe(rec["rhost"], 60))
+    elif ip.is_loopback or ip.is_unspecified:
+        said.append("The login came from this server itself (%s): no address was blocked." % address)
+    elif quiet:
+        said.append("A quiet login from %s is open or was seen lately: the address was NOT blocked, it may be your own."
+                    % address)
+    elif run_tool("fail2ban-client", ["status", "sshd"], 15)[0] != 0:
+        said.append("The address %s was NOT blocked: fail2ban's jail sshd is not active." % address)
+    elif run_tool("fail2ban-client", ["set", "sshd", "banip", address], 30)[0] == 0:
+        undo["ban"] = address
+        said.append("The address %s is blocked for a while (fail2ban, jail sshd)." % address)
+    else:
+        said.append("fail2ban did not take the block of %s." % address)
+
+
+# ========================================================================== result
+def write_notice(text, short, t):
+    """The result, for the sender: a small notice file in the queue, in the form of the break-in
+    watcher's notices, with the tag "act". The sender adds the first line with the server's name
+    and sends it as a message of its own."""
+    ident = "%013d-%s" % (int(time.time() * 1000), os.urandom(6).hex())
+    tmp = P(QUEUE + "/.tmp." + ident)
+    rows = ["".join(c if 32 <= ord(c) < 127 else "?" for c in row).rstrip() for row in str(text).split("\n")]
+    fields = (("src", "notice"), ("kind", "breakin"), ("tag", "act"), ("ts", "%d" % t), ("short", safe(short, 160)),
+              ("text", "\n".join(rows[:58])[:3000].strip()))
+    blob = b"v=1\0" + b"".join(("%s=%s" % pair).encode("ascii", "replace") + b"\0" for pair in fields) + b"end=1\0"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(blob)
+        os.replace(tmp, P(QUEUE + "/n.%s.ev" % ident))
+        return True
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False
+
+
+def tell(order, head, said, now, last=""):
+    """The result of one order, as a message: its first line, who pressed and when, what was
+    done, and how to put it back. It goes into the queue; the sender sends it."""
+    who = "%s (Telegram account %s)" % (order["name"] or "an account without a readable name", order["by"])
+    text = [head, "Pressed by %s at %s." % (who, stamp(order["ts"]))] + ["- " + line for line in said] + ([last] if last else [])
+    short = "%s button: %s" % (time.strftime("%H:%M UTC", time.gmtime(now)), head)
+    if not write_notice("\n".join(text), short, now):
+        log("the result could not be written into %s" % QUEUE)
+        return False
+    return True
+
+
+def handle(name, conf):
+    """One order, from its file to its result. Returns False when its result could not be told."""
+    now = int(time.time())
+    path = P(ORDERS + "/" + name)
+    order = read_order(path)
+    try:
+        os.unlink(path)
+    except OSError:
+        return False                               # it would come back: nothing is done with it
+    if order is None:
+        note("", "", "", "dropped: not a readable order")
+        return True
+    code, by = order["code"], order["by"]
+    if conf is None or not conf["buttons"]:
+        note(code, "", by, "dropped: buttons are off on this server")
+        return True
+    rec, why = load_record(code, now)
+    if rec is None and why == "no record":
+        note(code, "", by, "dropped: no record of this button")
+        return True
+    if rec is None:
+        note(code, "", by, "nothing done: the record of this button is %s" % why)
+        return tell(order, "A button was pressed, but %s. Nothing was done." % (
+            "it is older than 24 hours" if why == "expired" else "its record on this server is damaged"), [], now)
+    head = '"%s" was pressed for %s.' % (rec["label"], rec["about"])
+    mine = claim(code, "%s %s by %s\n" % (stamp(now), rec["kind"], by))
+    if mine is False:
+        note(code, rec["kind"], by, "dropped: this button was used before")
+        return True
+    if mine is None:
+        note(code, rec["kind"], by, "nothing done: %s cannot be written" % OWN)
+        return tell(order, head, ["auto_sec could not write into its own folder %s. Nothing was done." % OWN], now)
+    if not -300 <= now - order["ts"] <= ORDER_FRESH:
+        note(code, rec["kind"], by, "nothing done: the order waited too long")
+        return tell(order, head, ["auto_sec could only look at this press now, long after it was made. Nothing was "
+                                  "done. If it is still needed, do it by hand on the server."], now)
+    undo = {"v": 1, "code": code, "t": now, "kind": rec["kind"], "label": rec["label"], "about": rec["about"], "by": by,
+            "keys": [], "ban": "", "unit": "", "undone": 0}
+    said = []
+    try:
+        if rec["kind"] == "stop_unit":
+            stop_unit(rec, conf, undo, said)
+        elif rec["kind"] == "lock_key":
+            if rec["fp"] in conf["never_lock"]:
+                said.append("The key is one of your quiet keys, or on your list of keys that are never locked: it was NOT locked.")
+            else:
+                lock_key(rec["user"], rec["fp"], code, undo, said)
+        else:
+            not_me(rec, conf, undo, said)
+    except Exception as exc:  # noqa: BLE001 - the owner must hear of an action that broke off
+        said.append("Something went wrong here (%s). What stands above was done. Look at the server." % type(exc).__name__)
+    save_undo(undo)
+    what = " and ".join(word for word, changed in (("the key", undo["keys"]), ("the address", undo["ban"])) if changed)
+    back = "To put %s back: auto-sec-act undo %s (as root on the server)" % (what, code[:8]) if what else ""
+    note(code, rec["kind"], by, " ".join(said))
+    return tell(order, head, said, now, back)
+
+
+# ======================================================================== commands
+def take_lock():
+    """One auto-sec-act at a time: two that change the same key file at once could undo each
+    other's work. (The lock goes when the program ends.)"""
+    try:
+        fd = os.open(P(OWN + "/lock"), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fd
+    except OSError:
+        return None
+
+
+def cmd_run():
+    lock = take_lock()
+    conf = load_conf()
+    began = time.monotonic()
+    names, stuck = waiting_orders()
+    untold = 0
+    for name in names[:ORDERS_RUN]:
+        if time.monotonic() - began > RUN_TIME:
+            break                                  # the rest waits for the next run: the path unit starts it
+        DEADLINE[0] = time.monotonic() + ORDER_TIME
+        try:
+            if not handle(name, conf):
+                untold += 1
+        except Exception as exc:  # noqa: BLE001 - one odd order must not keep the others waiting
+            untold += 1
+            log("an order could not be handled (%s)" % type(exc).__name__)
+    # what is older than 30 days goes: the marks of used buttons and what could be undone
+    try:
+        for name in os.listdir(P(OWN)):
+            if CODE.fullmatch(name[:32]) and name[32:] in (".done", ".undo.json") \
+                    and time.time() - os.lstat(P(OWN + "/" + name)).st_mtime > KEEP:
+                os.unlink(P(OWN + "/" + name))
+    except OSError:
+        pass
+    if lock is not None:
+        os.close(lock)
+    return 1 if untold or stuck else 0
+
+
+def undo_files():
+    """The codes that have a file of what could be undone, the newest first."""
+    try:
+        names = [n[:32] for n in os.listdir(P(OWN)) if n.endswith(".undo.json") and len(n) == 42 and CODE.fullmatch(n[:32])]
+    except OSError:
+        return []
+    found = []
+    for code in names:
+        t = (read_json(P(OWN + "/" + code + ".undo.json"), LOG_MAX) or {}).get("t")
+        found.append((t if isinstance(t, int) else 0, code))
+    return [code for _t, code in sorted(found, reverse=True)]
+
+
+def cmd_undo(word):
+    """Put back what one button did. Prints what it did, in plain words."""
+    if not re.fullmatch(r"[0-9a-f]{8,32}", word):
+        print("usage: auto-sec-act undo CODE   (the code from the result message: 8 to 32 of 0-9 and a-f)")
+        return 2
+    lock = take_lock()
+    codes = [c for c in undo_files() if c.startswith(word)]
+    if len(codes) != 1:
+        print("No button with this code is on this server." if not codes else
+              "More than one button begins with this code. Give more of its characters (auto-sec-act list shows them).")
+        return 1
+    undo = read_json(P(OWN + "/" + codes[0] + ".undo.json"), LOG_MAX) or {}
+    if undo.get("undone"):
+        print("This was put back before. Nothing was done.")
+        return 0
+    DEADLINE[0] = time.monotonic() + ORDER_TIME
+    did, open_yet = [], False                      # open_yet: something could not be put back, and may work later
+    for entry in undo.get("keys") if isinstance(undo.get("keys"), list) else []:
+        user, fp, path = (entry.get(k) if isinstance(entry, dict) else None for k in ("user", "fp", "path"))
+        pairs = entry.get("lines") if isinstance(entry, dict) else None
+        if not (isinstance(user, str) and USER.fullmatch(user) and isinstance(fp, str) and PRINT.fullmatch(fp)
+                and isinstance(path, str) and isinstance(pairs, list)):
+            continue
+        try:
+            pairs = [(base64.b64decode(a, validate=True), base64.b64decode(b, validate=True)) for a, b in pairs]
+        except (ValueError, TypeError):
+            continue
+        who = account(user)
+        fd, name, why = open_folder(path, who[0]) if who else (None, "", "the account is gone")
+        if fd is None:
+            print("%s: nothing was put back (%s)." % (safe(path, 200), why or "the file is gone"))
+            continue
+        try:
+            name, data, st, why = read_key_file(fd, name, who[1])
+            if name is None:
+                print("%s: nothing was put back (%s)." % (safe(path, 200), why or "the file is gone"))
+                continue
+            new, n = unlock_in(data, pairs)
+            if n:
+                note_change("undo", fp, path)
+                if not write_key_file(fd, name, new, st):
+                    print("%s could not be written: nothing was put back there." % safe(path, 200))
+                    open_yet = True
+                    continue
+                print("%s of %s put back in %s: the key can log in again." % (lines_of(n), user, safe(path, 200)))
+                did.append("%s put back in %s" % (lines_of(n), safe(path, 200)))
+            if n < len(pairs):
+                print("%s in %s: %s no longer the locked form that auto_sec wrote (changed by hand, or gone). Left as %s."
+                      % (lines_of(len(pairs) - n), safe(path, 200), "is" if len(pairs) - n == 1 else "are",
+                         "it is" if len(pairs) - n == 1 else "they are"))
+        finally:
+            os.close(fd)
+    try:
+        address = str(ipaddress.ip_address(undo.get("ban"))) if isinstance(undo.get("ban"), str) and undo.get("ban") else ""
+    except ValueError:
+        address = ""
+    if address:
+        if run_tool("fail2ban-client", ["set", "sshd", "unbanip", address], 30)[0] == 0:
+            print("The block of %s was taken off (fail2ban, jail sshd)." % address)
+            did.append("the block of %s taken off" % address)
+        else:
+            print("fail2ban did not take the block of %s off. To do it by hand: fail2ban-client set sshd unbanip %s"
+                  % (address, address))
+            open_yet = True
+    unit = undo.get("unit") if isinstance(undo.get("unit"), str) and UNIT.fullmatch(undo.get("unit") or "") else ""
+    if unit:
+        print("auto_sec starts no service. To start it again: systemctl start %s" % unit)
+    if not did and not unit and not open_yet:
+        print("There was nothing to put back.")
+    if not open_yet:                               # (what could not be put back now can be tried again)
+        undo["undone"] = int(time.time())
+        save_undo(dict(undo, code=codes[0]))
+    note(codes[0], "undo", "root on the server", "; ".join(did) or "nothing was put back")
+    if lock is not None:
+        os.close(lock)
+    return 1 if open_yet else 0
+
+
+def cmd_list():
+    """What was done in the last 30 days, and what can be undone."""
+    raw = read_tail(P(OWN + "/done.log"), LOG_MAX)
+    first = stamp(time.time() - KEEP)
+    rows = [safe(x, 400) for x in raw.decode("utf-8", "replace").split("\n") if x[:23] >= first]
+    print("What auto_sec's buttons did in the last 30 days (%d):" % len(rows))
+    for row in rows:
+        print("  " + row)
+    print("What can be put back (auto-sec-act undo CODE):")
+    n = 0
+    for code in undo_files():
+        undo = read_json(P(OWN + "/" + code + ".undo.json"), LOG_MAX) or {}
+        keys = [e for e in undo.get("keys", []) if isinstance(e, dict) and isinstance(e.get("lines"), list)] \
+            if isinstance(undo.get("keys"), list) else []
+        what = ["%s in %s" % (lines_of(len(e["lines"])), safe(e.get("path", "?"), 200)) for e in keys]
+        if isinstance(undo.get("ban"), str) and undo["ban"]:
+            what.append("the block of %s" % safe(undo["ban"], 50))
+        if what and not undo.get("undone"):
+            n += 1
+            print("  %s  %s  %s" % (code[:8], stamp(undo["t"]) if isinstance(undo.get("t"), int) else "?", "; ".join(what)))
+    if not n:
+        print("  nothing")
+    return 0
+
+
+def main(argv):
+    global ROOT
+    args = list(argv)
+    if len(args) >= 2 and args[0] == "--root":
+        ROOT = args[1].rstrip("/")
+        args = args[2:]
+    cmd = args[0] if args else ""
+    if cmd in ("", "-h", "--help", "help"):
+        print(__doc__)
+        return 0 if cmd else 2
+    if cmd == "run" and len(args) == 1:
+        return cmd_run()
+    if cmd == "undo" and len(args) == 2:
+        return cmd_undo(args[1])
+    if cmd == "list" and len(args) == 1:
+        return cmd_list()
+    log("unknown command (run, undo CODE, list)")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

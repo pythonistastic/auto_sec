@@ -23,6 +23,13 @@
 #   c  the rule that hides passwords in the commands a message shows
 #      (test_show.py): 122 commands that hold a secret, 38 of an intruder,
 #      the limits list, and a fuzz with a fixed seed
+#   t  the buttons (test_buttons.py, 0.9), with stand-ins for every tool
+#      that acts: the sender's record and row for each button (and with
+#      buttons off the messages of 0.8.1, byte for byte); the listener with
+#      a list in memory and with the fake Telegram (who may press, the two
+#      taps, the order, 409/401/429/500, a stop in the middle of a wait);
+#      the acting program auto-sec-act (each button, every refusal, key
+#      files of every shape, undo); and the split between the three
 #   a  role 08's task files with each --ansible (test_role.py, lab.yml):
 #      variable checks, preflight, refusals, plan lines and plan id, an
 #      install into a lab tree (journal reader only), changes, removal;
@@ -31,7 +38,7 @@
 #      root), their removal alone and with everything
 #
 # Usage: tests/detection/semantics/run.sh [--cache DIR]... [--ansible PLAYBOOK]...
-#                                         [--only "h p u b c a"] [--keep]
+#                                         [--only "h p u b c t a"] [--keep]
 #   --cache DIR          where the .debs are kept (searched 3 levels deep; a
 #                        missing file is downloaded into the FIRST one).
 #                        Default: ~/.cache/auto-sec-detection-semantics
@@ -49,7 +56,7 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
 CACHES=()
 ANSIBLES=()
-ONLY="h p u b c a"
+ONLY="h p u b c t a"
 KEEP=0
 
 die() { echo "ERROR: $*" >&2; exit 2; }
@@ -67,7 +74,7 @@ done
 [ ${#CACHES[@]} -gt 0 ] || CACHES=("${XDG_CACHE_HOME:-$HOME/.cache}/auto-sec-detection-semantics")
 CACHE=${CACHES[0]}
 for p in $ONLY; do
-  case $p in h|p|u|b|c|a) ;; *) die "unknown part: $p" ;; esac
+  case $p in h|p|u|b|c|t|a) ;; *) die "unknown part: $p" ;; esac
 done
 want() { case " $ONLY " in *" $1 "*) return 0 ;; esac; return 1; }
 for t in python3 sha256sum timeout; do
@@ -176,6 +183,10 @@ fi
 
 if want c; then
   part show python3 -I "$HERE/test_show.py"
+fi
+
+if want t; then
+  part buttons python3 -I "$HERE/test_buttons.py"
 fi
 
 if want a; then
