@@ -918,7 +918,10 @@ jobs:
   # the removals it prints one line of numbers, not a check: what the
   # watcher costs for 2000 short programs. Part u needs the tag v0.7.0
   # (fetch-depth: 0). Ran green on both runners (0.8): 165 checks on each
-  # machine, in about 14 minutes.
+  # machine, in about 14 minutes. One of two runs on the tag v0.8.0 hit a
+  # checker that was at work when the last removal stopped it (164 of
+  # 165): fixed after 0.8.0, and part x now asks systemd about that
+  # mechanism in every run (167 checks).
   breakin-live:
     name: breakin-live (${{ matrix.os }})
     strategy:

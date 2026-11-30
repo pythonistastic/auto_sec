@@ -45,7 +45,10 @@
 #      message, the next run starts it again)
 #   x  detection_breakin: false removes nothing (N08-10);
 #      -e detection_breakin_remove=true takes the break-in part out and
-#      login alerts go on; -e detection_remove=true takes out the rest
+#      login alerts go on; -e detection_remove=true takes out the rest;
+#      and two questions to systemd itself that the removal relies on (a
+#      oneshot job stopped at work counts as failed; reset-failed goes on
+#      past a name it does not know)
 #
 # Before the removals one INFO line with numbers is printed (measure):
 # what the watcher costs when a service starts 2000 short programs. That
@@ -60,7 +63,8 @@
 # GITHUB-HOSTED RUNNERS ONLY (tests/full-live/lib.sh refuses elsewhere): it
 # installs a web app with a hole on the machine it runs on.
 # Ran green on GitHub's Ubuntu 22.04 and 24.04 runners (0.8): 165 checks on
-# each machine, in about 14 minutes.
+# each machine, in about 14 minutes (167 since the two questions to
+# systemd at the end of part x).
 # Usage: bash tests/detection/live/breakin.sh [--only "u a w n c r s x"]
 #   --only LIST   run only these parts, always in the order above. Every
 #                 part but u needs part a (the install) in the same run.
@@ -1247,6 +1251,25 @@ case_x() {
     /etc/systemd/system/*.wants/auto-sec-login-watch.service /etc/systemd/system/*.wants/auto-sec-check.timer $WLINK $PROFILE 2>/dev/null" | paste -sd' ' -)
   expect x "nothing of auto_sec's detection is left" "$left" ""
   expect x "no failed unit of auto_sec is left" "$(systemctl list-units --state=failed --no-legend --plain 'auto-sec-*' | wc -l | tr -d ' ')" 0
+
+  # What the removal relies on, asked of this machine's systemd itself. The
+  # checker and the daily message are oneshot jobs. One that is at work in
+  # the second the removal stops it ends with a signal and counts as
+  # failed, so the removal names every unit it stopped in one reset-failed.
+  # That only helps when systemctl goes on past a name systemd no longer
+  # knows. (Found by the first run of this suite on the tag v0.8.0: there
+  # the checker was at work in that second, and stayed in the list.)
+  sudo -n systemd-run --quiet --no-block --unit=ci-breakin-rf.service -p Type=oneshot /bin/sleep 60 || true
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [ "$(systemctl is-active ci-breakin-rf.service 2>/dev/null)" = activating ] && break
+    sleep 0.5
+  done
+  sudo -n systemctl stop ci-breakin-rf.service || true
+  expect x "systemd: a oneshot job that is stopped while it works counts as failed" "$(systemctl is-failed ci-breakin-rf.service 2>/dev/null)" failed
+  sudo -n systemctl reset-failed ci-breakin-rf-not-there.service ci-breakin-rf.service 2>/dev/null || true
+  expect x "systemd: reset-failed goes on past a name it does not know, and the failed job is forgotten" \
+    "$(systemctl list-units --state=failed --no-legend --plain 'ci-breakin-rf*' | wc -l | tr -d ' ')" 0
+  sudo -n systemctl stop ci-breakin-rf.service 2>/dev/null || true
 }
 
 # NOT A CHECK. One INFO line of numbers for the README: what the watcher
