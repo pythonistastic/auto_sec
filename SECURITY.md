@@ -719,14 +719,16 @@ They are kept apart on purpose: do not merge them.
   other accounts or of the system's services), no way to a local socket, a read-only system, an
   empty `/run` of its own (the real one holds what the running system would act on:
   systemd's unit files of the moment, udev's rules; only the name resolver's settings
-  show through), a
+  show through; with the systemd of Ubuntu 22.04 it is the real `/run`, read-only), a
   list of places that are not there for it (`/etc/shadow`, sudo's rules, the SSH
   server's keys, web certificates, VPN keys, containers, backups, logs, other services'
   secrets, the folders where web apps usually live, and the shared places in `/dev`),
   and 100 MB of memory. Why no local socket: root is root for systemd, D-Bus, Docker or
   a database even without capabilities, and they all take requests over local sockets.
-  The listener cannot make a socket that reaches one. The one line of its unit that must talk to systemd (it
-  starts the "the watcher was stopped" message) is run by systemd outside these limits. It can read the
+  The listener cannot make a socket that reaches one. No line of its unit runs outside
+  these limits: when the listener is stopped, or fails for good, systemd itself starts
+  the unit that sends "the watcher was stopped". (A listener that is killed is started
+  again after 5 seconds, without a message.) `/sys` is closed to it. It can read the
   records, to show a button's label, and it cannot change one. It must read
   `/etc/auto-sec/detect.conf`, so it holds the bot's token.
 - **The acting program** has no network. It takes three things from an order and nothing
@@ -831,7 +833,9 @@ and was not done. Every value is cut to printable ASCII and a fixed length first
   They could also disturb root's other programs. For the kernel the listener is still
   root, and one root process may send a signal to another, or lower its limits, without
   any capability. So they could stop the SSH server or the watcher, or make the machine
-  restart or switch off: an outage, not a way in. The list of closed places is never
+  restart or switch off: an outage, not a way in. They could also look into, and
+  change, another root program that holds no capability, and a service that systemd
+  runs in a user namespace of root's (`PrivateUsers=`). The list of closed places is never
   complete. A listener that runs as an account of its own, not as root, would close
   most of this. It is not built yet.
 - **What root on the server can do:** everything. Switch the buttons off, change the

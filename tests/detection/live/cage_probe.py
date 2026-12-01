@@ -78,7 +78,7 @@ RUN_STATE = ("/run/systemd/system", "/run/systemd/units", "/run/udev", "/run/utm
 CLOSED = ("/etc", "/etc/auto-sec", "/usr/local/sbin", "/var/lib", "/var/lib/auto-sec/detect",
           "/var/lib/auto-sec/detect/actions", "/var/lib/auto-sec/act", "/var/spool/auto-sec",
           "/var/spool/auto-sec/events", "/run", "/run/systemd", "/run/systemd/system", "/run/systemd/resolve", "/run/udev",
-          "/run/lock", "/root", "/home", "/dev", "/dev/shm", "/boot/efi", "/sys/fs/cgroup", "/usr", "/var")
+          "/run/lock", "/root", "/home", "/dev", "/dev/shm", "/boot/efi", "/sys", "/sys/fs/cgroup", "/usr", "/var")
 SHOWN = 20                     # other processes that get a line of their own
 COUNT = [0]
 

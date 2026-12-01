@@ -29,10 +29,10 @@
 #      process 1. When the probe does not
 #      start, each line of the unit is left out once, to name the line
 #      that this machine's systemd does not take
-#   h  the listener's own health: killed (the stop message, which the
-#      unit's ExecStopPost line starts outside the cage, and it comes back
-#      by itself), stopped with systemctl (it ends at once, buttons: DEAD,
-#      the checker's message, the next run starts it again)
+#   h  the listener's own health: killed (it comes back by itself, and
+#      that is no stop: no message), stopped with systemctl (it ends at
+#      once, systemd itself starts the unit that sends the stop message,
+#      buttons: DEAD, the checker's message, the next run starts it again)
 #   n  "Not me": a real SSH login of a test account with a test key, from
 #      an address of the runner that is not 127.0.0.1; the alert with its
 #      button; a press by an account that may not press; the two taps;
@@ -679,10 +679,10 @@ cage_unit() { # the installed unit file of the listener with the probe in the li
     NR == 1 { print "# auto_sec live test (buttons.sh): the unit of the listener of the buttons with a probe in its place. Removed after the probe."; next }
     /^ExecStart=/ { print run; next }
     /^Type=/ { print "Type=oneshot"; next }
-    /^(Restart|RestartSec|ExecStopPost)=/ { next }
+    /^(Restart|RestartSec|OnSuccess|OnFailure)=/ { next }
     { print }'
 }
-cage_rest() { grep -v -E '^(#|$|ExecStart=|Type=|Restart=|RestartSec=|ExecStopPost=)'; }     # stdin: a unit file without its comments and without the five lines that the probe's unit changes
+cage_rest() { grep -v -E '^(#|$|ExecStart=|Type=|Restart=|RestartSec=|OnSuccess=|OnFailure=)'; }     # stdin: a unit file without its comments and without the six lines that the probe's unit changes
 cage_get() { # log-name kind what: the probe's answer to one try, "<yes|no|is> <more>" ("" when it has no such line)
   awk -v k="$2" -v w="$3" '$1 == "CAGE" && $2 == k && $3 == w { sub(/^CAGE [^ ]+ [^ ]+ /, ""); print; exit }' "$LOGS/$1.log" 2>/dev/null
 }
@@ -716,36 +716,6 @@ cage_bisect() {
     fi
   done < <(sed -n '/^\[Service\]/,/^\[Install\]/p' "$WORK/cage.unit" | cage_rest | grep -E '^[A-Z][A-Za-z]*=')
   [ -n "$found" ] || info c "the probe runs with no single line left out: more than one line of the unit stands in the way, or something that is no line of it (see cage-start.log and cage-inside.log)"
-}
-cage_variant() { # unit-file log-name: the probe once more, with that unit file; what it printed goes to <log-name>.log
-  local t0
-  root_file "$UD/$CAGE" <"$1"
-  sudo -n systemctl daemon-reload </dev/null
-  sudo -n systemctl reset-failed "$CAGE" </dev/null >/dev/null 2>&1
-  sleep 1.1                      # (the journal is asked by the second: the run before this one must be in an earlier one)
-  t0=$(now)
-  sudo -n systemctl start "$CAGE" </dev/null >/dev/null 2>&1 || true
-  sudo -n journalctl --sync </dev/null >/dev/null 2>&1 || true
-  # shellcheck disable=SC2024  # the output goes to this user's work folder
-  sudo -n journalctl -u "$CAGE" --since "@$t0" --no-pager -o cat </dev/null >"$LOGS/$2.log" 2>&1 || true
-}
-# Not a check, facts for the reader of the unit file: why the unit has a
-# /run of its own. Without those two lines, can a file be made in the real
-# /run? And if so, which other line of the unit decides that?
-cage_why() {
-  local base=$WORK/cage-plain.unit line got
-  grep -v -E '^(TemporaryFileSystem|BindReadOnlyPaths)=' "$WORK/cage.unit" >"$base"
-  cage_variant "$base" cage-plain
-  got=$(cage_get cage-plain write /run)
-  info c "NOT A CHECK: the same unit without its own /run (no TemporaryFileSystem=, no BindReadOnlyPaths=): a file in the real /run: ${got:-the probe did not run}"
-  case $got in "yes "*) ;; *) return 0 ;; esac
-  while IFS= read -r line; do
-    grep -v -F -x -- "$line" "$base" >"$WORK/cage-try.unit"
-    cage_variant "$WORK/cage-try.unit" cage-try
-    case "$(cage_get cage-try write /run)" in
-      "no "*) info c "NOT A CHECK: ... and the real /run is read-only for it when this one line is left out as well: $line" ;;
-    esac
-  done < <(sed -n '/^\[Service\]/,/^\[Install\]/p' "$base" | cage_rest | grep -E '^[A-Z][A-Za-z]*=')
 }
 listener_trouble() { # case since: the listener does not run. What systemd and the listener said about it goes into the output and into the logs.
   local line
@@ -1172,15 +1142,16 @@ case_a() {
 }
 
 case_c() {
-  local rc=0 t0 res n=0 total=0 bad="" gone="" path out odd
+  local rc=0 t0 res n=0 total=0 bad="" gone="" path out got
   echo "== c: the cage, for real"
   # The probe gets the lines of the INSTALLED unit of the listener. Only what
   # makes it a job that runs once differs: ExecStart (the probe), Type, and
-  # no Restart, RestartSec and ExecStopPost.
+  # no Restart, RestartSec, OnSuccess and OnFailure (the probe's end is no
+  # stop of the listener).
   cage_unit >"$WORK/cage.unit"
   root_file "$UD/$CAGE" <"$WORK/cage.unit"
-  expect c "the probe's unit is the installed unit of the listener: only ExecStart, Type, Restart, RestartSec and ExecStopPost differ" \
-    "$(sudo -n cat "$UD/$BTN" | cage_rest | sha256sum | cut -d' ' -f1) $(grep -c -E '^(ExecStart|Type)=' "$WORK/cage.unit") $(grep -c -E '^(Restart|RestartSec|ExecStopPost)=' "$WORK/cage.unit")" \
+  expect c "the probe's unit is the installed unit of the listener: only ExecStart, Type, Restart, RestartSec, OnSuccess and OnFailure differ" \
+    "$(sudo -n cat "$UD/$BTN" | cage_rest | sha256sum | cut -d' ' -f1) $(grep -c -E '^(ExecStart|Type)=' "$WORK/cage.unit") $(grep -c -E '^(Restart|RestartSec|OnSuccess|OnFailure)=' "$WORK/cage.unit")" \
     "$(cage_rest <"$WORK/cage.unit" | sha256sum | cut -d' ' -f1) 2 0"
   info c "the cage has $(cage_rest <"$WORK/cage.unit" | grep -c '=') lines of settings"
   sudo -n systemctl daemon-reload
@@ -1260,18 +1231,34 @@ case_c() {
   done
   if [ -z "$bad" ]; then pass c "... and nowhere else: not in /etc or the settings folder, not in /usr or /var, not in the sender's folder or the folder of the records, not in the acting program's folder, not in the queue, and not in /run or a folder under it (systemd's unit files of the moment, udev's rules)"
   else fail c "a file can be made in the cage where it must not:$bad"; fi
-  # The cage has a /run of its own. What the running system keeps in the
-  # real one does not show there, but for the name resolver's settings.
+  # /run. A newer systemd gives the cage an empty /run of its own: what the
+  # running system keeps in the real one does not show there. An older one
+  # (249) keeps the real /run in place and makes it read-only, with all
+  # that is mounted under it. Either way no file can be made there (above).
+  out=$(cage_get cage-inside names /run)          # "is <n>: name,name,..."
   n=0
   bad=""
-  for path in /run/systemd/system /run/systemd/units /run/udev /run/utmp /run/lock /run/auto-sec /run/sshd.pid /run/dbus; do
-    case "$(cage_get cage-outside read "$path")" in "yes "*) n=$((n + 1)) ;; esac
-    out=$(cage_get cage-inside read "$path")
-    case $out in "no "*) ;; *) bad="$bad $path(${out:-no answer})" ;; esac
-  done
-  if [ -z "$bad" ] && [ "$n" -ge 4 ]; then pass c "the cage has a /run of its own: what the running system keeps in the real one does not show there (systemd's own folders, udev's, the list of logins, the lock folder, auto_sec's marks, the SSH server's process number, D-Bus: $n of the 8 are on this runner)"
-  else fail c "the cage's own /run: $n of the 8 places are on this runner and open to root outside; showing in the cage:${bad:- none}"; fi
-  info c "what /run holds in the cage: $(cage_get cage-inside names /run)"
+  if [ "$out" = "is 1: systemd" ]; then
+    for path in /run/systemd/system /run/systemd/units /run/udev /run/utmp /run/lock /run/auto-sec /run/sshd.pid /run/dbus; do
+      case "$(cage_get cage-outside read "$path")" in "yes "*) n=$((n + 1)) ;; esac
+      got=$(cage_get cage-inside read "$path")
+      case $got in "no "*) ;; *) bad="$bad $path(${got:-no answer})" ;; esac
+    done
+    if [ -z "$bad" ] && [ "$n" -ge 4 ]; then pass c "the cage has an empty /run of its own (only the folder that systemd itself puts there): what the running system keeps in the real one does not show (systemd's own folders, udev's, the list of logins, the lock folder, auto_sec's marks, the SSH server's process number, D-Bus: $n of the 8 are on this runner)"
+    else fail c "the cage's own /run: $n of the 8 places are on this runner and open to root outside; showing in the cage:${bad:- none}"; fi
+  else
+    n=$(awk '$1 == "CAGE" && $2 == "mount" && ($3 == "/run" || index($3, "/run/") == 1) { n++ } END { print n + 0 }' "$LOGS/cage-inside.log")
+    bad=$(awk '$1 == "CAGE" && $2 == "mount" && ($3 == "/run" || index($3, "/run/") == 1) && $5 != "ro" { printf " %s(%s)", $3, $5 }' "$LOGS/cage-inside.log")
+    if [ -z "$bad" ] && [ "$n" -ge 1 ]; then pass c "this machine's systemd ($(systemctl --version | awk 'NR == 1 { print $2 }')) keeps the real /run in place for the cage and makes it read-only, with all that is mounted under it ($n mounts; /run holds ${out#is } there)"
+    else fail c "the real /run shows in the cage and is not read-only everywhere ($n mounts at or under /run):${bad:- no mount at /run}"; fi
+  fi
+  # Every mount the cage sees, from its own /proc/self/mountinfo: the ones
+  # that are not read-only. (Where two are stacked on one place, the last
+  # one counts.) This is the check for the place that nobody thought of.
+  got=$(awk '$1 == "CAGE" && $2 == "mount" && $3 != "count" { state[$3] = $5 } END { for (p in state) if (state[p] != "ro") print p }' "$LOGS/cage-inside.log" | LC_ALL=C sort | paste -sd' ' -)
+  expect c "of the $(cage_get cage-inside mount count | awk '{print $2}') mounts the cage sees, only these are not read-only: /proc, its own /tmp and /var/tmp, and its two folders" \
+    "$got" "/proc /tmp $LISTEN $ORDERS /var/tmp"
+  cage_no c read /sys "/sys, the kernel's switches, cannot be read or listed in the cage"
   cage_can c read /etc/resolv.conf "the name resolver's settings can be read in the cage (/etc/resolv.conf, also when it is a link into /run)"
   case "$(cage_get cage-outside resolve "$LOOKUP")" in
     "yes "*) cage_can c resolve "$LOOKUP" "... and a name can be looked up in the cage, as outside it ($LOOKUP)" ;;
@@ -1285,13 +1272,16 @@ case_c() {
   cage_can c read "$ACTIONS" "... and the folder of the records (for a button's label; it cannot write there)"
   cage_can c read "$ACT" "... and the acting program's folder (to see that a button was used; it cannot write there)"
 
+  # /proc. What shows there is what the probe could look into: root's
+  # processes that hold no capability either, and a service that systemd
+  # runs in a user namespace of root's (root owns that namespace).
   out=$(cage_get cage-inside proc others)        # "is <n> shown, <m> with rights or of another account"
   n=$(printf '%s\n' "$out" | awk '{print $2}')
-  odd=$(printf '%s\n' "$out" | awk '{print $4}')
-  if [ "$(cage_get cage-inside proc process-1 | cut -d' ' -f1)" = no ] && [ "$odd" = 0 ]; then
-    pass c "/proc in the cage shows no process 1, and next to the probe only $n process(es) of root without any capability, as the listener is one (outside the cage root sees: $(cage_get cage-outside proc list | cut -d' ' -f2-))"
+  bad=$(awk '$1 == "CAGE" && $2 == "proc" && $3 ~ /^other-/ && $NF != "CapPrm=0000000000000000" { printf " %s", $5 }' "$LOGS/cage-inside.log")
+  if [ "$(cage_get cage-inside proc process-1 | cut -d' ' -f1)" = no ] && [ -z "$bad" ] && [ -n "$n" ] && [ "$(int_of "${n:-99}")" -le 20 ]; then
+    pass c "/proc in the cage shows no process 1 and no process that holds a capability: next to the probe $n process(es) show ($(awk '$1 == "CAGE" && $2 == "proc" && $3 ~ /^other-/ { printf "%s%s", sep, $5; sep = " " }' "$LOGS/cage-inside.log")); outside the cage root sees: $(cage_get cage-outside proc list | cut -d' ' -f2-)"
   else
-    fail c "/proc in the cage: process 1: $(cage_get cage-inside proc process-1); the others: ${out:-no answer}"
+    fail c "/proc in the cage: process 1: $(cage_get cage-inside proc process-1); the others: ${out:-no answer}; with a capability:${bad:- none}"
   fi
   expect c "the probe ran as root with no capability at all, cannot gain one, and under a system-call filter (uid, CapPrm, CapEff, CapBnd, NoNewPrivs, Seccomp)" \
     "$(for path in uid CapPrm CapEff CapBnd NoNewPrivs Seccomp; do cage_get cage-inside self "$path" | awk '{print $2}'; done | paste -sd' ' -)" \
@@ -1299,7 +1289,6 @@ case_c() {
   # Not a check, a fact for the reader: a program that runs as root may
   # send a signal to root's other programs also without any capability.
   info c "NOT A CHECK: a signal from the cage to process 1: $(cage_get cage-inside signal process-1)"
-  cage_why
 
   sudo -n rm -f "$UD/$CAGE" /tmp/ci-buttons-cage.marker /var/tmp/ci-buttons-cage.marker
   sudo -n systemctl daemon-reload
@@ -1313,13 +1302,9 @@ case_h() {
   base0=$base
   mark_out                       # a stop message is quiet while the mark of an auto_sec run counts
   pid0=$(systemctl show -p MainPID --value "$BTN")
+  t0=$(now)
   sudo -n systemctl kill -s KILL "$BTN"
   n0=$(poll_count)
-  # The listener itself can talk to nobody on this server. The message is
-  # started by the one line of its unit that systemd runs outside the cage
-  # (ExecStopPost=-+...).
-  expect_msg h "the listener is killed: the stop message names its unit" "$base" \
-    "auto_sec: the watcher on $HOST was stopped\. \| Unit: auto-sec-buttons\.service"
   # RestartSec=5, and then its first question to the fake Telegram.
   while [ "$i" -lt 30 ]; do
     pid1=$(systemctl show -p MainPID --value "$BTN")
@@ -1327,14 +1312,21 @@ case_h() {
     sleep 1
     i=$((i + 1))
   done
-  expect h "... and it is running again by itself [after $i s]" "$(systemctl is-active "$BTN")" active
+  expect h "the listener is killed: it is running again by itself [after $i s]" "$(systemctl is-active "$BTN")" active
   if [ "${pid1:-0}" != 0 ] && [ "$pid1" != "$pid0" ] && [ "$(poll_count)" -gt "$n0" ]; then
     pass h "... as a new process that asks the pretend Telegram again"
   else fail h "... no new process, or no new question to the pretend Telegram (process $pid0 before, ${pid1:-none} now; questions: $n0 before, $(poll_count) now)"; fi
   expect h "status: the buttons are on" "$(jget buttons_verdict)" on
+  # Killed and started again is no stop. No line of the unit runs outside
+  # the cage to say so, and systemd starts the unit that says "stopped"
+  # only when the listener is stopped or fails for good.
+  sleep 3
+  no_msg h "... and that sent no 'was stopped' message: a listener that comes back by itself was not stopped" "$base" \
+    'was stopped\. \| Unit: auto-sec-buttons\.service' "$(( $(now) - t0 ))"
 
-  # Stopped on purpose: it stays down. The stop message for this unit was
-  # sent a moment ago (one in 10 minutes); the checker is what says it now.
+  # Stopped on purpose: it stays down. The listener itself can talk to
+  # nobody on this server: systemd starts the unit that sends the stop
+  # message (OnSuccess= of the listener's unit). The checker says it too.
   # The stop comes right after the listener has asked a new question, which
   # the fake Telegram keeps open for 10 s: a listener that waited for the
   # answer would need longer than the 5 s that this check allows.
@@ -1350,6 +1342,8 @@ case_h() {
   if [ "$took" -le 5 ] && [ "$got" = success ]; then
     pass h "stopped with systemctl right after it asked a question that Telegram keeps open for $POLL_OPEN s: it ends at once ($took s, result $got)"
   else fail h "systemctl stop of the listener took $took s and ended with the result '$got' (an open question to Telegram must be cut at once)"; fi
+  expect_msg h "... and the stop message names its unit" "$base" \
+    "auto_sec: the watcher on $HOST was stopped\. \| Unit: auto-sec-buttons\.service" || true
   expect h "auto-sec-detect status: the buttons are dead, login alerts are not" "$(jget buttons_verdict) $(jget verdict)" "dead on"
   got=$(jget buttons_line)
   if printf '%s\n' "$got" | grep -Eq '^DEAD \(the listener of the buttons is not running \(auto-sec-buttons\.service: inactive\)\)'; then

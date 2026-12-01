@@ -7,22 +7,23 @@
 # went out, and the acting program (auto-sec-act.service) reads it there,
 # never from the order. This unit is the only one that takes in what
 # people send through Telegram, so it is kept small: it can write into its
-# own two folders and nowhere else, and it has no right beyond that. It
-# restarts by itself. When it stops or fails, a unit of its own says so
-# (auto-sec-notify@.service), and the checker says so again within 5
-# minutes (auto-sec-check.timer).
+# own two folders and nowhere else, and it has no right beyond that. When
+# it ends or is killed it is started again after 5 seconds. When it is
+# stopped, or fails for good, systemd itself starts the unit that says so
+# (auto-sec-notify@.service): no line of this unit runs outside the limits
+# below, and nothing inside them can talk to systemd. The checker says it
+# again within 5 minutes (auto-sec-check.timer).
 [Unit]
 Description=auto_sec buttons: the listener
 After=network.target
+OnSuccess=auto-sec-notify@%n.service
+OnFailure=auto-sec-notify@%n.service
 
 [Service]
 Type=simple
 ExecStart=/usr/bin/python3 -I /usr/local/sbin/auto-sec-detect listen
 Restart=always
 RestartSec=5
-# ("+": systemd runs this one fixed line outside the limits below. The
-# listener itself cannot talk to systemd: see RestrictAddressFamilies.)
-ExecStopPost=-+/usr/bin/systemctl --no-block start auto-sec-notify@%n.service
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
@@ -80,16 +81,24 @@ InaccessiblePaths=-/var/lib/systemd -/var/lib/rancher -/var/lib/kubelet
 # Shared memory, message queues and the terminals of people who are
 # logged in: places in /dev that are shared with every other program.
 InaccessiblePaths=-/dev/shm -/dev/mqueue -/dev/hugepages -/dev/pts
-# /run is where the running system keeps its own state: unit files that
+# /run and /sys. The lines ProtectKernelTunables=, ProtectControlGroups=
+# and ProtectProc= above switch on what systemd calls MountAPIVFS=, and
+# with it "ProtectSystem=strict" no longer makes /run read-only (seen on
+# systemd 249 and 255), nor does ProtectKernelTunables= do that for /sys
+# (seen on 255). Both are closed here by lines of their own.
+# /run is where the running system keeps what it acts on: unit files that
 # systemd reads at its next reload, udev's rules, sockets, the sessions of
 # people who are logged in. A root program that could write there could
 # get every right back. So this unit has an empty /run of its own, which
 # it cannot write into. Of the real one it sees only the folders where
 # the name resolver's settings may be (/etc/resolv.conf often points
-# there), read-only. (The places under /run in the list above are closed
-# a second time by this.)
+# there), read-only. (An older systemd, 249 for one, keeps the real /run
+# in place and makes it read-only with all that is mounted under it. The
+# places under /run in the list above stay closed there.)
 TemporaryFileSystem=/run:ro
 BindReadOnlyPaths=-/run/systemd/resolve -/run/resolvconf
+# /sys: the kernel's switches. This unit needs none of it.
+InaccessiblePaths=-/sys
 # The orders it writes, and its own state. Not the action records: it must
 # not be able to change what a button does.
 ReadWritePaths=/var/spool/auto-sec/orders /var/lib/auto-sec/detect/listen

@@ -2850,9 +2850,10 @@ class TestStatic(unittest.TestCase):
         """the three new units: the header line, and exactly the settings of the contract"""
         want = {
             "auto-sec-buttons.service": [
-                "[Unit]", "Description=auto_sec buttons: the listener", "After=network.target", "[Service]", "Type=simple",
+                "[Unit]", "Description=auto_sec buttons: the listener", "After=network.target",
+                "OnSuccess=auto-sec-notify@%n.service", "OnFailure=auto-sec-notify@%n.service", "[Service]", "Type=simple",
                 "ExecStart=/usr/bin/python3 -I /usr/local/sbin/auto-sec-detect listen", "Restart=always", "RestartSec=5",
-                "ExecStopPost=-+/usr/bin/systemctl --no-block start auto-sec-notify@%n.service", "NoNewPrivileges=true",
+                "NoNewPrivileges=true",
                 "ProtectSystem=strict", "ProtectHome=true", "PrivateTmp=true", "PrivateDevices=true",
                 "ProtectKernelTunables=true", "ProtectKernelModules=true", "ProtectKernelLogs=true", "ProtectControlGroups=true",
                 "ProtectClock=true", "ProtectHostname=true", "RestrictSUIDSGID=true", "RestrictRealtime=true",
@@ -2868,7 +2869,7 @@ class TestStatic(unittest.TestCase):
                 "InaccessiblePaths=-/etc/credstore -/etc/credstore.encrypted -/run/credstore -/run/credentials -/run/cloud-init -/run/log",
                 "InaccessiblePaths=-/var/lib/systemd -/var/lib/rancher -/var/lib/kubelet",
                 "InaccessiblePaths=-/dev/shm -/dev/mqueue -/dev/hugepages -/dev/pts",
-                "TemporaryFileSystem=/run:ro", "BindReadOnlyPaths=-/run/systemd/resolve -/run/resolvconf",
+                "TemporaryFileSystem=/run:ro", "BindReadOnlyPaths=-/run/systemd/resolve -/run/resolvconf", "InaccessiblePaths=-/sys",
                 "ReadWritePaths=/var/spool/auto-sec/orders /var/lib/auto-sec/detect/listen", "[Install]", "WantedBy=multi-user.target"],
             "auto-sec-act.path": [
                 "[Unit]", "Description=auto_sec buttons: start the acting program when an order waits",

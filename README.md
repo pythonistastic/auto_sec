@@ -1721,8 +1721,9 @@ detection_buttons_never_stop: ["postgresql.service", "pm2-*.service"]
 - On the server: `sudo auto-sec-detect status`.
 - The daily message says how many buttons were pressed, and how many
   presses were refused.
-- The listener restarts by itself. When it stops or fails, the message
-  "the watcher was stopped" names its unit. The checker says so again
+- The listener restarts by itself: when it ends or is killed, it is
+  back after 5 seconds, without a message. When it is stopped, or
+  fails for good, the message "the watcher was stopped" names its unit. The checker says so again
   within 5 minutes, and it also tells you when a pressed button waits
   and is not acted on, when another program uses the bot, and when the
   listener gets no answer from Telegram for 10 minutes.
