@@ -3007,7 +3007,11 @@ class TestStatus(WithSink):
         out = json.loads(self.run_cmd("status", "--json").stdout)
         self.assertEqual((out["verdict"], out["buttons_verdict"], out["buttons_line"]),
                          ("on", "dead", "DEAD (the listener of the buttons is not running (auto-sec-buttons.service: inactive))"))
-        self.assertEqual(self.run_cmd("status").returncode, 0)             # login alerts work without the buttons
+        r = self.run_cmd("status")
+        self.assertEqual(r.returncode, 0)                                  # login alerts work without the buttons
+        lines = r.stdout.split("\n")                                       # and the plain status says DEAD too, not "on"
+        self.assertIn("buttons:       DEAD (the listener of the buttons is not running (auto-sec-buttons.service: inactive))", lines)
+        self.assertNotIn("buttons:       on", lines)
         states("auto-sec-act.path inactive\n")
         self.assertEqual(self.problems(), ["a pressed button would not be acted on (auto-sec-act.path: inactive)"])
         states("")

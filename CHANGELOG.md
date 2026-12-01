@@ -57,7 +57,7 @@ itself, and nothing acts before you have seen the message.
   the listener (`auto-sec-buttons.service`), asks Telegram for presses:
   outgoing only, no port is opened, one question at a time. It has
   none of root's special rights, can write into its own two folders
-  only, and cannot open a local socket (so it cannot ask systemd or
+  only, and cannot reach a local socket (so it cannot ask systemd or
   another service on the server for anything). A new program without network, `/usr/local/sbin/auto-sec-act`,
   reads what to do from the sender's record, never from the press, and
   acts through the system's own tools (`systemctl`, `loginctl`,
@@ -172,9 +172,10 @@ itself, and nothing acts before you have seen the message.
   on the server can switch the buttons off.
 - The listener takes in what people send through Telegram and holds the
   bot's token. It runs as root without root's special rights and is
-  shut in tightly, but it is still root: SECURITY.md says what somebody
-  who took it over could still do. A listener that does not run as root
-  is not built yet.
+  shut in tightly, but it is still root: somebody who took it over
+  could still stop root's other programs with a signal (the SSH server,
+  say). SECURITY.md has the whole list. A listener that does not run
+  as root is not built yet.
 - The other limits (a password login, two keys in one alert, an order
   that waited more than 10 minutes, 4 buttons under a message) are in
   the README under "Buttons (0.9)".

@@ -297,6 +297,10 @@ rewrite.
   - CI job `breakin-live` (`breakin.sh`, `holed_webapp.py`): the real
     watcher on a real kernel, and a test web app with a hole in it that
     runs an intruder's commands.
+  - CI job `buttons-live` (`buttons.sh`, `cage_probe.py`): the buttons
+    pressed for real: a login that is ended, a key that is locked, an
+    address that fail2ban blocks, a service that is stopped, and a
+    probe that runs with the limits of the listener's unit.
 
 ```bash
 bash tests/detection/semantics/run.sh --ansible "$(command -v ansible-playbook)"

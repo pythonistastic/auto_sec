@@ -48,11 +48,16 @@ UMask=0077
 # root's. But it has none of root's special rights: it cannot read a file
 # that belongs to another account and is closed to others, and it cannot
 # look into the processes of other accounts or of the system's services.
+# (For the kernel it is still root: one root program may send a signal to
+# another, or lower its limits, without any special right. A program that
+# took this one over could stop root's other programs that way. Only a
+# listener with an account of its own closes that: see SECURITY.md.)
 CapabilityBoundingSet=
 ProtectProc=invisible
-# The internet, and no local socket. Root is root for many services even
-# without its special rights: systemd, D-Bus, Docker or a database take a
-# request from root over their local sockets. This unit cannot open one.
+# The internet, and no way to a local socket. Root is root for many
+# services even without its special rights: systemd, D-Bus, Docker or a
+# database take a request from root over their local sockets. This unit
+# cannot make a socket that reaches one.
 RestrictAddressFamilies=AF_INET AF_INET6
 MemoryMax=100M
 # Places it never needs, and that hold what root itself keeps closed:

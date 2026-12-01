@@ -1791,16 +1791,22 @@ only `auto-sec-act.path` starts it, when an order waits.
     change the programs. The buttons are no defence against root.
 13. **The listener is the one program here that takes in what people
     send through Telegram.** It runs as root without root's special
-    rights, can write only into its own two folders, cannot open a
+    rights, can write only into its own two folders, cannot reach a
     local socket (so it cannot ask systemd or another service on the
     server for anything), and many places are closed to it. It holds
     the bot's token. Somebody who took it over could press the buttons
-    that are there, but not make new ones, and could read what root's
-    own files show outside the closed places. A listener that does not
-    run as root would be tighter. That is not built yet.
+    that are there, but not make new ones, could read what root's
+    own files show outside the closed places, and could disturb
+    root's other programs: the kernel lets one root program signal
+    another, so they could stop the SSH server or make the machine
+    restart. A listener that does not run as root would close that.
+    It is not built yet.
 14. **A key file behind a link is left alone.** The acting program
-    follows no link on the way to a key file. The result message says
-    when a key could not be locked.
+    follows no link on the way to a key file. It asks the SSH server
+    where an account's key files are (`sshd -T`) as for a login from
+    the server itself: a key file that your `sshd_config` names only
+    for some addresses (`Match Address`) is not found. The result
+    message says when a key could not be locked.
 15. **If the server cannot reach Telegram, no press arrives.** The
     alert itself did not arrive either.
 

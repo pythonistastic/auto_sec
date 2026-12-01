@@ -186,14 +186,15 @@ jobs:
       # creep in. (auto-sec-detect is role 08's login alerts, auto-sec-pam-check
       # its trial of the PAM change, auto-sec-breakin the watcher of its
       # break-in alerts, auto-sec-act the acting program of its buttons.
-      # The web app with a hole of the break-in live test runs on the
-      # runner's own python3, which is 3.10 on Ubuntu 22.04 too.)
+      # The web app with a hole of the break-in live test and the probe of
+      # the buttons' live test run on the runner's own python3, which is
+      # 3.10 on Ubuntu 22.04 too.)
       - name: Compile-check the programs of roles 03 and 08 (Python 3.10 syntax)
         run: |
           for f in roles/03-firewall/files/auto-sec-f2b-check roles/03-firewall/files/auto-sec-ufw-turnon \
                    roles/08-detection/files/auto-sec-detect roles/08-detection/files/auto-sec-pam-check \
                    roles/08-detection/files/auto-sec-breakin roles/08-detection/files/auto-sec-act \
-                   tests/detection/live/holed_webapp.py; do
+                   tests/detection/live/holed_webapp.py tests/detection/live/cage_probe.py; do
             python - "$f" <<'PY'
           import ast
           import sys
@@ -964,4 +965,61 @@ jobs:
         with:
           name: breakin-live-${{ matrix.os }}
           path: ${{ runner.temp }}/breakin-live/logs
+          if-no-files-found: ignore
+
+  # --- 0.9.0 -------------------------------------------------------------------
+
+  # Role 08's buttons on the alerts for real on the runner itself
+  # (root@127.0.0.1, site.yml --tags detection), every message to a fake
+  # Telegram on the runner, which also hands the listener its presses: the
+  # way up from v0.8.1 (the tag's own install of login alerts and break-in
+  # alerts, then the plan of 0.9 with and without the buttons); the
+  # listener as a locked-down service, and a probe that runs once with
+  # the lines of its installed unit file and says what it can do there
+  # (tests/detection/live/cage_probe.py: no local socket, the closed
+  # places, its two folders, /proc); a killed and a stopped listener;
+  # "Not me" for a real SSH login of a test account from a second address
+  # of the runner (the session ended, the key line a comment in the file
+  # that sshd -T names, a new login refused, the address in fail2ban's
+  # list and really blocked, undo, no "new key" alert for the key that
+  # undo put back), once more with the key file in another place, and
+  # role 03's own run after the block; "Stop" for the test's own service
+  # (holed_webapp.py) and a refusal for ssh.service; "Lock this key", and
+  # two keys that the reader of 0.8.1 missed; the buttons off, on, taken
+  # out, and then everything taken out.
+  # It cannot show name resolution and TLS to the real Telegram, and
+  # nothing on Debian. Part u needs the tag v0.8.1 (fetch-depth: 0).
+  # This job has NOT run on a runner yet: put the number of checks and
+  # the measured time here when it has. The limit of 75 minutes is a
+  # guess. The test has eleven ansible-playbook runs, and it waits
+  # several times for the watcher, which looks at the watched places once
+  # a minute.
+  buttons-live:
+    name: buttons-live (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ansible-core and the pinned collections
+        run: |
+          pip install ansible-core
+          ansible --version
+          for i in 1 2 3; do ansible-galaxy collection install -r requirements.yml && break; [ "$i" = 3 ] && exit 1; sleep 15; done
+      - name: Live tests of the buttons against this runner
+        run: bash tests/detection/live/buttons.sh
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: buttons-live-${{ matrix.os }}
+          path: ${{ runner.temp }}/buttons-live/logs
           if-no-files-found: ignore

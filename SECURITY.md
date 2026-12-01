@@ -696,7 +696,7 @@ They are kept apart on purpose: do not merge them.
 | Piece | Runs as | Network | May write | What it decides |
 |---|---|---|---|---|
 | The sender (`auto-sec-alert.service`, as before) | root, system read-only | yes: it sends the messages | `/var/spool/auto-sec`, `/var/lib/auto-sec/detect` | **What a button does.** It writes one record per button when the alert goes out |
-| The listener (`auto-sec-buttons.service`, new) | root without any of root's special rights | yes: it asks Telegram for presses (internet sockets only, no local socket) | `/var/spool/auto-sec/orders`, `/var/lib/auto-sec/detect/listen` and nowhere else | Only **that** a button was pressed, and by whom |
+| The listener (`auto-sec-buttons.service`, new) | root without any of root's special rights | yes: it asks Telegram for presses (internet sockets only, no way to a local socket) | `/var/spool/auto-sec/orders`, `/var/lib/auto-sec/detect/listen` and nowhere else | Only **that** a button was pressed, and by whom |
 | The acting program (`auto-sec-act.service`, new, started by `auto-sec-act.path` when an order waits) | root | none (`IPAddressDeny=any`) | everything root may write: it edits key files in the homes | Whether to act, after it has checked the order against the sender's record |
 
 - **The sender** writes `/var/lib/auto-sec/detect/actions/<code>.json` (0600 in a 0700
@@ -716,13 +716,13 @@ They are kept apart on purpose: do not merge them.
   the account that pressed (cleaned, 40 characters), and the time. **Nothing else is in
   an order.** Its unit gives it no capability at all (it cannot read a file that belongs
   to another account and is closed to others, and it cannot look into the processes of
-  other accounts or of the system's services), no local socket, a read-only system, a
+  other accounts or of the system's services), no way to a local socket, a read-only system, a
   list of places that are not there for it (`/etc/shadow`, sudo's rules, the SSH
   server's keys, web certificates, VPN keys, containers, backups, logs, other services'
   secrets, the folders where web apps usually live, and the shared places in `/dev`),
   and 100 MB of memory. Why no local socket: root is root for systemd, D-Bus, Docker or
   a database even without capabilities, and they all take requests over local sockets.
-  The listener cannot open one. The one line of its unit that must talk to systemd (it
+  The listener cannot make a socket that reaches one. The one line of its unit that must talk to systemd (it
   starts the "the watcher was stopped" message) is run by systemd outside these limits. It can read the
   records, to show a button's label, and it cannot change one. It must read
   `/etc/auto-sec/detect.conf`, so it holds the bot's token.
@@ -824,9 +824,13 @@ and was not done. Every value is cut to printable ASCII and a fixed length first
   root process without capabilities can read outside the closed places, they could
   connect to the TCP and UDP ports that are open on the server itself (a database that
   trusts every local connection would be open to them; systemd, D-Bus and Docker would
-  not, because those listen on local sockets), and they would hold the bot's token. The
-  list of closed places is never complete. A listener that runs as an account of its
-  own, not as root, would close most of this. It is not built yet.
+  not, because those listen on local sockets), and they would hold the bot's token.
+  They could also disturb root's other programs. For the kernel the listener is still
+  root, and one root process may send a signal to another, or lower its limits, without
+  any capability. So they could stop the SSH server or the watcher, or make the machine
+  restart or switch off: an outage, not a way in. The list of closed places is never
+  complete. A listener that runs as an account of its own, not as root, would close
+  most of this. It is not built yet.
 - **What root on the server can do:** everything. Switch the buttons off, change the
   programs, undo a lock. The buttons are no defence against root, and they do nothing
   until you have seen the message and pressed.

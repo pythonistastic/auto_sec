@@ -2526,6 +2526,7 @@ def buttons_lines(conf, now, found):
     lines.append("pressed today: %d, refused: %d" % (said["pressed_today"], said["refused_today"]))
     lines.append("last order:    %s" % (last_order() or "none yet"))
     if gone:
+        lines[0] = "buttons:       DEAD (%s)" % gone[0]
         return "dead", "DEAD (%s)" % gone[0], lines
     line = "on, %s, %s" % ("%d account(s) may press" % may if may else "but NOBODY may press (set detection_buttons_users)", heard)
     if said["conflict_since"]:
