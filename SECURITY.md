@@ -716,7 +716,10 @@ They are kept apart on purpose: do not merge them.
   the account that pressed (cleaned, 40 characters), and the time. **Nothing else is in
   an order.** Its unit gives it no capability at all (it cannot read a file that belongs
   to another account and is closed to others, and it cannot look into the processes of
-  other accounts or of the system's services), no way to a local socket, a read-only system, a
+  other accounts or of the system's services), no way to a local socket, a read-only system, an
+  empty `/run` of its own (the real one holds what the running system would act on:
+  systemd's unit files of the moment, udev's rules; only the name resolver's settings
+  show through), a
   list of places that are not there for it (`/etc/shadow`, sudo's rules, the SSH
   server's keys, web certificates, VPN keys, containers, backups, logs, other services'
   secrets, the folders where web apps usually live, and the shared places in `/dev`),

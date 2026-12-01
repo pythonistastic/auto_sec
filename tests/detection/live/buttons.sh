@@ -24,8 +24,9 @@
 #      of the installed unit of the listener and says what it can do: no
 #      local socket (so not systemd's own socket and not D-Bus), an
 #      internet socket; the closed places are closed; a file can be made
-#      in the two folders and nowhere else; /tmp is its own; the settings
-#      can be read; /proc shows no process 1. When the probe does not
+#      in the two folders and nowhere else; /tmp and /run are its own; the
+#      settings can be read and a name can be looked up; /proc shows no
+#      process 1. When the probe does not
 #      start, each line of the unit is left out once, to name the line
 #      that this machine's systemd does not take
 #   h  the listener's own health: killed (the stop message, which the
@@ -149,6 +150,7 @@ APP=ci-btn-webapp.service       # the web app with a hole: the service that "Sto
 APP_RE=${APP//./\\.}
 APP_PORT=18091
 CAGE=ci-buttons-cage.service    # the probe, with the lines of the listener's unit
+LOOKUP=github.com               # a name the probe looks up: only this runner's own name resolver is asked
 # The test login must not come from 127.0.0.1: "Not me" blocks no address
 # for a login from the server itself. So the loopback device gets one more
 # address, from a range that is kept for documentation (192.0.2.0/24), and
@@ -673,7 +675,7 @@ listens() { ss -Hlnt "sport = :$1" 2>/dev/null | awk '{print $4}' | sort -u | pa
 
 # --- helpers: the cage -------------------------------------------------------------
 cage_unit() { # the installed unit file of the listener with the probe in the listener's place: a job that runs once
-  sudo -n cat "$UD/$BTN" | awk -v run="ExecStart=/usr/bin/python3 -I $TOOLS/cage_probe.py --cage --unit $UD/$BTN --connect ${API#http://}" '
+  sudo -n cat "$UD/$BTN" | awk -v run="ExecStart=/usr/bin/python3 -I $TOOLS/cage_probe.py --cage --unit $UD/$BTN --connect ${API#http://} --resolve $LOOKUP" '
     NR == 1 { print "# auto_sec live test (buttons.sh): the unit of the listener of the buttons with a probe in its place. Removed after the probe."; next }
     /^ExecStart=/ { print run; next }
     /^Type=/ { print "Type=oneshot"; next }
@@ -714,6 +716,36 @@ cage_bisect() {
     fi
   done < <(sed -n '/^\[Service\]/,/^\[Install\]/p' "$WORK/cage.unit" | cage_rest | grep -E '^[A-Z][A-Za-z]*=')
   [ -n "$found" ] || info c "the probe runs with no single line left out: more than one line of the unit stands in the way, or something that is no line of it (see cage-start.log and cage-inside.log)"
+}
+cage_variant() { # unit-file log-name: the probe once more, with that unit file; what it printed goes to <log-name>.log
+  local t0
+  root_file "$UD/$CAGE" <"$1"
+  sudo -n systemctl daemon-reload </dev/null
+  sudo -n systemctl reset-failed "$CAGE" </dev/null >/dev/null 2>&1
+  sleep 1.1                      # (the journal is asked by the second: the run before this one must be in an earlier one)
+  t0=$(now)
+  sudo -n systemctl start "$CAGE" </dev/null >/dev/null 2>&1 || true
+  sudo -n journalctl --sync </dev/null >/dev/null 2>&1 || true
+  # shellcheck disable=SC2024  # the output goes to this user's work folder
+  sudo -n journalctl -u "$CAGE" --since "@$t0" --no-pager -o cat </dev/null >"$LOGS/$2.log" 2>&1 || true
+}
+# Not a check, facts for the reader of the unit file: why the unit has a
+# /run of its own. Without those two lines, can a file be made in the real
+# /run? And if so, which other line of the unit decides that?
+cage_why() {
+  local base=$WORK/cage-plain.unit line got
+  grep -v -E '^(TemporaryFileSystem|BindReadOnlyPaths)=' "$WORK/cage.unit" >"$base"
+  cage_variant "$base" cage-plain
+  got=$(cage_get cage-plain write /run)
+  info c "NOT A CHECK: the same unit without its own /run (no TemporaryFileSystem=, no BindReadOnlyPaths=): a file in the real /run: ${got:-the probe did not run}"
+  case $got in "yes "*) ;; *) return 0 ;; esac
+  while IFS= read -r line; do
+    grep -v -F -x -- "$line" "$base" >"$WORK/cage-try.unit"
+    cage_variant "$WORK/cage-try.unit" cage-try
+    case "$(cage_get cage-try write /run)" in
+      "no "*) info c "NOT A CHECK: ... and the real /run is read-only for it when this one line is left out as well: $line" ;;
+    esac
+  done < <(sed -n '/^\[Service\]/,/^\[Install\]/p' "$base" | cage_rest | grep -E '^[A-Z][A-Za-z]*=')
 }
 listener_trouble() { # case since: the listener does not run. What systemd and the listener said about it goes into the output and into the logs.
   local line
@@ -1065,7 +1097,7 @@ case_a() {
     [ "$v" = yes ] || bad="$bad $p=$v"
   done
   # (lists are compared word by word, in sorted order: systemd prints them in an order of its own)
-  for kv in "ProtectSystem=strict" "ProtectProc=invisible" "SystemCallArchitectures=native" "MemoryMax=104857600" "Restart=always" \
+  for kv in "ProtectSystem=strict" "ProtectProc=ptraceable" "SystemCallArchitectures=native" "MemoryMax=104857600" "Restart=always" \
             "UMask=0077" "CapabilityBoundingSet=" "RestrictAddressFamilies=AF_INET AF_INET6" "ReadWritePaths=$LISTEN $ORDERS"; do
     p=${kv%%=*}
     w=${kv#*=}
@@ -1157,7 +1189,7 @@ case_c() {
   # The same program outside the cage, as plain root. It only looks: what is
   # there on this runner to be closed?
   # shellcheck disable=SC2024
-  sudo -n /usr/bin/python3 -I "$TOOLS/cage_probe.py" --unit "$UD/$BTN" --connect "${API#http://}" >"$LOGS/cage-outside.log" 2>&1 || true
+  sudo -n /usr/bin/python3 -I "$TOOLS/cage_probe.py" --unit "$UD/$BTN" --connect "${API#http://}" --resolve "$LOOKUP" >"$LOGS/cage-outside.log" 2>&1 || true
   t0=$(now)
   # shellcheck disable=SC2024
   sudo -n systemctl start "$CAGE" >"$LOGS/cage-start.log" 2>&1 || rc=$?
@@ -1221,12 +1253,30 @@ case_c() {
   # shellcheck disable=SC2016  # $ signs are for the root shell
   expect c "... and the probe left none there" "$(sudo -n sh -c 'ls -A "$1" "$2" 2>/dev/null' sh "$ORDERS" "$LISTEN" | grep -c 'ci-cage-probe')" 0
   bad=""
-  for path in /etc /etc/auto-sec /usr/local/sbin /var/lib "$STATE" "$ACTIONS" "$ACT" /var/spool/auto-sec /var/spool/auto-sec/events /run; do
+  for path in /etc /etc/auto-sec /usr /usr/local/sbin /var /var/lib "$STATE" "$ACTIONS" "$ACT" /var/spool/auto-sec /var/spool/auto-sec/events \
+              /run /run/systemd /run/systemd/system /run/systemd/resolve /run/udev /run/lock /sys/fs/cgroup; do
     out=$(cage_get cage-inside write "$path")
     case $out in "no "*) ;; *) bad="$bad $path(${out:-no answer})" ;; esac
   done
-  if [ -z "$bad" ]; then pass c "... and nowhere else: not in /etc or the settings folder, not in /usr/local/sbin, not in the sender's folder or the folder of the records, not in the acting program's folder, not in the queue, not in /run"
+  if [ -z "$bad" ]; then pass c "... and nowhere else: not in /etc or the settings folder, not in /usr or /var, not in the sender's folder or the folder of the records, not in the acting program's folder, not in the queue, and not in /run or a folder under it (systemd's unit files of the moment, udev's rules)"
   else fail c "a file can be made in the cage where it must not:$bad"; fi
+  # The cage has a /run of its own. What the running system keeps in the
+  # real one does not show there, but for the name resolver's settings.
+  n=0
+  bad=""
+  for path in /run/systemd/system /run/systemd/units /run/udev /run/utmp /run/lock /run/auto-sec /run/sshd.pid /run/dbus; do
+    case "$(cage_get cage-outside read "$path")" in "yes "*) n=$((n + 1)) ;; esac
+    out=$(cage_get cage-inside read "$path")
+    case $out in "no "*) ;; *) bad="$bad $path(${out:-no answer})" ;; esac
+  done
+  if [ -z "$bad" ] && [ "$n" -ge 4 ]; then pass c "the cage has a /run of its own: what the running system keeps in the real one does not show there (systemd's own folders, udev's, the list of logins, the lock folder, auto_sec's marks, the SSH server's process number, D-Bus: $n of the 8 are on this runner)"
+  else fail c "the cage's own /run: $n of the 8 places are on this runner and open to root outside; showing in the cage:${bad:- none}"; fi
+  info c "what /run holds in the cage: $(cage_get cage-inside names /run)"
+  cage_can c read /etc/resolv.conf "the name resolver's settings can be read in the cage (/etc/resolv.conf, also when it is a link into /run)"
+  case "$(cage_get cage-outside resolve "$LOOKUP")" in
+    "yes "*) cage_can c resolve "$LOOKUP" "... and a name can be looked up in the cage, as outside it ($LOOKUP)" ;;
+    *) info c "this runner looks up no name outside the cage either ($LOOKUP: $(cage_get cage-outside resolve "$LOOKUP")): whether the cage can is not looked at" ;;
+  esac
   expect c "what the probe left in /tmp and /var/tmp is not in the real folders: the cage has its own" \
     "$(on_server /tmp/ci-buttons-cage.marker /var/tmp/ci-buttons-cage.marker)" ""
   info c "in the cage: /tmp: $(cage_get cage-inside tmp /tmp); /var/tmp: $(cage_get cage-inside tmp /var/tmp); /dev: $(cage_get cage-inside write /dev)"
@@ -1249,6 +1299,7 @@ case_c() {
   # Not a check, a fact for the reader: a program that runs as root may
   # send a signal to root's other programs also without any capability.
   info c "NOT A CHECK: a signal from the cage to process 1: $(cage_get cage-inside signal process-1)"
+  cage_why
 
   sudo -n rm -f "$UD/$CAGE" /tmp/ci-buttons-cage.marker /var/tmp/ci-buttons-cage.marker
   sudo -n systemctl daemon-reload

@@ -52,8 +52,10 @@ UMask=0077
 # another, or lower its limits, without any special right. A program that
 # took this one over could stop root's other programs that way. Only a
 # listener with an account of its own closes that: see SECURITY.md.)
+# ("ptraceable", not "invisible": "invisible" still shows every process to
+# a program in root's group, and this one is in it.)
 CapabilityBoundingSet=
-ProtectProc=invisible
+ProtectProc=ptraceable
 # The internet, and no way to a local socket. Root is root for many
 # services even without its special rights: systemd, D-Bus, Docker or a
 # database take a request from root over their local sockets. This unit
@@ -78,6 +80,16 @@ InaccessiblePaths=-/var/lib/systemd -/var/lib/rancher -/var/lib/kubelet
 # Shared memory, message queues and the terminals of people who are
 # logged in: places in /dev that are shared with every other program.
 InaccessiblePaths=-/dev/shm -/dev/mqueue -/dev/hugepages -/dev/pts
+# /run is where the running system keeps its own state: unit files that
+# systemd reads at its next reload, udev's rules, sockets, the sessions of
+# people who are logged in. A root program that could write there could
+# get every right back. So this unit has an empty /run of its own, which
+# it cannot write into. Of the real one it sees only the folders where
+# the name resolver's settings may be (/etc/resolv.conf often points
+# there), read-only. (The places under /run in the list above are closed
+# a second time by this.)
+TemporaryFileSystem=/run:ro
+BindReadOnlyPaths=-/run/systemd/resolve -/run/resolvconf
 # The orders it writes, and its own state. Not the action records: it must
 # not be able to change what a button does.
 ReadWritePaths=/var/spool/auto-sec/orders /var/lib/auto-sec/detect/listen

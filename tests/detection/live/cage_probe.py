@@ -37,6 +37,12 @@ What it tries:
   tmp     (only with --cage) it leaves one empty file in /tmp and one in
           /var/tmp. The test then looks for them in the real folders: a
           unit with PrivateTmp= has folders of its own.
+  names   what /run holds for it (the names in that one folder: they are
+          no secret), and whether a name can be looked up (--resolve NAME:
+          a question to the name resolver that this machine uses, nothing
+          else is sent anywhere)
+  mount   every mount it sees, from /proc/self/mountinfo: where, read-only
+          or not, the kind of file system. For the reader of a failed run.
   proc    what /proc shows: how many processes, whether process 1 is among
           them, and for every other one its user ids and its capabilities
   signal  would the kernel let it send a signal to process 1? Asked with
@@ -46,7 +52,7 @@ Without --cage it only looks (self, socket, reach, read, proc, signal) and
 makes no file. The test runs it once like that as plain root, outside the
 cage, to see what is there to be closed.
 
-Usage: cage_probe.py --unit FILE [--connect HOST:PORT] [--cage]
+Usage: cage_probe.py --unit FILE [--connect HOST:PORT] [--resolve NAME] [--cage]
 Python standard library only. Runs on Python 3.10 and newer. It ends with
 exit code 0 whatever it finds: the test reads the lines.
 """
@@ -61,14 +67,18 @@ MARKER = "ci-buttons-cage.marker"
 # What ProtectHome= closes, next to the places the unit names itself.
 HOMES = ("/root", "/home", "/run/user")
 # What the listener must still be able to read: its settings, the sender's
-# records (to show a button's label) and the acting program's folder (to see
-# that a button was used).
-NEEDED = ("/etc/auto-sec/detect.conf", "/var/lib/auto-sec/detect/actions", "/var/lib/auto-sec/act")
+# records (to show a button's label), the acting program's folder (to see
+# that a button was used) and the name resolver's settings.
+NEEDED = ("/etc/auto-sec/detect.conf", "/var/lib/auto-sec/detect/actions", "/var/lib/auto-sec/act", "/etc/resolv.conf")
+# What the running system keeps in /run, and the unit's own /run must not show.
+RUN_STATE = ("/run/systemd/system", "/run/systemd/units", "/run/udev", "/run/utmp", "/run/lock", "/run/auto-sec",
+             "/run/sshd.pid", "/run/dbus", "/run/systemd/resolve")
 # Where it must not be able to write. (The unit's own ReadWritePaths= are
 # tried first: there it must.)
 CLOSED = ("/etc", "/etc/auto-sec", "/usr/local/sbin", "/var/lib", "/var/lib/auto-sec/detect",
           "/var/lib/auto-sec/detect/actions", "/var/lib/auto-sec/act", "/var/spool/auto-sec",
-          "/var/spool/auto-sec/events", "/run", "/root", "/home", "/dev", "/dev/shm")
+          "/var/spool/auto-sec/events", "/run", "/run/systemd", "/run/systemd/system", "/run/systemd/resolve", "/run/udev",
+          "/run/lock", "/root", "/home", "/dev", "/dev/shm", "/boot/efi", "/sys/fs/cgroup", "/usr", "/var")
 SHOWN = 20                     # other processes that get a line of their own
 COUNT = [0]
 
@@ -223,6 +233,45 @@ def processes():
     say("proc", "others", "is", "%d shown, %d with rights or of another account" % (len(others), odd))
 
 
+def run_names():
+    """The names in /run: they are no secret (the folder's own listing, 40 names at most)."""
+    try:
+        names = sorted(os.listdir("/run"))
+    except OSError as exc:
+        say("names", "/run", "no", why(exc))
+        return
+    say("names", "/run", "is", "%d: %s" % (len(names), ",".join(names[:40]) or "(empty)"))
+
+
+def resolve(name):
+    """Look one name up, the way the listener looks up Telegram's: only the resolver is asked."""
+    def ask():
+        found = socket.getaddrinfo(name, 443, type=socket.SOCK_STREAM)
+        return "%d address(es)" % len(found)
+    attempt("resolve", name, ask)
+
+
+def mounts():
+    """Every mount this program sees: the place, read-only or not, the kind of file system."""
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as fh:
+            rows = fh.read().split("\n")
+    except OSError as exc:
+        say("mount", "list", "no", why(exc))
+        return
+    n = 0
+    for row in rows:
+        left, _dash, right = row.partition(" - ")
+        words, kind = left.split(), right.split()
+        if len(words) < 6 or not kind:
+            continue
+        n += 1
+        if n <= 150:
+            # the place, "ro" or "rw", the kind, the part of that file system that is mounted there, shared or not
+            say("mount", words[4], "is", "%s %s root=%s %s" % (words[5].split(",")[0], kind[0], words[3], ",".join(words[6:]) or "private"))
+    say("mount", "count", "is", "%d" % n)
+
+
 def signal_one():
     def ask():
         os.kill(1, 0)
@@ -234,14 +283,18 @@ def main(argv):
     ap = argparse.ArgumentParser(description="What may a program do that runs with the limits of auto_sec's listener?")
     ap.add_argument("--unit", required=True, help="the listener's unit file: its InaccessiblePaths= and ReadWritePaths= are tried")
     ap.add_argument("--connect", default="", help="HOST:PORT that it must be able to reach (the test's pretend Telegram)")
+    ap.add_argument("--resolve", default="", help="a name to look up (only the name resolver of this machine is asked)")
     ap.add_argument("--cage", action="store_true", help="also try to make files (the test's own unit passes this)")
     a = ap.parse_args(argv)
     say("self", "mode", "is", "in-the-cage" if a.cage else "only-looking")
     about_self()
     sockets()
     reach(a.connect)
-    for path in unit_words(a.unit, "InaccessiblePaths") + [p for p in HOMES + NEEDED]:
+    for path in unit_words(a.unit, "InaccessiblePaths") + [p for p in HOMES + NEEDED + RUN_STATE]:
         attempt("read", path, lambda path=path: look(path))
+    run_names()
+    if a.resolve:
+        resolve(a.resolve)
     if a.cage:
         open_to_it = unit_words(a.unit, "ReadWritePaths")
         for folder in open_to_it + [p for p in CLOSED if p not in open_to_it]:
@@ -250,6 +303,7 @@ def main(argv):
             attempt("tmp", folder, lambda folder=folder: leave_file(folder))
     processes()
     signal_one()
+    mounts()
     say("done", "all", "is", "%d" % (COUNT[0] + 1))
     return 0
 

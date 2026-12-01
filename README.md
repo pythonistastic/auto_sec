@@ -1808,7 +1808,12 @@ only `auto-sec-act.path` starts it, when an order waits.
     for some addresses (`Match Address`) is not found. The result
     message says when a key could not be locked.
 15. **If the server cannot reach Telegram, no press arrives.** The
-    alert itself did not arrive either.
+    alert itself did not arrive either. The listener sees nothing of
+    `/run` but the name resolver's own folders (`/run/systemd/resolve`,
+    `/run/resolvconf`). If your `/etc/resolv.conf` is a link to another
+    place under `/run`, the listener cannot look up Telegram's name:
+    the checker then says that the listener got no answer from
+    Telegram.
 
 ### Switching it on
 
