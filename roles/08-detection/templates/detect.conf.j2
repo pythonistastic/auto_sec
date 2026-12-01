@@ -15,6 +15,21 @@ login_hook = {{ 'true' if (_det_hook_on | bool) else 'false' }}
 # true: the break-in watcher is installed too. The sender then notes for
 # it how each login was judged, and the checker watches it as well.
 breakin = {{ 'true' if (_det_breakin_on | default(false) | bool) else 'false' }}
+# true: alerts get buttons (0.9), and auto-sec-buttons.service asks
+# Telegram whether one was pressed. false: no buttons, and Telegram is not
+# asked.
+buttons = {{ 'true' if (_det_buttons_on | default(false) | bool) else 'false' }}
+{% if _det_buttons_on | default(false) | bool %}
+# The Telegram accounts that may press, by their numbers. Empty: the chat
+# itself, when it is a private chat with the bot.
+button_users = {{ _det_buttons_users | default([]) | join(' ') }}
+# More units that never get a "Stop" button (names; * and ? are taken).
+never_stop = {{ _det_buttons_never_stop | default([]) | join(' ') }}
+# SSH keys that "Not me" never locks, next to the quiet keys above.
+never_lock = {{ _det_buttons_never_lock | default([]) | join(' ') }}
+# false: "Not me" does not block the address of the login (fail2ban).
+block = {{ 'true' if (_det_buttons_block | default(true) | bool) else 'false' }}
+{% endif %}
 {% if _det_ci_api | default('') | length > 0 %}
 # auto_sec's own CI only: messages go to a sink on this machine.
 api_base = {{ _det_ci_api }}

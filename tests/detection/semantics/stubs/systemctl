@@ -25,6 +25,21 @@
 #   $LAB_BREAKIN_DOWN    when set: the break-in watcher does not come up.
 #                        Its start leaves the unit "failed" and touches no
 #                        heartbeat (for M08-7)
+#   $LAB_LISTENER        the command of the real listener of the buttons
+#                        against the lab root (auto-sec-detect --root <lab>
+#                        listen). `start auto-sec-buttons.service` runs it in
+#                        the background (pid in $LAB_SD/listener.pid, output
+#                        in $LAB_SD/listener.log); restart and stop end it
+#                        first. It keeps its own heartbeat, and asks the fake
+#                        Telegram that the lab's settings name
+#   $LAB_LISTENER_DOWN   when set: the listener does not come up. Its start
+#                        leaves the unit "failed" and starts nothing (for
+#                        M08-8)
+#   $LAB_SD/act.busy     when it holds a number N: the acting program of the
+#                        buttons is in the middle of an order. The next N
+#                        `is-active auto-sec-act.service` answer "activating",
+#                        the one after that "inactive" (for a removal, which
+#                        must wait for it)
 #   $LAB_SD/marks        one line per unit that is started, started again or
 #                        stopped: "<verb> <unit> <age>", the age in seconds of
 #                        the mark an auto_sec run leaves while it works on the
@@ -51,6 +66,20 @@ start_sender() {
   nohup ${LAB_SENDER:?} >> "$d/sender.log" 2>&1 < /dev/null &
   echo $! > "$d/sender.pid"
 }
+stop_listener() {
+  [ -f "$d/listener.pid" ] || return 0
+  pid=$(cat "$d/listener.pid")
+  kill "$pid" 2>/dev/null
+  i=0
+  while [ -d "/proc/$pid" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+  rm -f "$d/listener.pid"
+}
+start_listener() {
+  stop_listener
+  # shellcheck disable=SC2086  # a command line, split on purpose
+  nohup ${LAB_LISTENER:?} >> "$d/listener.log" 2>&1 < /dev/null &
+  echo $! > "$d/listener.pid"
+}
 breakin_beat() { touch "${LAB_ROOT:-/nonexistent}/var/lib/auto-sec/breakin/watch.alive" 2>/dev/null || :; }
 mark_age() { # unit: note how old the mark of a running auto_sec run is right now
   m=${LAB_ROOT:-/nonexistent}/run/auto-sec/detect-planned
@@ -73,6 +102,12 @@ case $cmd in
   list-units)
     pending | while IFS= read -r u; do echo "$u loaded active running a unit with edits"; done ;;
   is-active)
+    if [ "${1-}" = auto-sec-act.service ] && [ -s "$d/act.busy" ]; then
+      n=$(( $(cat "$d/act.busy") - 1 ))
+      if [ "$n" -gt 0 ]; then echo "$n" > "$d/act.busy"; else rm -f "$d/act.busy"; fi
+      echo activating
+      exit 3
+    fi
     st=$(state "${1-}")
     if [ "$st" = active ] && [ "${1-}" = auto-sec-login-watch.service ]; then touch "${LAB_BEATS:?}/watch.alive"; fi
     if [ "$st" = active ] && [ "${1-}" = auto-sec-breakin-watch.service ]; then breakin_beat; fi
@@ -88,13 +123,18 @@ case $cmd in
         auto-sec-login-watch.service) touch "${LAB_BEATS:?}/watch.alive" ;;
         auto-sec-breakin-watch.service)
           if [ -n "${LAB_BREAKIN_DOWN:-}" ]; then echo failed > "$d/unit.$u"; else breakin_beat; fi ;;
+        auto-sec-buttons.service)
+          if [ -n "${LAB_LISTENER_DOWN:-}" ]; then stop_listener; echo failed > "$d/unit.$u"; else start_listener; fi ;;
       esac
     done ;;
   stop)
     for u in "$@"; do
       mark_age "$u"
       rm -f "$d/unit.$u"
-      case $u in auto-sec-alert.service) stop_sender ;; esac
+      case $u in
+        auto-sec-alert.service) stop_sender ;;
+        auto-sec-buttons.service) stop_listener ;;
+      esac
     done ;;
   daemon-reload | reset-failed) ;;
   *) exit 1 ;;

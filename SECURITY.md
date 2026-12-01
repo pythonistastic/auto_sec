@@ -37,6 +37,10 @@ In scope, roughly in order of severity:
   data.
 - **Lockout** — a change that can leave an operator unable to reach their own server, or
   that writes a config whose effect differs from what it reports.
+- **A button that is not yours (0.9)** — any way to make the acting program act without
+  a press from an account that may press, to make a button do something other than its
+  alert said, or to make it stop a unit or lock a key that the never-stop list and the
+  quiet keys protect. See "What the buttons read, write and do" below.
 - **Secret disclosure** — tokens or keys reaching logs, `ps`, world-readable files, or a
   client-facing report.
 - **False assurance** — the tool, or the generated client report, claiming a control is
@@ -303,7 +307,9 @@ a strict pattern check or a filter (printable ASCII, braces replaced by `?`).
   a file for you, written only on the controller (`reports/`, 0600), never on the server
   and never read by auto_sec again. (0.8 adds two more texts from the server to the
   report, under the same filter: what the break-in watcher learned and the watched
-  places that changed. See "What break-in alerts read and write" below.)
+  places that changed. See "What break-in alerts read and write" below. 0.9 adds one
+  more: the last 10 lines of what the buttons did. See "What the buttons read, write and
+  do" below.)
 
 ### What login alerts read and write (role 08, 0.7)
 
@@ -675,6 +681,159 @@ The limits:
   alerts are not a defence against root, and where a web app runs as root, a hole in it
   gives root at once.
 - Break-in alerts notice a break-in after its first command. They do not prevent one.
+
+### What the buttons read, write and do (role 08, 0.9)
+
+The buttons are off unless `detection_buttons: true` is set (with
+`detection_enabled: true`). They differ from everything before them in one point: **a
+program of auto_sec now acts on the server.** It ends a login session, stops a service,
+turns a key line into a comment and asks fail2ban to block an address. And the wish to do
+so arrives from the internet, as a press in Telegram. Everything below follows from that.
+
+**The three pieces, and what each can do.** They are three units with different rights.
+They are kept apart on purpose: do not merge them.
+
+| Piece | Runs as | Network | May write | What it decides |
+|---|---|---|---|---|
+| The sender (`auto-sec-alert.service`, as before) | root, system read-only | yes: it sends the messages | `/var/spool/auto-sec`, `/var/lib/auto-sec/detect` | **What a button does.** It writes one record per button when the alert goes out |
+| The listener (`auto-sec-buttons.service`, new) | root without any of root's special rights | yes: it asks Telegram for presses (internet sockets only, no local socket) | `/var/spool/auto-sec/orders`, `/var/lib/auto-sec/detect/listen` and nowhere else | Only **that** a button was pressed, and by whom |
+| The acting program (`auto-sec-act.service`, new, started by `auto-sec-act.path` when an order waits) | root | none (`IPAddressDeny=any`) | everything root may write: it edits key files in the homes | Whether to act, after it has checked the order against the sender's record |
+
+- **The sender** writes `/var/lib/auto-sec/detect/actions/<code>.json` (0600 in a 0700
+  folder) for each button: the kind (`not_me`, `stop_unit`, `lock_key`) and what it is
+  about, from the server's own facts: the account, the process id and the session of a
+  login, its address, how it was made, the key's fingerprint, the unit's name. The code is
+  16 random bytes. A record counts for 24 hours, and 200 are kept at most. The sender
+  also keeps the last SSH and console logins in `logins.json` in its own folder.
+- **The listener** is the one program of auto_sec that takes in what people send through
+  Telegram. (The sender reads only Telegram's short answer to a message of its own.) Of
+  Telegram's answers it takes only presses of buttons. A press counts only when it comes
+  from the chat of the alerts and from an account that may press, names a button of the
+  form `a:`, `y:` or `n:` plus 32 hex digits, and that button's record is there, not
+  older than 24 hours and not used. The second tap ("Yes") must come from the same
+  account within a minute. Then it writes an order
+  (`/var/spool/auto-sec/orders/o.<id>.ord`): the code, the number and the first name of
+  the account that pressed (cleaned, 40 characters), and the time. **Nothing else is in
+  an order.** Its unit gives it no capability at all (it cannot read a file that belongs
+  to another account and is closed to others, and it cannot look into the processes of
+  other accounts or of the system's services), no local socket, a read-only system, a
+  list of places that are not there for it (`/etc/shadow`, sudo's rules, the SSH
+  server's keys, web certificates, VPN keys, containers, backups, logs, other services'
+  secrets, the folders where web apps usually live, and the shared places in `/dev`),
+  and 100 MB of memory. Why no local socket: root is root for systemd, D-Bus, Docker or
+  a database even without capabilities, and they all take requests over local sockets.
+  The listener cannot open one. The one line of its unit that must talk to systemd (it
+  starts the "the watcher was stopped" message) is run by systemd outside these limits. It can read the
+  records, to show a button's label, and it cannot change one. It must read
+  `/etc/auto-sec/detect.conf`, so it holds the bot's token.
+- **The acting program** has no network. It takes three things from an order and nothing
+  else: which button, who pressed, when. **What to do it reads from the sender's
+  record, never from the order**, and it checks every value of the record again. Before
+  it does anything it makes a file `<code>.done`, so an action happens at most once. An
+  order that waited longer than 10 minutes is not acted on. It refuses a unit on the
+  never-stop list (SSH, the consoles, a VPN, systemd's own units, the network, the
+  firewall, the disks, auto_sec's own, your `detection_buttons_never_stop`, and every
+  unit that is not a `.service`) and never locks a quiet key or a key in
+  `detection_buttons_never_lock`. It starts other programs only as a list of words it
+  put together itself: no shell, a clean environment, a time limit, and only from
+  `/usr/bin`, `/usr/sbin`, `/bin` and `/sbin`. Those programs are `systemctl` (`is-active`,
+  `stop`), `loginctl` (`list-sessions`, `show-session`, `terminate-session`), `sshd -T`
+  (to learn where an account's key file is) and `fail2ban-client` (`status sshd`,
+  `set sshd banip`, and `unbanip` for an undo). **No text from Telegram, from an event or
+  from a record is ever run.** It never sends a signal to a process itself, and it never
+  deletes a file of yours. Locking a key turns its line into a comment; no line is
+  removed, and no link on the way to a key file is followed. It is not shut into folders
+  of its own like the other units, because it must edit key files in the homes and talk
+  to systemd, logind and fail2ban. What it did, and how to undo it, is kept in
+  `/var/lib/auto-sec/act` (0700 root).
+
+**What a run reads**, on top of what it reads for login alerts and break-in alerts. All
+of it is only compared, shown, or used to refuse a run. There is **one documented
+exception, for file content**: the last lines of the acting program's log go into the
+report.
+
+- **auto_sec's own files.** The same shell command as before also looks at the four
+  files of the buttons (the acting program and three unit files), their four folders and
+  their two boot links: absent, a file (SHA-256, and a yes or no about the header line), a
+  folder (mode and owner) or a link.
+- **Three more values of the status.** Of `auto-sec-detect status --json` the run also
+  takes one of two fixed words about the buttons (`on`, `dead`; anything else counts as
+  off), one line of text (shown in the plan's notes and the report after the usual
+  filter) and a count of the accounts that may press (a number from 0 to 100000; a value
+  that is no number counts as 0). After an install with the buttons on the run asks
+  again until the answer is `on`, and once more a moment later (M08-8).
+- **fail2ban, one yes or no.** Only with the buttons on and
+  `detection_buttons_block: true`, the preflight runs `fail2ban-client status sshd` on
+  the server and takes its exit code: is the jail `sshd` active? What fail2ban prints
+  (its list of blocked addresses) is thrown away on the server and never comes back. The
+  answer only decides whether a note is shown (N08-13).
+- **What the buttons did (the exception).** Only when the report is part of the run and
+  the acting program's folder is there, the preflight reads the last 10 lines of
+  `/var/lib/auto-sec/act/done.log`, 300 characters of each. A line holds a time, the
+  first 8 characters of a button's code, the kind, the number of the Telegram account
+  that pressed, and the outcome. They are written into the report after the same filter
+  as the report's other texts (printable ASCII, a backtick becomes `'`, braces become
+  `?`), inside a code block. The outcome can hold a unit's name or a path, which
+  somebody on the server may have chosen, so this is host text in a file. The file is
+  for you to read, written only on the controller (`reports/`, 0600), never on the
+  server, and auto_sec never reads it again.
+- **During a removal:** one fixed word from the wait for the acting program (`idle`), or
+  one of two fixed lines that begin with `left:`. Anything else is not shown.
+
+**What the run writes on the server** is in the plan before the first file is written.
+`/etc/auto-sec/detect.conf` gets five more lines from your variables, each checked for
+its shape before any connection: a yes or no, numbers of Telegram accounts (R08-13),
+fingerprints (R08-14), unit names that match a strict pattern (R08-15), a yes or no. The
+plan names the accounts that may press by their numbers, so that the plan id, and with
+it your OK, belongs to exactly these accounts. The report shows only how many there
+are. **The run itself never ends a session, stops a service of yours, edits a key file
+or blocks an address.** Only the acting program does, and only after a press.
+
+**What goes to Telegram:** the label of a button and its code; a short answer to the one
+who pressed (to an account that may not press: that fact, the server's label and that
+account's own number, at most once a minute); and the result of a press: the label, what
+it was about (the account, the address and the time of a login, a unit's name, a key's
+fingerprint), the first name and the number of the account that pressed, and what was
+and was not done. Every value is cut to printable ASCII and a fixed length first.
+
+**The trust boundary.**
+
+- **Telegram is trusted for one thing: who pressed.** The listener asks
+  `api.telegram.org` over TLS and believes what the answer says about the account and
+  the chat of a press. Whoever can answer in Telegram's place, or takes over your
+  Telegram account, can press.
+- **What a press can do is bounded by the alerts that were sent.** A press can only name
+  a button that this server offered in the last 24 hours. It cannot name a target, and it
+  carries no text that is used. So somebody with your Telegram account can end the
+  logins, lock the keys and stop the services that your alerts of the last day named,
+  each once. Among those can be your own login: its key is then locked and its address
+  blocked. The quiet keys and the never-stop list are not open to that.
+- **Whoever holds the bot's token** (it is in `detect.conf`, 0600 root) can send messages
+  in the bot's name and can ask Telegram for the presses in the listener's place, which
+  stops the buttons (the checker says so after 10 minutes). They cannot hand the
+  listener a press: a press reaches it only in Telegram's answer to its own question.
+- **An account on the server that is not root** cannot write an order, a record or the
+  acting program's folder (all 0700 root). What it can do is cause an alert: log in, or
+  make a service it controls start a command line. The button under that alert is about
+  that login or that service, and you decide whether to press it. The values in the
+  record come from the journal, from systemd and from logind, not from the text of a
+  message, and each is checked for its shape.
+- **Somebody who took over the listener** (through a flaw in how it reads Telegram's
+  answers, say) could write orders for the buttons that are there, and so press them.
+  They could not make a button, and not change what one does. They could read what a
+  root process without capabilities can read outside the closed places, they could
+  connect to the TCP and UDP ports that are open on the server itself (a database that
+  trusts every local connection would be open to them; systemd, D-Bus and Docker would
+  not, because those listen on local sockets), and they would hold the bot's token. The
+  list of closed places is never complete. A listener that runs as an account of its
+  own, not as root, would close most of this. It is not built yet.
+- **What root on the server can do:** everything. Switch the buttons off, change the
+  programs, undo a lock. The buttons are no defence against root, and they do nothing
+  until you have seen the message and pressed.
+- A button ends what is still running. It does not undo what was already done on the
+  server.
+- The tests never call the real Telegram, and in the lab nothing is really stopped,
+  ended or blocked: every tool that acts is a stand-in there.
 
 A new use of host data as an argument, a value or file content needs the same kind of
 written exception here, and a review. Treat anything else that crosses this line as a

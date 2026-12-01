@@ -1,7 +1,7 @@
 ---
 # LAB ONLY (tests/detection/semantics/run.sh). Role 08 as site.yml wires it,
 # run unprivileged against a lab tree instead of /:
-#   pre_tasks  08-detection vars (R08-1, R08-2, R08-9, R08-10, value
+#   pre_tasks  08-detection vars (R08-1, R08-2, R08-9 to R08-15, value
 #              shapes), legacy, preflight (reads, the PAM trial, the kernel
 #              probe, refusals, plan lines), then the run plan (00-plan:
 #              plan id, approval, plan only)
@@ -17,7 +17,11 @@
 # break-in watcher (groups a12 to a15) cannot run without root: the kernel
 # probe is stubs/probe.sh, the unit is "started" by the systemctl stub,
 # and the REAL auto-sec-breakin answers status and learned from the lab
-# tree (--root). Facts go to <lab_out> as JSON.
+# tree (--root). The buttons (groups a17 to a20): the systemctl stub
+# starts the REAL listener (auto-sec-detect --root <lab> listen), which
+# asks the fake Telegram; stubs/fail2ban-client answers the question about
+# the jail sshd; the acting program is installed and never started (what
+# it does is tested in test_buttons.py). Facts go to <lab_out> as JSON.
 - name: Role 08 (login alerts and break-in alerts) against a lab tree
   hosts: localhost
   connection: local
@@ -64,7 +68,9 @@
               'plan': _det_plan | dict2items | rejectattr('key', 'equalto', 'now') | items2dict,
               'status': _det_status, 'bk_status': _det_bk_status, 'bk_report': _det_bk_report,
               'bk_learned': _det_bk_learned, 'bk_quiet': _det_bk_quiet,
-              'breakin_on': _det_breakin_on | bool, 'breakin_there': _det_breakin_there | bool} | to_nice_json }}
+              'breakin_on': _det_breakin_on | bool, 'breakin_there': _det_breakin_there | bool,
+              'btn_report': _det_btn_report, 'btn_log': _det_btn_log, 'buttons_on': _det_buttons_on | bool,
+              'buttons_inst': _det_buttons_inst | bool, 'buttons_there': _det_buttons_there | bool} | to_nice_json }}
 
     - name: "Pre-task 8: the plan"
       ansible.builtin.import_role:
@@ -90,4 +96,4 @@
         content: >-
           {{ {'report': _det_report, 'status': _det_status, 'plan_id': _plan_id | default(''),
               'bk_status': _det_bk_status, 'bk_report': _det_bk_report, 'bk_learned': _det_bk_learned,
-              'bk_quiet': _det_bk_quiet} | to_nice_json }}
+              'bk_quiet': _det_bk_quiet, 'btn_report': _det_btn_report, 'btn_log': _det_btn_log} | to_nice_json }}

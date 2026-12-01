@@ -33,6 +33,12 @@
 # sender's notes about each login. To take out the break-in part alone
 # and keep login alerts, there is -e detection_breakin_remove=true
 # (breakin-remove.yml).
+# The buttons (0.9) go with it too when they are installed: the acting
+# program, the three units and two links, the four folders and the list of
+# the last logins. Their units are stopped first, in an order that loses
+# no press (buttons-stop.yml). What a button did stays as it is (N08-16).
+# To take out the buttons alone there is -e detection_buttons_remove=true
+# (buttons-remove.yml).
 # What stays: the automatic undo (role 02's guard) and its boot unit, which
 # roles 02 and 03 use too; and two folders that others may share, when
 # they are empty: /var/lib/auto-sec and
@@ -94,12 +100,24 @@
       vars:
         _det_pam_do: remove
 
+    # The units of the buttons first, where something of them is installed:
+    # the listener, then the acting program when it has finished an order
+    # it is working on. The sender still runs at that moment, so the
+    # result of that order still goes out.
+    - name: "Detection removal X4: the units of the buttons first"
+      when: (_det_plan.rm_stop | select('in', _det_buttons_units) | list | length > 0) or (_det_plan.rm_job | default(false) | bool)
+      ansible.builtin.include_tasks:
+        file: buttons-stop.yml
+      vars:
+        _det_btn_stop: "{{ _det_plan.rm_stop | select('in', _det_buttons_units) | list }}"
+        _det_btn_job: "{{ _det_plan.rm_job | default(false) | bool }}"
+
     # (The break-in watcher only where something of it is installed: the
     # plan lists the same units.)
     - name: "Detection removal X4: stop auto_sec's detection units"
       ansible.builtin.command:
         argv: >-
-          {{ [_det_systemctl, 'stop'] + (_det_plan.rm_stop | reverse | list)
+          {{ [_det_systemctl, 'stop'] + (_det_plan.rm_stop | reject('in', _det_buttons_units) | reverse | list)
              + ['auto-sec-alive.service', 'auto-sec-check.service'] }}
       register: _det_rm_stop
       changed_when: true
@@ -135,7 +153,8 @@
         argv: >-
           {{ [_det_systemctl, 'reset-failed', 'auto-sec-notify@*.service']
              + (_det_plan.rm_stop | reverse | list)
-             + ['auto-sec-alive.service', 'auto-sec-check.service'] }}
+             + ['auto-sec-alive.service', 'auto-sec-check.service']
+             + ([_det_buttons_job] if (_det_plan.rm_job | default(false) | bool) else []) }}
       changed_when: false
       failed_when: false
 
@@ -158,7 +177,7 @@
               | map('extract', _det_targets) | map(attribute='dest') | list)
              + (_det_run | map(attribute='unit') | select('in', _det_now | dict2items | rejectattr('value.type', 'equalto', 'absent') | map(attribute='key') | list) | list)
              + ([_det_profile] if (_det_now.profile.type | default('absent')) != 'absent' else [])
-             + (([_det_queue, _det_logins] + _det_breakin_dirs)
+             + (([_det_queue, _det_logins] + _det_breakin_dirs + _det_buttons_dirs)
                 | select('in', _det_now | dict2items | rejectattr('value.type', 'equalto', 'absent') | map(attribute='key') | list) | list) }}
 
     - name: "Detection removal: done"
@@ -173,6 +192,11 @@
           {{ 'taken out by this run (-e detection_remove=true)'
              if (_det_plan.rm_files | select('in', _det_breakin_only) | list | length > 0)
              else 'off (detection_breakin: false): no break-in alerts from auto_sec on this server' }}
+        _det_btn_log: []
+        _det_btn_report: >-
+          {{ 'taken out by this run (-e detection_remove=true)'
+             if (_det_plan.rm_files | select('in', _det_buttons_only) | list | length > 0)
+             else "off (detection_buttons: false): no buttons under auto_sec's alerts on this server" }}
 
     - name: "Detection removal: result"
       ansible.builtin.debug:

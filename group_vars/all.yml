@@ -338,7 +338,8 @@ app_dir: "/opt/app"
 # Off on every server, existing or new. With true, the server sends a
 # Telegram message for every login that is not on your quiet list: on the
 # console, over SSH, with su, sudo -i, sudo -s and Webmin. It only tells
-# you. It never ends a session, bans an address or locks an account.
+# you. It never ends a session, bans an address or locks an account. (With
+# the buttons of 0.9, further down, you can do that from the message.)
 # It needs telegram_bot_token and telegram_chat_id (the run stops without
 # them, R08-1). Every run then says "detection: on, last alive message
 # <time>" or "detection: DEAD since <time>" in the plan and the report.
@@ -402,7 +403,8 @@ detection_remove: false
 #   - something changes in a place intruders use to come back: SSH keys,
 #     accounts, sudo rules, scheduled jobs, services;
 #   - a login runs many inspection commands within a minute.
-# It only tells you. It stops no program and blocks nothing.
+# It only tells you. It stops no program and blocks nothing. (With the
+# buttons of 0.9, further down, you can stop a service from the message.)
 # It needs detection_enabled: true (the run stops without it, R08-9): the
 # messages go out through the sender of the login alerts.
 # The limits: it notices a break-in after its first command, not before.
@@ -444,6 +446,67 @@ detection_breakin_ignore_units: []
 # detection_breakin: false alone removes nothing. To take out everything,
 # login alerts too, use -e detection_remove=true.
 detection_breakin_remove: false
+
+# --- Buttons on the alerts (role 08, new in 0.9) --------------------------
+# Off on every server, existing or new. Until now an alert only tells you.
+# With true, some alerts get buttons, and you can act from the message:
+#   - "Not me" under a login alert: ends that login, locks the SSH key that
+#     was used, and blocks its address for a while (fail2ban's jail sshd);
+#   - "Stop <service>" under a break-in alert: stops that service;
+#   - "Lock this key" under the alert "A new SSH key can log in".
+# Every button asks once more ("Yes" or "No"). Only "Yes" does it, and a
+# message says what was done. One more service asks Telegram whether a
+# button was pressed (outgoing only, no port is opened).
+# It needs detection_enabled: true (the run stops without it, R08-11).
+# "Stop" and "Lock this key" also need detection_breakin: true.
+# One Telegram bot can serve the buttons of one server only: give each
+# server with buttons a bot of its own.
+# The limits: you must see the message and press. A button ends what is
+# still running; it does not undo what was done. A wrong press on your own
+# login locks your own key. Whoever takes over your Telegram account can
+# press, and whoever is root on the server can switch the buttons off.
+# Read "Buttons (0.9)" in the README first.
+detection_buttons: false
+
+# The Telegram accounts that may press, by their numbers. Empty: the chat
+# itself, when telegram_chat_id is a private chat with the bot. In a group
+# or a channel nobody can press until an account is named here (the plan
+# says so, N08-12). To learn your number, press a button once: Telegram
+# then shows "Its number is ...".
+#   - 111111111
+detection_buttons_users: []
+
+# More services that never get a "Stop" button, next to the built-in list
+# (SSH and the consoles, a VPN, systemd's own units, the network, the
+# firewall, the disks, auto_sec's own). For a service that must not go
+# down by a tap, such as your database. Unit names; * and ? are allowed
+# (quote a name that has one).
+#   - postgresql.service
+#   - "pm2-*.service"
+detection_buttons_never_stop: []
+
+# SSH keys that "Not me" never locks: fingerprints as `ssh-keygen -lf
+# key.pub` prints them. The keys in detection_quiet_ssh_keys are never
+# locked anyway. For a key that must keep working whatever is pressed,
+# such as the key of your backup job.
+#   - "SHA256:kYCVg3P00Hi90avKsg7gku5eBXW1oNQSGxCAndEHFOQ"
+detection_buttons_never_lock: []
+
+# true: "Not me" also blocks the address of that login, for fail2ban's ban
+# time, through fail2ban's jail sshd (only when that jail is active: the
+# plan says when it is not, N08-13). Another login of yours from the same
+# address is then cut off too. false: the address is left alone.
+detection_buttons_block: true
+
+# One-off switch: pass with -e on one run, never in host_vars, and only
+# with detection_buttons: false (and detection_enabled: true). Takes the
+# buttons out again: the listener, the acting program, their units and
+# their own files. Login alerts and break-in alerts stay and keep working.
+# The plan lists each file first. detection_buttons: false alone removes
+# nothing: it switches the buttons off and leaves their files in place.
+# A key that a button locked stays locked (see the README for the way
+# back).
+detection_buttons_remove: false
 
 # The detectors of auto_sec 0.1-0.5 (role 09, and role 08's audit rules) did
 # not work as documented (issue #18) and are gone. auto_sec warns when they

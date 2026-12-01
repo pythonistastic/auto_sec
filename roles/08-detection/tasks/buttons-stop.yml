@@ -1,0 +1,86 @@
+---
+# roles/08-detection/tasks/buttons-stop.yml - stop the units of the buttons,
+# in an order that leaves no press half done.
+#
+# Included by buttons-remove.yml (the buttons alone) and by remove.yml
+# (everything of detection), with:
+#   _det_btn_stop  the units of the buttons that are there (from the plan)
+#   _det_btn_job   true: the acting program's own unit is there too
+# Not in --check: the callers do not get here then.
+#
+#   1  The listener goes first. From then on no press is heard, and no new
+#      order is written.
+#   2  An order that was written a moment before is still worked on. The
+#      acting program is NOT stopped in the middle of an order: that could
+#      leave a login ended and its key not locked, with no message about
+#      it. The run waits for it: as long as it is at work (it begins no
+#      new order after 2 minutes, and its unit ends it after 5), and half a
+#      minute for an order that waits and that nobody takes.
+#   3  Then the unit that starts the acting program, and the acting
+#      program's own unit, which is done by now.
+# (When the buttons alone are taken out, the settings say `buttons = false`
+# before the listener is stopped. A press that the listener still takes in
+# those seconds is not acted on, and the acting program says so in a
+# message: "the buttons are switched off on this server. Nothing was
+# done.")
+# What the wait saw comes back as one word, or as one line that begins
+# with "left:". Nothing else of the server is read.
+
+- name: "Detection buttons: stop the listener (no press is heard from now on)"
+  when: "'auto-sec-buttons.service' in _det_btn_stop"
+  ansible.builtin.command:
+    argv: ["{{ _det_systemctl }}", stop, auto-sec-buttons.service]
+  changed_when: true
+  failed_when: false
+
+- name: "Detection buttons: let the acting program finish an order it is working on"
+  when: ('auto-sec-act.path' in _det_btn_stop) or (_det_btn_job | bool)
+  ansible.builtin.command:
+    argv:
+      - sh
+      - -c
+      - |
+        ctl=$1; job=$2; dir=$3; n=0; lone=0
+        while [ "$n" -lt 150 ]; do
+          st=$("$ctl" is-active "$job" 2>/dev/null)
+          waits=0
+          for f in "$dir"/o.*.ord; do
+            if [ -e "$f" ]; then waits=1; break; fi
+          done
+          case $st in
+            activating | deactivating | active | reloading) lone=0 ;;
+            *)
+              if [ "$waits" = 0 ]; then echo idle; exit 0; fi
+              lone=$((lone + 1))
+              if [ "$lone" -ge 15 ]; then echo "left: an order waited and the acting program did not take it"; exit 0; fi ;;
+          esac
+          sleep 2
+          n=$((n + 1))
+        done
+        echo "left: the acting program was still at work after 5 minutes"
+      - sh
+      - "{{ _det_systemctl }}"
+      - "{{ _det_buttons_job }}"
+      - "{{ _det_orders }}"
+  register: _det_btn_wait
+  changed_when: false
+  failed_when: false
+
+- name: "Detection buttons: the acting program did not come to an end"
+  when:
+    - _det_btn_wait is not skipped
+    - (_det_btn_wait.stdout | default('') | trim) != 'idle'
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: {{ (_det_btn_wait.stdout_lines | default([]) | select('match', '^left: [a-z0-9 ]{1,80}$') | first | default('left: the wait gave no answer'))[6:] }}
+      on {{ inventory_hostname }}. A button that was pressed in the last minutes may not have been acted on:
+      look for its result message in your chat. The run goes on.
+
+- name: "Detection buttons: stop the unit that starts the acting program, and the acting program's own unit"
+  when: ('auto-sec-act.path' in _det_btn_stop) or (_det_btn_job | bool)
+  ansible.builtin.command:
+    argv: >-
+      {{ [_det_systemctl, 'stop'] + (['auto-sec-act.path'] if ('auto-sec-act.path' in _det_btn_stop) else [])
+         + ([_det_buttons_job] if (_det_btn_job | bool) else []) }}
+  changed_when: true
+  failed_when: false

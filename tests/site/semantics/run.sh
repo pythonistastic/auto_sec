@@ -25,6 +25,12 @@
 #           detection_breakin (R08-10) or a bad learning time stops at
 #           pre-task 2 (no connection); with login alerts on the checks
 #           pass
+#       s21-s24  the buttons (role 08, 0.9): detection_buttons without
+#           detection_enabled (R08-11), detection_buttons_remove with
+#           detection_buttons (R08-12), an account that is no number
+#           (R08-13), a key that is no fingerprint (R08-14) or a service
+#           that is no unit name (R08-15) stops at pre-task 2 (no
+#           connection); with login alerts on the checks pass
 #   p*  the plan summary (tests/site/semantics/plan.yml) with fixture facts
 #       p1  the canary: every line, "no change", no approval needed
 #       p2-p5  same input: same id; a changed note: same id; a changed item
@@ -43,8 +49,8 @@
 #       drop-in's lines from your values, comments only, the stock-file
 #       migration, role 02 not selected
 #   d*  the defaults that follow autosec_server (group_vars/all.yml), and
-#       fail2ban_slow_scanners, login alerts and break-in alerts, which
-#       are off with both
+#       fail2ban_slow_scanners, login alerts, break-in alerts and the
+#       buttons, which are off with both
 #   t*  tests/site/semantics/static.py on the repository, and on a copy
 #       with one planted violation per check (each must FAIL)
 # Usage: tests/site/semantics/run.sh [--ansible PLAYBOOK]... [--keep]
@@ -185,6 +191,24 @@ for PB in "${ANSIBLES[@]}"; do
   L=$W/$tag-s20.log; rc=$(site "$L" three.yml -l h1 "${TG[@]}" -e detection_breakin=true -e detection_breakin_learning_days=0)
   [ "$rc" != 0 ] && has "$L" "detection_breakin_learning_days must be a whole number from 1 to 30" && ! has "$L" UNREACHABLE
   ok "$tag s20: a learning time of 0 days stops before any connection" $?
+  # The buttons (role 08, 0.9): the same pre-task.
+  L=$W/$tag-s21.log; rc=$(site "$L" three.yml -l h1 -e detection_buttons=true)
+  [ "$rc" != 0 ] && has "$L" "[R08-11]" && ! has "$L" UNREACHABLE
+  ok "$tag s21: the buttons without login alerts: R08-11, no connection" $?
+  L=$W/$tag-s21b.log; rc=$(site "$L" three.yml -l h1 "${TG[@]}" -e detection_buttons=true -e '{"detection_buttons_users": [111111111]}')
+  [ "$rc" != 0 ] && ! has "$L" "[R08-" && first_connect_task "$L" | grep -q 'R00-3'
+  ok "$tag s21b: with login alerts on the variable checks pass; first connection at R00-3" $?
+  L=$W/$tag-s22.log; rc=$(site "$L" three.yml -l h1 "${TG[@]}" -e detection_buttons=true -e detection_buttons_remove=true)
+  [ "$rc" != 0 ] && has "$L" "[R08-12]" && ! has "$L" UNREACHABLE
+  ok "$tag s22: detection_buttons_remove together with detection_buttons: R08-12, no connection" $?
+  L=$W/$tag-s23.log; rc=$(site "$L" three.yml -l h1 "${TG[@]}" -e detection_buttons=true -e '{"detection_buttons_users": ["@owner"]}')
+  [ "$rc" != 0 ] && has "$L" "[R08-13] detection_buttons_users item 1 is not the number of a Telegram account" && ! has "$L" UNREACHABLE
+  ok "$tag s23: an account that is not a number: R08-13, no connection" $?
+  L=$W/$tag-s24.log; rc=$(site "$L" three.yml -l h1 "${TG[@]}" -e detection_buttons=true \
+    -e '{"detection_buttons_never_lock": ["SHA256:short"], "detection_buttons_never_stop": ["my service"]}')
+  [ "$rc" != 0 ] && has "$L" "[R08-14] detection_buttons_never_lock item 1 is not a fingerprint" \
+    && has "$L" "[R08-15] detection_buttons_never_stop item 1 is not a unit name" && ! has "$L" UNREACHABLE
+  ok "$tag s24: a key that is no fingerprint and a service that is no unit name: R08-14 and R08-15, no connection" $?
 
   # --- p: the plan summary ---------------------------------------------------------
   rc=$(plan p1 canary -e @cases/canary.json); F=$W/$tag-p1.json
@@ -367,6 +391,9 @@ PYQ
   det='[d["detection_enabled"], d["detection_breakin"], d["detection_breakin_remove"]]'
   [ "$(js "$W/$tag-d1.json" "$det")" = "['False', 'False', 'False']" ] && [ "$(js "$W/$tag-d2.json" "$det")" = "['False', 'False', 'False']" ]
   ok "$tag d7: login alerts and break-in alerts are off with existing and with new" $?
+  btn='[d["detection_buttons"], d["detection_buttons_remove"], d["detection_buttons_block"], d["detection_buttons_users"]]'
+  [ "$(js "$W/$tag-d1.json" "$btn")" = "['False', 'False', 'True', []]" ] && [ "$(js "$W/$tag-d2.json" "$btn")" = "['False', 'False', 'True', []]" ]
+  ok "$tag d8: the buttons are off with existing and with new, and no account is named" $?
 done
 
 # --- x: the plan id does not depend on the ansible-core version -----------------------

@@ -12,8 +12,12 @@
 # when detection is installed, and the trial of the PAM change on a copy
 # (pam-trial.yml). For the break-in alerts (0.8): the kernel probe when
 # they are wanted (R08-8), and `auto-sec-breakin status --json` and
-# `learned --json` when they are installed. It writes only scratch copies
-# under /run/auto-sec (tmpfs, root only, removed again).
+# `learned --json` when they are installed. For the buttons (0.9): three
+# more values of `auto-sec-detect status --json`; fail2ban's yes or no to
+# "is the jail sshd active?" when "Not me" is to block an address (N08-13);
+# and, for the report, the last 10 lines of what the acting program wrote
+# down. It writes only scratch copies under /run/auto-sec (tmpfs, root
+# only, removed again).
 #
 #   R08-3  a file with one of auto_sec's names that auto_sec did not write
 #   R08-4  python3, journalctl or systemctl is missing
@@ -30,7 +34,8 @@
 #   _det_apply      bool  role 08 main installs or changes something
 #   _det_do_remove  bool  role 08 main takes detection out
 #   _det_plan       dict  what main does (write, dirs, links, reload, units,
-#                         pam, test, breakin, bk_fresh, bk_rm, now)
+#                         pam, test, breakin, bk_fresh, bk_rm, buttons,
+#                         buttons_on, btn_fresh, btn_listen, btn_rm, now)
 #   _det_status     dict  auto-sec-detect's own status (filtered)
 #   _det_report     str   one line for the report (role 10)
 #   _det_breakin_there  bool  the break-in watcher of an earlier run is there
@@ -39,6 +44,10 @@
 #   _det_bk_report  str   the break-in line for the report
 #   _det_bk_learned list  what the watcher learned, as lines for the report
 #   _det_bk_quiet   list  watched places that changed and sent no alert then
+#   _det_buttons_there  bool  the buttons of an earlier run are there
+#   _det_buttons_inst  bool  the files of the buttons are part of this run's install
+#   _det_btn_report  str   the buttons' line for the report
+#   _det_btn_log    list  the last lines of the acting program's log, for the report
 #   _plan_08        list  plan items {role, part, do, what, note}
 #   _plan_08_notes  list  the status line and the notes, shown under the plan
 
@@ -91,6 +100,10 @@
         # and carries auto_sec's header line.
         _det_breakin_there: >-
           {{ (_det_now.breakin_watch.type | default('absent')) == 'file' and (_det_now.breakin_watch.own | default(false) | bool) }}
+        # The buttons of an earlier run: the listener's unit file is there
+        # and carries auto_sec's header line.
+        _det_buttons_there: >-
+          {{ (_det_now.listener.type | default('absent')) == 'file' and (_det_now.listener.own | default(false) | bool) }}
 
     # false removes nothing: a break-in watcher that an earlier run
     # installed stays part of the install and is kept up to date. Only
@@ -99,6 +112,18 @@
       ansible.builtin.set_fact:
         _det_breakin_on: >-
           {{ ((_det_breakin_wanted | bool) or (_det_breakin_there | bool)) and not (_det_breakin_remove | bool) }}
+
+    # The buttons differ in one point. false removes nothing here either:
+    # the files and the units of an earlier run stay and are kept up to
+    # date, and only -e detection_buttons_remove=true takes them out. But
+    # false switches them off: the settings then say `buttons = false`
+    # (_det_buttons_on, from vars.yml), so no alert gets a button, the
+    # listener asks Telegram nothing and the acting program drops an order.
+    # A feature that acts on the server must stop when you say false.
+    - name: "Detection preflight: are the buttons part of this run?"
+      ansible.builtin.set_fact:
+        _det_buttons_inst: >-
+          {{ ((_det_buttons_wanted | bool) or (_det_buttons_there | bool)) and not (_det_buttons_remove | bool) }}
 
     # Detection's own answer to "are you alive?". Only when both the
     # program and its settings are auto_sec's own files.
@@ -127,6 +152,43 @@
           mode: "{{ _det_st_raw.mode if (_det_st_raw.mode | default('')) in ['hook+journal', 'journal'] else '' }}"
           test_mode: "{{ _det_st_raw.test_mode | default(false) | bool }}"
           last_hook: "{{ _det_st_raw.last_hook | default(0) | int }}"
+          # The buttons (0.9): a fixed word, one line of text, and a count.
+          # A program from before 0.9 has none of the three: off.
+          buttons: "{{ _det_st_raw.buttons_verdict if (_det_st_raw.buttons_verdict | default('')) in ['on', 'dead'] else 'off' }}"
+          buttons_line: "{{ _det_st_raw.buttons_line | default('') | string | regex_replace('[^ -~]', '?') | regex_replace('[{}]', '?') | truncate(300) }}"
+          may_press: "{{ [[_det_st_raw.buttons_may_press | default(0) | int(0), 0] | max, 100000] | min }}"
+
+    # For the report only (role 10): the last 10 lines of what the acting
+    # program of the buttons wrote down (a time, the first 8 characters of
+    # a button's code, the kind, who pressed, what happened). Not read when
+    # the tags leave the report out. Only when its folder is there, and
+    # only from a plain file. Of each line the first 300 characters come
+    # back, and they are cleaned below.
+    - name: "Detection preflight: what the buttons did lately (read-only, for the report)"
+      when:
+        - (_det_now[_det_act_state].type | default('absent')) == 'dir'
+        - (_sel_10 | default(true) | bool) and (_layer_10 | default(true) | bool)
+      ansible.builtin.command:
+        argv:
+          - sh
+          - -c
+          - 'if [ -f "$1" ] && [ ! -L "$1" ]; then tail -n 10 -- "$1" | cut -c 1-300; fi'
+          - sh
+          - "{{ _det_act_state }}/done.log"
+      register: _det_pf_btn_log
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: "Detection preflight: remember those lines"
+      when: _det_pf_btn_log is not skipped
+      ansible.builtin.set_fact:
+        _det_btn_log: >-
+          {%- set out = [] -%}
+          {%- for ln in (_det_pf_btn_log.stdout_lines | default([]))[-10:] if ln is string and (ln | trim | length) > 0 -%}
+          {%- set _ = out.append((ln | regex_replace('[^ -~]', '?') | regex_replace('[{}]', '?'))[:300]) -%}
+          {%- endfor -%}
+          {{ out }}
 
     # The break-in watcher's own answer, only when its program and its
     # settings are auto_sec's own files. Of the answer: three fixed words,
@@ -423,6 +485,18 @@
           breakin: "{{ _det_breakin_on | bool }}"
           bk_fresh: "{{ (_det_breakin_on | bool) and (_det_bk_files | length == 0) }}"
           bk_rm: "{{ _det_bk_rm }}"
+          # The buttons: their files are part of this run's install; the
+          # settings say `buttons = true` after this run; installed for the
+          # first time; the server begins to ask Telegram for presses with
+          # this run (the settings are written, and its own status does
+          # not say that it asks already); and what
+          # -e detection_buttons_remove=true takes out.
+          buttons: "{{ _det_buttons_inst | bool }}"
+          buttons_on: "{{ _det_buttons_on | bool }}"
+          btn_fresh: "{{ (_det_buttons_inst | bool) and (_det_btn_files | length == 0) }}"
+          btn_listen: >-
+            {{ (_det_buttons_on | bool) and ('conf' in _det_write) and (_det_status.buttons | default('off')) not in ['on', 'dead'] }}
+          btn_rm: "{{ _det_btn_rm }}"
           now: "{{ _det_now }}"
       vars:
         _det_new: "{{ dict(_det_names | zip(_det_pf_sim.results | map(attribute='stat') | map(attribute='checksum'))) }}"
@@ -461,6 +535,25 @@
             {%- if _det_unit_file[u] in _det_bk_rm_files or u in _det_bk_rm_links -%}{%- set _ = out.append(u) -%}{%- endif -%}
             {%- endfor -%}
             {{ out }}
+        # The files of the buttons that are on the server now.
+        _det_btn_files: "{{ _det_buttons_only | select('in', _det_there_files) | list }}"
+        # What the removal of the buttons takes out: all of it empty unless
+        # -e detection_buttons_remove=true was passed. The listener is
+        # stopped first, then the unit that starts the acting program, and
+        # the acting program's own unit last (job: it is there to stop).
+        _det_btn_rm_links: "{{ (_det_buttons_units | select('in', _det_there_links) | list) if (_det_buttons_remove | bool) else [] }}"
+        _det_btn_rm_files: "{{ (_det_btn_files | reverse | list) if (_det_buttons_remove | bool) else [] }}"
+        _det_btn_rm:
+          files: "{{ _det_btn_rm_files }}"
+          links: "{{ _det_btn_rm_links }}"
+          dirs: "{{ (_det_buttons_dirs | select('in', _det_there_dirs) | list) if (_det_buttons_remove | bool) else [] }}"
+          stop: >-
+            {%- set out = [] -%}
+            {%- for u in _det_buttons_units | reverse -%}
+            {%- if _det_unit_file[u] in _det_btn_rm_files or u in _det_btn_rm_links -%}{%- set _ = out.append(u) -%}{%- endif -%}
+            {%- endfor -%}
+            {{ out }}
+          job: "{{ 'act_service' in _det_btn_rm_files }}"
         # A unit file that is replaced needs a daemon-reload; a new one does not.
         _det_reload: >-
           {{ _det_write | select('in', _det_unit_names) | map('extract', _det_now) | selectattr('type', 'equalto', 'file') | list | length > 0 }}
@@ -486,13 +579,16 @@
           {{ out }}
         _det_changes: >-
           {{ (_det_write | length > 0) or (_det_unit_do | length > 0) or ((_det_hook_wanted | bool) and (_det_pam_change | bool))
-             or ((_det_bk_rm_files | length > 0) or (_det_bk_rm_links | length > 0)) }}
+             or ((_det_bk_rm_files | length > 0) or (_det_bk_rm_links | length > 0))
+             or ((_det_btn_rm_files | length > 0) or (_det_btn_rm_links | length > 0)) }}
         _det_test: "{{ (_det_test_forced | bool) or ((_det_test_install | bool) and (_det_changes | bool)) }}"
 
-    # Also when the break-in watcher's unit is taken out: that ends with a
-    # daemon-reload too.
+    # Also when the break-in watcher's unit or the units of the buttons are
+    # taken out: that ends with a daemon-reload too.
     - name: "Detection preflight: unit edits systemd has not loaded yet"
-      when: (_det_plan.reload | bool) or (_det_plan.bk_rm.stop | length > 0)
+      when: >-
+        (_det_plan.reload | bool) or (_det_plan.bk_rm.stop | length > 0)
+        or (_det_plan.btn_rm.stop | length > 0) or (_det_plan.btn_rm.job | bool)
       ansible.builtin.command:
         argv:
           - sh
@@ -516,7 +612,9 @@
     # undo's boot unit is one: a run that updates it reloads nothing (it is
     # only read at boot), so its edit stays unloaded until the next reload.
     - name: "Detection preflight R08-5: a daemon-reload must not load edits of yours"
-      when: (_det_plan.reload | bool) or (_det_plan.bk_rm.stop | length > 0)
+      when: >-
+        (_det_plan.reload | bool) or (_det_plan.bk_rm.stop | length > 0)
+        or (_det_plan.btn_rm.stop | length > 0) or (_det_plan.btn_rm.job | bool)
       ansible.builtin.assert:
         quiet: true
         that: _det_pending_units | length == 0
@@ -525,7 +623,9 @@
           {{ _det_pending_units | join(', ') }}.
           {{ "Updating auto_sec's detection units needs a daemon-reload, which would load them too."
              if (_det_plan.reload | bool) else
-             "Taking the break-in watcher's unit out ends with a daemon-reload, which would load them too." }}
+             ("Taking the break-in watcher's unit out ends with a daemon-reload, which would load them too."
+              if (_det_plan.bk_rm.stop | length > 0) else
+              "Taking the units of the buttons out ends with a daemon-reload, which would load them too.") }}
           Check them, run sudo systemctl daemon-reload yourself, then run again. Nothing has been changed.
       vars:
         _det_pending_units: >-
@@ -580,7 +680,9 @@
           {{ (_det_plan.write | length > 0) or (_det_plan.dirs | length > 0) or (_det_plan.links | length > 0)
              or (_det_plan.units | length > 0) or (_det_plan.pam | bool) or (_det_plan.test | bool)
              or (_det_plan.bk_rm.files | length > 0) or (_det_plan.bk_rm.links | length > 0)
-             or (_det_plan.bk_rm.dirs | length > 0) }}
+             or (_det_plan.bk_rm.dirs | length > 0)
+             or (_det_plan.btn_rm.files | length > 0) or (_det_plan.btn_rm.links | length > 0)
+             or (_det_plan.btn_rm.dirs | length > 0) }}
 
 # --- Take detection out (-e detection_remove=true) --------------------------------
 
@@ -636,9 +738,11 @@
         ansible_ssh_args: -o AutosecProbe=task-var
         ansible_become: false
 
-    # Everything of detection goes, the break-in part included: its files
-    # are in _det_order, its unit in _det_run, its folder in _det_dirs. The
-    # break-in watcher is stopped only where something of it is there.
+    # Everything of detection goes, the break-in part and the buttons
+    # included: their files are in _det_order, their units in _det_run,
+    # their folders in _det_dirs. The break-in watcher and the units of the
+    # buttons are stopped only where something of them is there (rm_job:
+    # the acting program's own unit is there to stop).
     - name: "Detection preflight: what a removal takes out"
       ansible.builtin.set_fact:
         _det_plan:
@@ -649,11 +753,13 @@
           rm_stop: >-
             {%- set out = [] -%}
             {%- for r in _det_run -%}
-            {%- if r.unit not in _det_breakin_units or _det_unit_file[r.unit] in _det_there_files or r.unit in _det_there_links -%}
+            {%- if r.unit not in (_det_breakin_units + _det_buttons_units) or _det_unit_file[r.unit] in _det_there_files
+                  or r.unit in _det_there_links -%}
             {%- set _ = out.append(r.unit) -%}
             {%- endif -%}
             {%- endfor -%}
             {{ out }}
+          rm_job: "{{ 'act_service' in _det_there_files }}"
           pam: "{{ _det_pam_change | bool }}"
           now: "{{ _det_now }}"
       vars:
@@ -726,6 +832,11 @@
       breakin: false
       bk_fresh: false
       bk_rm: {files: [], links: [], dirs: [], stop: []}
+      buttons: false
+      buttons_on: false
+      btn_fresh: false
+      btn_listen: false
+      btn_rm: {files: [], links: [], dirs: [], stop: [], job: false}
       now: "{{ _det_now }}"
     _det_apply: true
 
@@ -748,6 +859,32 @@
       - sh
       - "{{ _det_webmin_conf }}"
   register: _det_pf_webmin
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+# "Not me" blocks the address of a login through fail2ban's jail sshd, and
+# only when that jail is active: the acting program asks fail2ban the same
+# question at every press. Here it is asked once, for a note in the plan
+# (N08-13). Only the exit code comes back: what fail2ban prints (its list
+# of blocked addresses) stays on the server. The tool is looked for in
+# the system's own folders, in the acting program's order, and nowhere
+# else: a fail2ban-client that the acting program would not find must
+# not count as "active" here.
+- name: "Detection preflight: is fail2ban's jail sshd active? (read-only, for the buttons)"
+  when:
+    - _det_role_runs | bool
+    - _det_want == 'install'
+    - _det_buttons_on | bool
+    - _det_buttons_block | bool
+  ansible.builtin.command:
+    argv:
+      - sh
+      - -c
+      - 'PATH=/usr/bin:/usr/sbin:/bin:/sbin; export PATH; timeout 15 "$1" status sshd >/dev/null 2>&1'
+      - sh
+      - "{{ _det_f2b_client }}"
+  register: _det_pf_f2b
   changed_when: false
   failed_when: false
   check_mode: false
@@ -779,9 +916,22 @@
       {%- set _ = out.append('- ' ~ q) -%}
       {%- endfor -%}
       {%- endif -%}
+      {%- if (_det_status.buttons | default('off')) == 'dead' -%}
+      {%- set _ = out.append('[W08-2] buttons: ' ~ (_det_status.buttons_line | default('DEAD', true)) ~ ". No press is heard until the listener runs again. On the server: sudo auto-sec-detect status") -%}
+      {%- elif (_det_status.buttons | default('off')) == 'on' -%}
+      {%- set _ = out.append('buttons: ' ~ (_det_status.buttons_line | default('on', true))) -%}
+      {%- endif -%}
       {%- if _det_want == 'nothing' and (_det_installed | bool) -%}
       {%- set _ = out.append("[N08-1] login alerts of an earlier run stay on this server and keep working (detection_enabled: false removes nothing). To take them out, run once with -e detection_remove=true: the plan then lists every file and the PAM line that go."
-                             ~ (" The break-in watcher of an earlier run stays and keeps working too, and goes with them." if (_det_breakin_there | bool) else "")) -%}
+                             ~ (" The break-in watcher of an earlier run stays and keeps working too, and goes with them." if (_det_breakin_there | bool) else "")
+                             ~ (" The buttons of an earlier run stay as they are too, and go with them." if (_det_buttons_there | bool) else "")) -%}
+      {%- endif -%}
+      {%- set bp = _det_plan | default({}) -%}
+      {%- if ((bp.btn_rm | default({})).files | default([]) | length > 0) or ((bp.btn_rm | default({})).links | default([]) | length > 0)
+            or ((bp.btn_rm | default({})).dirs | default([]) | length > 0)
+            or (_det_want == 'remove' and ((bp.rm_files | default([]) | select('in', _det_buttons_only) | list | length > 0)
+                                           or (bp.rm_dirs | default([]) | select('in', _det_buttons_dirs) | list | length > 0))) -%}
+      {%- set _ = out.append("[N08-16] taking the buttons out does not undo what a button did. A key that a button locked stays locked: in the key file its line is a comment that begins with \"# auto_sec locked this key\". Before this run, `sudo auto-sec-act undo CODE` puts such a key back (`sudo auto-sec-act list` shows the codes). After it, delete the text in front of the key by hand. An address that a button blocked stays blocked until fail2ban's ban time is over. A service that a button stopped stays stopped until you start it.") -%}
       {%- endif -%}
       {%- if _det_want == 'install' -%}
       {%- if not (_det_hook_wanted | bool) and not (_det_hook_there | default(false) | bool) -%}
@@ -811,6 +961,20 @@
       {%- elif (_det_breakin_there | bool) and not (_det_breakin_remove | bool) -%}
       {%- set _ = out.append("[N08-10] detection_breakin is false, but the break-in watcher of an earlier run is on this server. It stays, keeps working and is kept up to date (false removes nothing). To take it out, run once with -e detection_breakin_remove=true: the plan then lists every file that goes.") -%}
       {%- endif -%}
+      {%- if _det_buttons_on | bool -%}
+      {%- if (_det_buttons_users | length == 0) and (telegram_chat_id | default('') | string) is not match(_det_tg_id_re) -%}
+      {%- set _ = out.append("[N08-12] nobody can press a button yet. telegram_chat_id is not a private chat with the bot (the number of a group or a channel is below zero), and detection_buttons_users names no account. The buttons are shown, and a press does nothing. To learn the number of your account, press a button once: Telegram then shows \"This Telegram account may not press ... Its number is ...\". Put that number into detection_buttons_users and run again.") -%}
+      {%- endif -%}
+      {%- if (_det_buttons_block | bool) and (_det_pf_f2b.rc | default(1)) != 0 -%}
+      {%- set _ = out.append("[N08-13] fail2ban's jail sshd is not active on this server right now. While that is so, \"Not me\" ends the login and locks the key, but it does not block the address, and its result message says so. The acting program asks fail2ban again at every press: once the jail is active, the address is blocked too. If you do not want the address blocked at all, set detection_buttons_block: false.") -%}
+      {%- endif -%}
+      {%- if not (_det_breakin_on | bool) -%}
+      {%- set _ = out.append("[N08-14] the buttons are on without break-in alerts: only \"Not me\" under a login alert will appear. \"Stop <service>\" and \"Lock this key\" belong to the break-in alerts (detection_breakin: true).") -%}
+      {%- endif -%}
+      {%- set _ = out.append("[N08-15] one Telegram bot can serve the buttons of one server only. If the token of this bot is also on another server with the buttons on, the two get in each other's way: a press reaches the wrong server, or none. Give each server with buttons a bot of its own (BotFather).") -%}
+      {%- elif (_det_buttons_there | bool) and not (_det_buttons_remove | bool) -%}
+      {%- set _ = out.append("[N08-17] detection_buttons is false, but the buttons of an earlier run are on this server. Their files and units stay and are kept up to date (false removes nothing), and they are switched off: the settings say buttons = false, so no alert gets a button, the listener asks Telegram nothing, and a press on an old button does nothing. To take them out, run once with -e detection_buttons_remove=true: the plan then lists every file that goes.") -%}
+      {%- endif -%}
       {%- endif -%}
       {{ out }}
 
@@ -832,6 +996,18 @@
       {%- if _det_plan.dirs | length > 0 -%}
       {%- set _ = out.append({'role': '08', 'part': 'detection', 'do': 'write', 'what': 'folders, root only (0700): ' ~ (_det_plan.dirs | join(', ')), 'note': ''}) -%}
       {%- endif -%}
+      {#- The buttons in the line of the settings: who may press is named by number. A plan
+          that only said "2 accounts" would get the same id, and so the same OK, for any two. -#}
+      {%- set kept_keys = [] -%}
+      {%- for fp in _det_buttons_never_lock -%}{%- set _ = kept_keys.append(fp[:11] ~ '...' ~ fp[-6:]) -%}{%- endfor -%}
+      {%- set btn = 'on; may press: '
+                    ~ (('the Telegram account' ~ ('' if (_det_buttons_users | length == 1) else 's') ~ ' ' ~ (_det_buttons_users | join(', ')))
+                       if (_det_buttons_users | length > 0)
+                       else ('the chat itself (a private chat with the bot)'
+                             if ((telegram_chat_id | default('') | string) is match(_det_tg_id_re)) else 'NOBODY yet (N08-12)'))
+                    ~ '; never stopped, next to the built-in list: ' ~ ((_det_buttons_never_stop | join(', ')) or 'none')
+                    ~ '; never locked, next to the quiet keys: ' ~ ((kept_keys | join(', ')) or 'none')
+                    ~ '; "Not me" blocks the address: ' ~ ('yes' if (_det_buttons_block | bool) else 'no') -%}
       {%- for n in _det_plan.write -%}
       {%- set what = _det_targets[n].dest -%}
       {%- if n == 'conf' -%}
@@ -840,7 +1016,12 @@
                      ~ '; daily message at ' ~ detection_heartbeat_time ~ ' server time; '
                      ~ ('login hook and journal reader' if (_det_hook_on | bool) else 'journal reader only')
                      ~ '; break-in alerts: ' ~ ('on' if (_det_plan.breakin | bool) else 'off')
+                     ~ '; buttons: ' ~ (btn if (_det_plan.buttons_on | bool) else 'off')
                      ~ ('; TEST MODE: messages go to ' ~ _det_ci_api if (_det_ci_api | length > 0) else '') -%}
+      {%- elif n == 'act' -%}
+      {%- set what = what ~ ': the acting program of the buttons' -%}
+      {%- elif n == 'act_service' -%}
+      {%- set what = what ~ ": the acting program's unit (auto-sec-act.path starts it when a pressed button waits; this run does not start it)" -%}
       {%- elif n == 'breakin_conf' -%}
       {%- set what = what ~ ' (0600): learning time ' ~ (_det_breakin_days | int) ~ (' day' if (_det_breakin_days | int) == 1 else ' days')
                      ~ '; commands in messages: ' ~ ('shown with passwords hidden' if (_det_breakin_commands | bool) else 'program paths only')
@@ -893,6 +1074,13 @@
                                       ~ 'and, after ' ~ (_det_breakin_days | int) ~ (' day' if (_det_breakin_days | int) == 1 else ' days')
                                       ~ ' of learning, when a service starts a program it never started before', 'note': ''}) -%}
       {%- endif -%}
+      {%- if _det_plan.btn_listen | bool -%}
+      {%- set _ = out.append({'role': '08', 'part': 'detection', 'do': 'network-call',
+                              'what': 'from now on, from the server to api.telegram.org: the listener asks whether a button was pressed '
+                                      ~ '(one question at a time; Telegram may keep it open for up to 50 seconds, then the next one is asked; '
+                                      ~ 'outgoing only, no port is opened), answers each press and changes the buttons under that message; '
+                                      ~ 'and one message says what a pressed button did', 'note': ''}) -%}
+      {%- endif -%}
       {%- if (bk.files | length > 0) or (bk.links | length > 0) or (bk.dirs | length > 0) -%}
       {%- for u in bk.stop -%}
       {%- set _ = out.append({'role': '08', 'part': 'removal', 'do': 'stop', 'what': u, 'note': ''}) -%}
@@ -913,6 +1101,31 @@
       {%- endif -%}
       {%- if bk.stop | length > 0 -%}
       {%- set _ = out.append({'role': '08', 'part': 'removal', 'do': 'daemon-reload', 'what': "systemd (the break-in watcher's unit is gone)", 'note': ''}) -%}
+      {%- endif -%}
+      {%- endif -%}
+      {%- set bt = _det_plan.btn_rm -%}
+      {%- if (bt.files | length > 0) or (bt.links | length > 0) or (bt.dirs | length > 0) -%}
+      {%- for u in bt.stop -%}
+      {%- set _ = out.append({'role': '08', 'part': 'removal', 'do': 'stop', 'what': u, 'note': ''}) -%}
+      {%- endfor -%}
+      {%- if bt.job | bool -%}
+      {%- set _ = out.append({'role': '08', 'part': 'removal', 'do': 'stop',
+                              'what': _det_buttons_job ~ ' (the acting program: an order it is working on is finished first)', 'note': ''}) -%}
+      {%- endif -%}
+      {%- for u in bt.links -%}
+      {%- set _ = out.append({'role': '08', 'part': 'removal', 'do': 'remove',
+                              'what': _det_unit_dir ~ '/' ~ (_det_run | selectattr('unit', 'equalto', u) | map(attribute='wants') | first) ~ '/' ~ u ~ ' (a link)', 'note': ''}) -%}
+      {%- endfor -%}
+      {%- for n in bt.files -%}
+      {%- set _ = out.append({'role': '08', 'part': 'removal', 'do': 'remove', 'what': _det_targets[n].dest, 'note': ''}) -%}
+      {%- endfor -%}
+      {%- set _ = out.append({'role': '08', 'part': 'removal', 'do': 'remove',
+                              'what': ((("the buttons' own files in " ~ (bt.dirs | join(', ')) ~ ', and ') if (bt.dirs | length > 0) else '')
+                                       ~ "the sender's list of the last logins (" ~ _det_state ~ '/logins.json)'
+                                       ~ ((', then the folders that are empty: ' ~ (bt.dirs | join(', '))) if (bt.dirs | length > 0) else '')),
+                              'note': "a file that is not auto_sec's stays, and so does its folder"}) -%}
+      {%- if (bt.stop | length > 0) or (bt.job | bool) -%}
+      {%- set _ = out.append({'role': '08', 'part': 'removal', 'do': 'daemon-reload', 'what': 'systemd (the units of the buttons are gone)', 'note': ''}) -%}
       {%- endif -%}
       {%- endif -%}
       {%- if _det_plan.test | bool -%}
@@ -951,6 +1164,10 @@
       {%- set _ = out.append({'role': '08', 'part': 'removal', 'do': 'stop', 'what': r.unit, 'note': ''}) -%}
       {%- endif -%}
       {%- endfor -%}
+      {%- if _det_plan.rm_job | bool -%}
+      {%- set _ = out.append({'role': '08', 'part': 'removal', 'do': 'stop',
+                              'what': _det_buttons_job ~ ' (the acting program: an order it is working on is finished first)', 'note': ''}) -%}
+      {%- endif -%}
       {%- for u in _det_plan.rm_links -%}
       {%- set _ = out.append({'role': '08', 'part': 'removal', 'do': 'remove',
                               'what': _det_unit_dir ~ '/' ~ (_det_run | selectattr('unit', 'equalto', u) | map(attribute='wants') | first) ~ '/' ~ u ~ ' (a link)', 'note': ''}) -%}
@@ -959,7 +1176,7 @@
       {%- set _ = out.append({'role': '08', 'part': 'removal', 'do': 'remove', 'what': _det_targets[n].dest, 'note': ''}) -%}
       {%- endfor -%}
       {%- if _det_plan.rm_dirs | length > 0 -%}
-      {%- set kept = [_det_queue, _det_state] + ([_det_logins, _det_breakin_state] | select('in', _det_plan.rm_dirs) | list) -%}
+      {%- set kept = [_det_queue, _det_state] + (([_det_logins, _det_breakin_state] + _det_buttons_dirs) | select('in', _det_plan.rm_dirs) | list) -%}
       {%- set _ = out.append({'role': '08', 'part': 'removal', 'do': 'remove',
                               'what': "auto_sec's own files in " ~ (kept[:-1] | join(', ')) ~ ' and ' ~ kept[-1] ~ ', then the folders that are empty: ' ~ (_det_plan.rm_dirs | join(', ')),
                               'note': "a file that is not auto_sec's stays, and so does its folder"}) -%}
@@ -976,7 +1193,25 @@
          + ((['a test message was asked for (-e detection_test_alert=true), but login alerts are not installed on this server'])
             if (_det_want == 'nothing' and (_det_test_forced | bool) and (_det_role_runs | bool) and not (_det_apply | bool)) else [])
          + ((["removal: nothing of auto_sec's break-in alerts is on this server"])
-            if (_det_want == 'install' and (_det_breakin_remove | bool) and (_det_role_runs | bool) and not (_det_bk_removing | bool)) else []) }}
+            if (_det_want == 'install' and (_det_breakin_remove | bool) and (_det_role_runs | bool) and not (_det_bk_removing | bool)) else [])
+         + ((["removal: nothing of auto_sec's buttons is on this server"])
+            if (_det_want == 'install' and (_det_buttons_remove | bool) and (_det_role_runs | bool) and not (_det_btn_removing | bool)) else []) }}
+    # The buttons' line of the report, like the two lines below. When they
+    # are on it is the program's own line (a fixed word, how many accounts
+    # may press as a count, when Telegram last answered). Never a number
+    # of an account.
+    _det_btn_report: >-
+      {%- if not (_det_role_runs | bool) -%}not checked in this run (role 08 is not selected by --tags)
+      {%- elif _det_want == 'remove' and (_det_do_remove | bool) and (_det_btn_there_any | bool) -%}being taken out by this run (-e detection_remove=true)
+      {%- elif _det_btn_removing | bool -%}being taken out by this run (-e detection_buttons_remove=true)
+      {%- elif (_det_status.buttons | default('off')) == 'on' -%}{{ _det_status.buttons_line | default('on', true) }}
+      {%- elif (_det_status.buttons | default('off')) == 'dead' -%}{{ _det_status.buttons_line | default('DEAD', true) }}; {{ _det_status.may_press | default(0) | int }} account(s) may press
+      {%- elif (_det_btn_there_any | bool) and (_det_status.verdict | default('')) not in ['on', 'dead'] -%}files of auto_sec's buttons are on the server, but their status could not be read
+      {%- elif _det_want == 'install' and (_det_buttons_wanted | bool) and (_det_btn_there_any | bool) -%}installed, but switched off in the settings on the server: this run switches them on
+      {%- elif _det_want == 'install' and (_det_buttons_wanted | bool) -%}not installed yet: this run installs them
+      {%- elif _det_btn_there_any | bool -%}installed, but switched off (the settings say buttons = false): no alert gets a button, and Telegram is not asked for presses
+      {%- else -%}off (detection_buttons: false): no buttons under auto_sec's alerts on this server
+      {%- endif -%}
     # The break-in line of the report, like the login alerts' line below.
     _det_bk_report: >-
       {%- if not (_det_role_runs | bool) -%}not checked in this run (role 08 is not selected by --tags)
@@ -1007,6 +1242,17 @@
       {%- if (((_det_now | default({}))[n] | default({})).type | default('absent')) == 'file' -%}{%- set ns.any = true -%}{%- endif -%}
       {%- endfor -%}
       {{ ns.any }}
+    # This run takes the buttons out (-e detection_buttons_remove=true).
+    _det_btn_removing: >-
+      {%- set bt = (_det_plan.btn_rm | default({})) if _det_want == 'install' else {} -%}
+      {{ (bt.files | default([]) | length > 0) or (bt.links | default([]) | length > 0) or (bt.dirs | default([]) | length > 0) }}
+    # A file of the buttons is on the server.
+    _det_btn_there_any: >-
+      {%- set ns = namespace(any=false) -%}
+      {%- for n in _det_buttons_only -%}
+      {%- if (((_det_now | default({}))[n] | default({})).type | default('absent')) == 'file' -%}{%- set ns.any = true -%}{%- endif -%}
+      {%- endfor -%}
+      {{ ns.any }}
 
 # The plan shows role 08's notes only when the tags select role 08 and it
 # has something to say there; a dead detector is said in every case.
@@ -1029,6 +1275,17 @@
       [W08-2] WARNING: {{ _det_bk_status.line }} on {{ inventory_hostname }}. Break-in alerts may not
       reach you. On the server: sudo auto-sec-breakin status
 
+# And for the listener of the buttons. The alerts work without it; a press
+# is not heard.
+- name: "Detection preflight W08-2: the listener of the buttons is DEAD"
+  when:
+    - _det_role_runs | bool
+    - (_det_status.buttons | default('off')) == 'dead'
+  ansible.builtin.debug:
+    msg: >-
+      [W08-2] WARNING: buttons: {{ _det_status.buttons_line | default('DEAD', true) }} on {{ inventory_hostname }}.
+      No press is heard until the listener runs again. On the server: sudo auto-sec-detect status
+
 - name: "Detection preflight: summary"
   when:
     - _det_role_runs | bool
@@ -1045,9 +1302,16 @@
             ~ ('; the watcher of an earlier run is on the server' if (_det_breakin_there | bool) else ''))
            if _det_want == 'install' else '-' }}
       breakin_status: "{{ _det_bk_status.line | default('not installed') }}"
+      buttons: >-
+        {{ ('detection_buttons: ' ~ ('true' if (_det_buttons_wanted | bool) else 'false')
+            ~ ('; -e detection_buttons_remove=true' if (_det_buttons_remove | bool) else '')
+            ~ ('; the buttons of an earlier run are on the server' if (_det_buttons_there | bool) else ''))
+           if _det_want == 'install' else '-' }}
+      buttons_status: "{{ _det_status.buttons_line | default('', true) or (_det_status.buttons | default('not installed')) }}"
       this_run: >-
         {{ ('writes ' ~ (_det_plan.write | default([]) | length) ~ ' file(s), ' ~ (_det_plan.units | default({}) | length) ~ ' unit(s) to start or restart'
             ~ (', the PAM line' if (_det_plan.pam | default(false) | bool) else '') ~ (', a test message' if (_det_plan.test | default(false) | bool) else '')
-            ~ (', takes the break-in alerts out' if ((_det_plan.bk_rm | default({})).files | default([]) | length > 0) else ''))
+            ~ (', takes the break-in alerts out' if ((_det_plan.bk_rm | default({})).files | default([]) | length > 0) else '')
+            ~ (', takes the buttons out' if ((_det_plan.btn_rm | default({})).files | default([]) | length > 0) else ''))
            if (_det_apply | bool) else ('takes detection out' if (_det_do_remove | bool) else 'no change') }}
       notes: "{{ _det_notes }}"

@@ -10,7 +10,8 @@
 # The report states only what this run measured (role 01's update reads
 # and its look at root's password, role 02's `sshd -T`, role 03's fail2ban
 # and ufw lines, role 08's lines about login alerts and break-in alerts
-# with what the break-in watcher learned, and the two reads below).
+# with what the break-in watcher learned, its line about the buttons with
+# the last lines of what they did, and the two reads below).
 # Everything else says "not checked by auto_sec". Host output is filtered
 # (printable ASCII, backtick -> ', braces -> ?) before it reaches the
 # file. The local tasks set ansible_become: false as a task variable: an

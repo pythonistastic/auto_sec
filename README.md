@@ -46,18 +46,24 @@ can do:
   program it never started before, when something changes in the places
   intruders use to come back, and when a login looks around (see
   [Break-in alerts](#break-in-alerts-role-08)).
+- Opt-in **buttons on the alerts**: end a login, stop a service or lock
+  an SSH key from the Telegram message, with a second tap to confirm
+  (see [Buttons (0.9)](#buttons-09)).
 - A short report, written on your own computer, that states only what the
   run measured.
 
-**Login alerts (0.7) and break-in alerts (0.8) are new and off by
-default.** They put nothing on your server until you set
-`detection_enabled: true` (and `detection_breakin: true`). The detectors
+**Login alerts (0.7), break-in alerts (0.8) and the buttons (0.9) are
+new and off by default.** They put nothing on your server until you set
+`detection_enabled: true` (and `detection_breakin: true`,
+`detection_buttons: true`). The detectors
 of 0.1-0.5 (roles 08 and 09) did not work as documented: the ransomware
 canary never alerted and the 5-minute audit scan worked only once
 ([issue #18](https://github.com/pythonistastic/auto_sec/issues/18)).
 auto_sec no longer installs them, and warns if they are still on a
 server. Login alerts and break-in alerts are the first two parts of a
-rewrite. They only tell you. They do not stop a login or a program.
+rewrite. They only tell you. They do not stop a login or a program. With
+the buttons you can do that yourself, from the message, after you have
+seen it.
 
 ## Before you start (beginners)
 
@@ -276,6 +282,11 @@ detection_quiet_ssh_keys:          # the key auto_sec's own runs log in with
 
 # Break-in alerts (role 08; needs detection_enabled: true):
 detection_breakin: true
+
+# Buttons on the alerts (role 08; needs detection_enabled: true, and a
+# Telegram bot that no other server with buttons uses):
+detection_buttons: true
+detection_buttons_users: [111111111]   # your Telegram account's number
 ```
 
 Optional roles (04 fwknop, 05 app, 06 database, 07 backups) are loaded
@@ -805,7 +816,7 @@ values and the bans it had, and that fail2ban's process is the same.
 | 05 | app-runtime | Node/PM2 or Docker + hardened nginx + TLS (a new web server only) |
 | 06 | database | Localhost only, least privilege (a new database server only) |
 | 07 | backups | Encrypted nightly backups to a no-delete B2 bucket |
-| 08 | detection | Opt-in login alerts (Telegram), with a daily "still alive" message; opt-in break-in alerts; warns about 0.1–0.5's audit rules |
+| 08 | detection | Opt-in login alerts (Telegram), with a daily "still alive" message; opt-in break-in alerts; opt-in buttons on the alerts; warns about 0.1–0.5's audit rules |
 | 09 | watcher | Changes nothing: warns about 0.1–0.5's detectors (#18) |
 | 10 | report | A short report on your own computer |
 | 11 | cve-watch | Opt-in daily dependency + OS CVE scan against OSV.dev |
@@ -836,7 +847,8 @@ role.
 **Off by default**, on existing and new servers. With
 `detection_enabled: true` the server sends you a Telegram message when
 someone logs in. It only tells you. It never ends a session, bans an
-address or locks an account.
+address or locks an account. (With the buttons of 0.9 you can do that
+yourself from the message: see [Buttons (0.9)](#buttons-09).)
 
 ```yaml
 detection_enabled: true
@@ -969,8 +981,10 @@ place, under the undo, and before pam-auth-update runs for real (N08-6).
   two sensors and the sender run, is the hook's line still in PAM, does
   the queue move, did the last daily message go out, can messages be
   sent? With break-in alerts on it also asks whether the break-in
-  watcher runs. When something is wrong it sends its own message, and
-  again every hour until it is fixed.
+  watcher runs. With the buttons on it also asks whether their listener
+  runs and gets answers, and whether a pressed button waits. When
+  something is wrong it sends its own message, and again every hour
+  until it is fixed.
 - The two services check in turn that the checker's timer still runs.
 - After a boot the checker says that the server started again.
 
@@ -1023,6 +1037,9 @@ because of a default.
 - Break-in alerts go with it when they are installed: the watcher, its
   files and what it learned. (To take out only those and keep login
   alerts, see [Taking break-in alerts out](#taking-break-in-alerts-out).)
+- The buttons go with it too when they are installed. What a button did
+  stays as it is: a key that was locked stays locked (see
+  [Switching it off, and taking it out](#switching-it-off-and-taking-it-out)).
 - What stays: the automatic undo (roles 02 and 03 use it too), and two
   folders if they are empty: `/var/lib/auto-sec` and
   `/etc/systemd/system/paths.target.wants`.
@@ -1045,7 +1062,8 @@ tells you on Telegram:
 3. when a login looks around.
 
 It only tells you. It stops no program, ends no session and blocks
-nothing.
+nothing. (With the buttons of 0.9 you can stop a service or lock a key
+yourself from the message: see [Buttons (0.9)](#buttons-09).)
 
 ```yaml
 detection_enabled: true     # break-in alerts send through the sender of the login alerts
@@ -1143,6 +1161,10 @@ If this was not you, look at the server now.
 - Keys that a program hands out (`AuthorizedKeysCommand` in the SSH
   server's settings) are not seen. `sudo auto-sec-breakin status` says
   so when that setting is in use.
+- Of one key file the watcher reads the first megabyte and 2000 keys.
+  A file that holds more is told once: "The key file ... holds more
+  than auto_sec reads (...): a key further down can log in and is not
+  seen here. Look at this file."
 - This alert also catches an intruder who starts no new program at all.
 
 **What your own auto_sec run changes.** A run of yours changes watched
@@ -1525,12 +1547,342 @@ stops before it changes anything: R08-10.)
 
 ### Not in this release
 
-- Stopping what an alert shows: ending a program or a login from the
-  message. Alerts only tell you.
+- The alerts themselves still only tell you. Ending a login, stopping a
+  service and locking a key from the message came with 0.9: see
+  [Buttons (0.9)](#buttons-09). Ending one single program from the
+  message is not there.
 - Judging programs inside containers, and programs of a user's own
   systemd. They are counted.
 - Servers that check each other, so that a silent server is noticed
   from outside.
+
+## Buttons (0.9)
+
+**Off by default**, on existing and new servers. New in 0.9.
+
+Until now an alert only tells you. You read it, open a laptop, log in
+and act. That can take an hour. With `detection_buttons: true` some
+alerts get buttons. You press one in Telegram, say "Yes" with a second
+tap, and the server does that one thing.
+
+```yaml
+detection_enabled: true     # the buttons are under the alerts
+detection_breakin: true     # needed for "Stop" and "Lock this key"
+detection_buttons: true
+```
+
+Without `detection_enabled: true` the run stops before it changes
+anything (R08-11).
+
+### What each button does
+
+| Alert | Button | What the server does |
+|---|---|---|
+| A login alert for an SSH login | **Not me** | Ends that login's session, and the other open sessions that used the same key. Locks the SSH key that was used, when the login was made with a key. Blocks the address of the login for a while, through fail2ban's `sshd` jail, when that jail is active |
+| A login alert for a console login | **Not me** | Ends that login's session |
+| A break-in alert: a service started something | **Stop \<service\>** | Stops the whole service (`systemctl stop`). A website is then down until you start it again |
+| A break-in alert: a new SSH key can log in | **Lock this key** | Switches that key off |
+| A break-in alert: a login looks around | **Not me** | The same as for the login |
+
+No button: a login with `su`, `sudo` or Webmin, a login through a door
+auto_sec does not know, an alert that could not be sent in time and
+comes later as one line, the daily message, problem messages, and a
+service on the never-stop list (below).
+
+A message with buttons ends with the line "Buttons work for 24 hours."
+A button can do what this table lists and nothing else. It can never
+run a command that somebody typed.
+
+### The two taps
+
+1. You tap a button. Nothing is done yet. The buttons under the message
+   change to **Yes: Not me** and **No**.
+2. You tap **Yes** within a minute, from the same account. Telegram shows
+   "Working on it. The result comes as a message."
+3. A new message says what was done, at what time, and by whose press.
+   It also names what could not be done.
+
+**No** puts the first buttons back, and nothing is done. A "Yes" that
+comes later than a minute does nothing either: tap the button again.
+
+### Who may press
+
+- The Telegram accounts you name in `detection_buttons_users`, by their
+  numbers.
+- When you name none and your chat is a private chat with the bot: the
+  chat itself. That is your own account.
+- When you name none and the chat is a group or a channel: **nobody**.
+  The plan says so (N08-12). To learn your number, press a button once.
+  Telegram then shows: "This Telegram account may not press auto_sec's
+  buttons on myserver. Its number is 111111111." Put that number into
+  `detection_buttons_users` and run again.
+
+A press counts only in the chat of the alerts, only for an alert that
+this server sent in the last 24 hours, and only once.
+
+### One bot for one server
+
+**One Telegram bot can serve the buttons of one server only.** A bot
+hands each press to the one program that asks first. With the same
+bot's token on two servers with buttons, a press reaches the wrong
+server, or none. So make a bot of its own for each server with buttons
+(in Telegram: BotFather), and put its token into that server's
+`host_vars`. The plan says this at every run with the buttons on
+(N08-15). Servers without buttons can go on sharing a bot.
+
+The same holds for any other program that asks Telegram with this bot:
+it stops the buttons. The checker tells you after 10 minutes: "another
+program is using this Telegram bot ..., so the buttons do not work".
+
+### Three programs, each with rights of its own
+
+The buttons are built so that the part that takes in what people send
+through Telegram cannot decide what happens on the server.
+
+1. **The sender** (it sends the alerts already). When an alert can have
+   a button, it writes down what that button would do, from the
+   server's own facts: which login, which key, which service.
+2. **The listener** (`auto-sec-buttons.service`). It asks Telegram
+   whether a button was pressed. It checks the chat and who pressed,
+   asks for the second tap, and writes a small order: "this account
+   pressed button X". It can write into its own two folders and nowhere
+   else, and it cannot change what a button does.
+3. **The acting program** (`/usr/local/sbin/auto-sec-act`). It has no
+   network. It takes the order, reads what to do from the sender's
+   record, **never from the order**, checks everything again, and acts.
+
+So a press can only say "button X". What X does was fixed by the server
+when the alert went out. SECURITY.md says what each of the three can
+read and write.
+
+How the listener asks: one question at a time, which Telegram may keep
+open for up to 50 seconds, then the next one. The connection goes out
+from the server. No port is opened.
+
+### Locking a key, and how to undo
+
+Locking a key deletes nothing. The key's line in the key file becomes a
+comment:
+
+```
+# auto_sec locked this key (2026-12-03 14:05:11 UTC, button 3f9c2a71): ssh-ed25519 AAAA... someone@laptop
+```
+
+Every other byte of the file stays as it was. To put things back, on
+the server:
+
+```bash
+sudo auto-sec-act list              # what the buttons did in the last 30 days, and what can be undone
+sudo auto-sec-act undo 3f9c2a71     # the code is in the result message
+```
+
+- `undo` puts the key lines back and takes the block off the address.
+- A key that `undo` puts back sends no new "A new SSH key can log in"
+  alert. The break-in watcher lists it in its note about auto_sec's own
+  changes.
+- A service that a button stopped is started by hand:
+  `sudo systemctl start <service>`. "Stop" does not disable the
+  service: one that starts at boot starts again at the next boot.
+- A login that was ended cannot be put back. Log in again.
+
+### What is never stopped, and never locked
+
+Some services never get a "Stop" button, and the acting program refuses
+to stop them, whatever an order says:
+
+- SSH and the consoles (`ssh.service`, `getty@...`), and a VPN
+  (WireGuard, OpenVPN, Tailscale): your own way in;
+- systemd's own units, D-Bus and cloud-init;
+- the network;
+- the firewall (ufw, nftables and others) and fail2ban: stopping a
+  firewall takes its rules away;
+- the disks (multipath, iSCSI, LVM, ZFS);
+- auto_sec's own units and `auditd`;
+- every unit that is not a `.service`.
+
+The full list is `NEVER_STOP` in
+[roles/08-detection/files/auto-sec-act](roles/08-detection/files/auto-sec-act).
+Add your own with `detection_buttons_never_stop`, for example your
+database:
+
+```yaml
+detection_buttons_never_stop: ["postgresql.service", "pm2-*.service"]
+```
+
+"Not me" never locks a key on your quiet list
+(`detection_quiet_ssh_keys`), and never one you name in
+`detection_buttons_never_lock`. The login is still ended.
+
+### Is it alive?
+
+- **Every run** reads the status and says it in the plan and in the
+  report: `buttons: on, 1 account(s) may press, last answer from
+  Telegram <time>`, or `buttons: DEAD (...)` (W08-2).
+- On the server: `sudo auto-sec-detect status`.
+- The daily message says how many buttons were pressed, and how many
+  presses were refused.
+- The listener restarts by itself. When it stops or fails, the message
+  "the watcher was stopped" names its unit. The checker says so again
+  within 5 minutes, and it also tells you when a pressed button waits
+  and is not acted on, when another program uses the bot, and when the
+  listener gets no answer from Telegram for 10 minutes.
+- A listener that is down does not make login alerts or break-in alerts
+  "dead". They work without it. Only the presses are not heard.
+- **The report** shows the last 10 lines of what the buttons did: the
+  time, the kind, the Telegram account that pressed and the outcome.
+  On the server, `sudo auto-sec-act list` shows what was done in the
+  last 30 days.
+
+### What it puts on the server
+
+| What | Where |
+|---|---|
+| The acting program (root only) | `/usr/local/sbin/auto-sec-act` |
+| Three units, and two links that start them at boot | `/etc/systemd/system/auto-sec-buttons.service`, `auto-sec-act.path`, `auto-sec-act.service` |
+| Five more lines in the settings | `/etc/auto-sec/detect.conf` |
+| The orders the listener writes (root only) | `/var/spool/auto-sec/orders` |
+| The listener's own state (root only) | `/var/lib/auto-sec/detect/listen` |
+| What each button would do, written by the sender (root only) | `/var/lib/auto-sec/detect/actions` |
+| The last logins, written by the sender | `/var/lib/auto-sec/detect/logins.json` |
+| What was done, and how to undo it (root only) | `/var/lib/auto-sec/act` |
+
+The plan lists every one of them before the first is written. No
+package is installed. No port is opened. ufw is not touched, and
+auto_sec adds no firewall rule of its own: "Not me" asks fail2ban to
+block the address, the way fail2ban blocks one by itself, and the block
+ends with fail2ban's ban time. `auto-sec-act.service` is a short job:
+only `auto-sec-act.path` starts it, when an order waits.
+
+### The limits, said plainly
+
+1. **You must see the message and press.** At night that can take
+   hours. Nothing here acts by itself.
+2. **A button ends what is still running. It does not undo what was
+   already done.** A file that was changed stays changed, and data that
+   was read is gone. And a service that "Stop" stopped can be started
+   again by something else: a timer, a socket, another service that
+   needs it, or the next boot.
+3. **A wrong press on your own login locks your own key**, and can
+   block your own address. Your provider's console is then the way in.
+   The quiet keys are never locked, and
+   `detection_buttons_block: false` turns the address block off.
+4. **"Not me" blocks the address of that login** for fail2ban's ban
+   time. Another login of yours from the same address is cut off too.
+   One exception: when a quiet login from that address is open, or was
+   seen lately, the address is not blocked, because it may be your own.
+5. **Without fail2ban's `sshd` jail no address is blocked.** The login
+   is still ended and the key locked, and the result message says so.
+   The plan tells you when the jail is not active (N08-13).
+6. **A login that was made with a password:** its session is ended and
+   its address blocked. No key is locked, because none was used.
+   Change that password.
+7. **Two new keys in one alert get no "Lock this key" button.** Nobody
+   could tell which key "this" is. Look at the file.
+8. **A press that could only be worked on more than 10 minutes later is
+   not done**, and its button is used up. The result message says so.
+9. **A message has 4 buttons at most.** A button works for 24 hours,
+   and once. 200 buttons are kept at most; the oldest go first.
+10. **One bot serves the buttons of one server only**, and another
+    program that asks Telegram with the same bot stops them (see
+    above).
+11. **Whoever takes over your Telegram account can press.** Protect
+    that account: a second factor, and a look at its open sessions.
+12. **Whoever is root on the server can switch the buttons off**, or
+    change the programs. The buttons are no defence against root.
+13. **The listener is the one program here that takes in what people
+    send through Telegram.** It runs as root without root's special
+    rights, can write only into its own two folders, cannot open a
+    local socket (so it cannot ask systemd or another service on the
+    server for anything), and many places are closed to it. It holds
+    the bot's token. Somebody who took it over could press the buttons
+    that are there, but not make new ones, and could read what root's
+    own files show outside the closed places. A listener that does not
+    run as root would be tighter. That is not built yet.
+14. **A key file behind a link is left alone.** The acting program
+    follows no link on the way to a key file. The result message says
+    when a key could not be locked.
+15. **If the server cannot reach Telegram, no press arrives.** The
+    alert itself did not arrive either.
+
+### Switching it on
+
+1. Make a Telegram bot for this server alone, if it shares one today.
+2. Set `detection_buttons: true` in the server's `host_vars`, next to
+   `detection_enabled: true`. In a group or a channel also name your
+   account in `detection_buttons_users`.
+3. Read the plan first (`-e autosec_plan_only=true`). On a server that
+   has login alerts and break-in alerts already it looks like this:
+
+   ```
+   08 detection: write: folders, root only (0700): /var/spool/auto-sec/orders, /var/lib/auto-sec/detect/listen, /var/lib/auto-sec/detect/actions, /var/lib/auto-sec/act
+                 write: /usr/local/sbin/auto-sec-act: the acting program of the buttons
+                 replace: /etc/auto-sec/detect.conf (0600): ...; break-in alerts: on; buttons: on; may press: the Telegram account 111111111; never stopped, next to the built-in list: none; never locked, next to the quiet keys: none; "Not me" blocks the address: yes
+                 write: /etc/systemd/system/auto-sec-act.service: the acting program's unit (auto-sec-act.path starts it when a pressed button waits; this run does not start it)
+                 write: /etc/systemd/system/auto-sec-act.path
+                 write: /etc/systemd/system/auto-sec-buttons.service
+                 restart: auto-sec-alert.service: the sender (restart)
+                 restart: auto-sec-login-watch.service: the journal reader (restart)
+                 start: auto-sec-act.path: starts the acting program when a pressed button waits (start at boot) (start)
+                 start: auto-sec-buttons.service: the listener of the buttons (start at boot) (start)
+                 network-call: from now on, from the server to api.telegram.org: the listener asks whether a button was pressed (one question at a time; Telegram may keep it open for up to 50 seconds, then the next one is asked; outgoing only, no port is opened), answers each press and changes the buttons under that message; and one message says what a pressed button did
+                 network-call: one test message now, from the server to api.telegram.org
+   ```
+
+   The plan names the accounts that may press by their numbers. Your OK
+   for a plan (its id) is an OK for exactly these accounts.
+4. Read the notes under the plan: who can press (N08-12), whether
+   fail2ban's jail is active (N08-13), which buttons will appear
+   (N08-14), and the one bot (N08-15).
+5. After the run the listener must answer as running, or the run stops
+   and says where to look (M08-8). The alerts are proven before that.
+6. Try it. Log in with a key that is not on your quiet list, wait for
+   the alert, tap **Not me** and then **No**. Nothing is done, and you
+   have seen that your account may press.
+
+### Switching it off, and taking it out
+
+`detection_buttons: false` **switches the buttons off** and removes
+nothing. The next run writes `buttons = false` into the settings: no
+alert gets a button, the listener asks Telegram nothing, and a tap on
+an old button does nothing. The files and the units stay and are kept
+up to date, and the plan says so (N08-17).
+
+To take the buttons out, set `detection_buttons: false`, leave
+`detection_enabled: true`, and run once with:
+
+```bash
+ansible-playbook -i inventory site.yml -l myserver -e detection_buttons_remove=true
+```
+
+(With `detection_buttons: true`, or without login alerts on, the run
+stops before it changes anything: R08-12.)
+
+- The plan lists every file, link and folder that goes, and the plan id
+  and your OK work as for any change.
+- The listener is stopped first. The acting program finishes an order
+  it is working on before its unit goes.
+- Login alerts and break-in alerts stay and keep working. No PAM file
+  is touched.
+- A file is deleted only while it still carries auto_sec's header line.
+- **What a button did stays as it is** (N08-16). A key that was locked
+  stays locked: undo it with `sudo auto-sec-act undo CODE` before the
+  removal. Afterwards, delete the text in front of the key by hand:
+  everything from `# auto_sec locked this key` to the `): ` right
+  before the key. An address that was blocked stays blocked until
+  fail2ban's ban time is over.
+- This removal sends no "being taken out" message of its own. The run's
+  test message still comes.
+- `-e detection_remove=true` takes out everything at once: login
+  alerts, break-in alerts and the buttons.
+  `-e detection_breakin_remove=true` leaves the buttons alone; "Stop"
+  and "Lock this key" then no longer appear.
+
+### Not in this release
+
+- A button that ends one single program. "Stop" stops the whole
+  service.
+- The server acting by itself, without your press.
+- One bot for the buttons of several servers.
 
 ## The detectors of auto_sec 0.1–0.5 (roles 08 and 09)
 
@@ -1691,7 +2043,9 @@ computer** (0600, in a 0700 folder), never on the server, and not in
 SSH settings, fail2ban and the ufw state, and what login alerts and
 break-in alerts said about themselves during the run. With break-in
 alerts on it also lists what the watcher learned so far: which service
-starts which program. Everything else says "not
+starts which program. With the buttons on it says how many accounts may
+press (a count, not their numbers) and shows the last 10 lines of what
+the buttons did. Everything else says "not
 checked by auto_sec". Lines for `client_name`, `client_domain` and
 `report_prepared_by` are left out when they are not set. Old
 `/root/security-report-*.md` files from 0.1–0.5 stay on the servers;
@@ -1798,6 +2152,20 @@ tests/                   lab tests (no root) and live tests (CI runners only)
 - Break-in alerts notice a break-in after its first command, not before,
   and they do not stop it. Their other limits are listed in
   [The limits, said plainly](#the-limits-said-plainly).
+- **The buttons (0.9) are new.** Their lab tests run without root: the
+  sender's records and buttons; the listener against a pretend Telegram
+  on the test machine (who may press, the two taps, Telegram's error
+  answers); the acting program with stand-ins for every tool that acts
+  (`systemctl`, `loginctl`, `fail2ban-client`) on key files of many
+  shapes; and the role's task files against lab trees on ansible-core
+  2.16 and the current one, with a real listener. In that lab nothing
+  is really stopped, ended or blocked. On a real system (real systemd,
+  a real SSH login, a real fail2ban) the buttons were not tried when
+  this was written.
+- A button acts after you saw the message and pressed. It ends what is
+  still running and undoes nothing. A wrong press on your own login
+  locks your own key. The other limits are listed under
+  [Buttons (0.9)](#buttons-09).
 - The journal reader reads log lines, and parts of a log line are text
   that a client chose (a user name, a host name). auto_sec reads only
   lines whose program the journal itself recorded, matches them

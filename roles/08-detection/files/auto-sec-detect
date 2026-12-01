@@ -77,8 +77,8 @@ part in that, each with rights of its own. They are kept apart on purpose:
     record, never from the order, checks every value again and acts. Its
     result comes back through the queue as a notice, and the sender
     sends it.
-So the part that reads data from the internet can only say "button X was
-pressed". What X does was fixed when the alert went out. This program
+So the part that takes in what people send through Telegram can only say
+"button X was pressed". What X does was fixed when the alert went out. This program
 itself still ends no session, blocks no address and locks no key.
 A press counts only from an account that may press (button_users; or the
 chat itself, when it is a private chat), in the chat of the alerts, for a

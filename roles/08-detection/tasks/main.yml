@@ -2,12 +2,14 @@
 # roles/08-detection/tasks/main.yml - role 08's apply phase (tag: detection).
 #
 # Login alerts, only with detection_enabled: true, and break-in alerts,
-# only with detection_breakin: true as well. It follows what the preflight
-# (tasks/preflight.yml, imported by site.yml pre_tasks) planned, and
-# checks the host again before it writes (M08-1). -e detection_remove=true
-# takes everything out again (remove.yml);
+# only with detection_breakin: true as well. The buttons on the alerts
+# (0.9), only with detection_buttons: true as well. It follows what the
+# preflight (tasks/preflight.yml, imported by site.yml pre_tasks) planned,
+# and checks the host again before it writes (M08-1).
+# -e detection_remove=true takes everything out again (remove.yml);
 # -e detection_breakin_remove=true only the break-in part
-# (breakin-remove.yml), and login alerts stay.
+# (breakin-remove.yml), and -e detection_buttons_remove=true only the
+# buttons (buttons-remove.yml): the rest stays.
 #
 #   D1  the files must be as the plan saw them (M08-1)
 #   D2  folders, the programs, the settings (0600: detect.conf holds the
@@ -16,12 +18,14 @@
 #       starts here with its one last message
 #   D3  the links that start the units at boot (no `systemctl enable`),
 #       then start or restart each unit the plan named; then the removal
-#       of the break-in part, when it was planned
+#       of the break-in part and of the buttons, when one was planned
 #   D4  the PAM change (pam.yml), under role 02's automatic undo
 #   D5  proof: the sender and the journal reader answer; the login test's
 #       own event arrived from the login hook; a test message goes out and
 #       the run prints its id (M08-5 when it cannot be sent); the break-in
-#       watcher answers within 30 s and still does a moment later (M08-7)
+#       watcher answers within 30 s and still does a moment later (M08-7);
+#       with the buttons on their listener answers, and still does a
+#       moment later (M08-8)
 #   D6  the status lines for the plan's next run and for the report
 # Nothing is written, started or sent in --check.
 #
@@ -55,6 +59,11 @@
       {{ ((_det_plan.bk_rm | default({})).files | default([]) | length > 0)
          or ((_det_plan.bk_rm | default({})).links | default([]) | length > 0)
          or ((_det_plan.bk_rm | default({})).dirs | default([]) | length > 0) }}
+    # This run takes the buttons out (-e detection_buttons_remove=true).
+    _det_btn_rm_any: >-
+      {{ ((_det_plan.btn_rm | default({})).files | default([]) | length > 0)
+         or ((_det_plan.btn_rm | default({})).links | default([]) | length > 0)
+         or ((_det_plan.btn_rm | default({})).dirs | default([]) | length > 0) }}
   block:
     # --- D1 ---------------------------------------------------------------
     - name: "Detection D1: what is there now"
@@ -85,6 +94,10 @@
           ('; takes the break-in alerts out (stops ' ~ (_det_plan.bk_rm.stop | join(', ') or 'no unit') ~ ', removes '
            ~ ((_det_plan.bk_rm.files | map('extract', _det_targets) | map(attribute='dest') | list) + _det_plan.bk_rm.dirs) | join(', ') ~ ')')
           if (_det_bk_rm_any | bool) else '' }}{{
+          ('; takes the buttons out (stops '
+           ~ ((_det_plan.btn_rm.stop + ([_det_buttons_job] if (_det_plan.btn_rm.job | bool) else [])) | join(', ') or 'no unit') ~ ', removes '
+           ~ ((_det_plan.btn_rm.files | map('extract', _det_targets) | map(attribute='dest') | list) + _det_plan.btn_rm.dirs) | join(', ') ~ ')')
+          if (_det_btn_rm_any | bool) else '' }}{{
           '; sends a test message' if (_det_plan.test | bool) else '' }}.
 
     # Nothing below is written, started or sent in --check: the message
@@ -95,9 +108,12 @@
         # --- D2 ---------------------------------------------------------------
         # Also for a PAM change alone: until the line is in place the
         # checker would call the missing line a problem. And for the
-        # removal of the break-in part: its watcher is stopped on purpose.
+        # removal of the break-in part or of the buttons: their units are
+        # stopped on purpose.
         - name: "Detection D2: an auto_sec run is working on the detection units"
-          when: (_det_plan.units | length > 0) or (_det_plan.reload | bool) or (_det_plan.pam | bool) or (_det_bk_rm_any | bool)
+          when: >-
+            (_det_plan.units | length > 0) or (_det_plan.reload | bool) or (_det_plan.pam | bool) or (_det_bk_rm_any | bool)
+            or (_det_btn_rm_any | bool)
           ansible.builtin.command:
             argv: [sh, -c, 'umask 077; mkdir -p -- "${1%/*}" && : > "$1"', sh, "{{ _det_planned }}"]
           changed_when: false
@@ -223,6 +239,14 @@
           ansible.builtin.include_tasks:
             file: breakin-remove.yml
 
+        # Only now, for the same reason: the settings say `buttons = false`
+        # and the sender was started again with them, so it writes no
+        # record for a button and no list of logins any more.
+        - name: "Detection D3: take the buttons out (-e detection_buttons_remove=true)"
+          when: _det_btn_rm_any | bool
+          ansible.builtin.include_tasks:
+            file: buttons-remove.yml
+
         # --- D4 ---------------------------------------------------------------
         - name: "Detection D4: when did the login tests start? (the server's clock)"
           ansible.builtin.command:
@@ -254,6 +278,9 @@
           retries: 15
           delay: 2
 
+        # (With the buttons on, the same answer must also say that their
+        # listener runs: it was started a moment ago. What it says is
+        # judged further down, M08-8.)
         - name: "Detection D5: the sender and the journal reader answer"
           ansible.builtin.command:
             argv: "{{ _det_cmd + ['status', '--json'] }}"
@@ -264,6 +291,7 @@
             (_det_post.rc | default(1)) == 0 and (_det_post.stdout | default('')) is match('^\{')
             and ((_det_post.stdout | from_json).verdict | default('')) == 'on'
             and (not (_det_plan.pam | bool) or ((_det_post.stdout | from_json).last_hook | default(0) | int) >= (_det_t0.stdout | default('0') | int))
+            and (not (_det_plan.buttons_on | default(false) | bool) or ((_det_post.stdout | from_json).buttons_verdict | default('')) == 'on')
           retries: 15
           delay: 2
 
@@ -361,6 +389,40 @@
               {{ (_det_bk_post2.stdout | from_json)
                  if ((_det_bk_post2.rc | default(1)) == 0 and (_det_bk_post2.stdout | default('')) is match('^\{.*\}\s*$')) else {} }}
 
+        # The listener of the buttons, asked once more for the same reason:
+        # one `on` could be the instant between two starts.
+        - name: "Detection D5: the listener of the buttons still answers"
+          when: _det_plan.buttons_on | default(false) | bool
+          ansible.builtin.command:
+            argv: "{{ _det_cmd + ['status', '--json'] }}"
+          register: _det_post2
+          changed_when: false
+          failed_when: false
+
+        # The alerts are proven by now: a listener that does not run stops
+        # the run here, and nothing of the alerts is in doubt.
+        - name: "Detection M08-8: the listener of the buttons must answer as running"
+          when: _det_plan.buttons_on | default(false) | bool
+          ansible.builtin.assert:
+            quiet: true
+            that:
+              - _det_btn_first.buttons_verdict | default('') == 'on'
+              - _det_btn_post_j.buttons_verdict | default('') == 'on'
+            fail_msg: >-
+              [M08-8] The buttons are installed on {{ inventory_hostname }}, but their listener does not answer as
+              running: {{ _det_btn_post_j.buttons_line | default('no status', true) | string | regex_replace('[^ -~]', '?') | regex_replace('[{}]', '?') | truncate(300) }}.
+              The alerts work, but a press is not heard. On the server: sudo auto-sec-detect status;
+              journalctl -u auto-sec-buttons -n 30. Run again when it is fixed. To take the buttons out
+              instead: detection_buttons: false and one run with -e detection_buttons_remove=true.
+          vars:
+            # the first answer (after up to 30 s), and the one a moment later
+            _det_btn_first: >-
+              {{ (_det_post.stdout | from_json)
+                 if ((_det_post.rc | default(1)) == 0 and (_det_post.stdout | default('')) is match('^\{.*\}\s*$')) else {} }}
+            _det_btn_post_j: >-
+              {{ (_det_post2.stdout | from_json)
+                 if ((_det_post2.rc | default(1)) == 0 and (_det_post2.stdout | default('')) is match('^\{.*\}\s*$')) else {} }}
+
         # --- D6 ---------------------------------------------------------------
         - name: "Detection D6: the status after this run"
           ansible.builtin.set_fact:
@@ -369,12 +431,27 @@
               line: "{{ _det_post_j.line | default('') | string | regex_replace('[^ -~]', '?') | regex_replace('[{}]', '?') | truncate(300) }}"
               mode: "{{ _det_post_j.mode if (_det_post_j.mode | default('')) in ['hook+journal', 'journal'] else '' }}"
               test_mode: "{{ _det_post_j.test_mode | default(false) | bool }}"
+              buttons: "{{ _det_post_j.buttons_verdict if (_det_post_j.buttons_verdict | default('')) in ['on', 'dead'] else 'off' }}"
+              buttons_line: "{{ _det_post_j.buttons_line | default('') | string | regex_replace('[^ -~]', '?') | regex_replace('[{}]', '?') | truncate(300) }}"
+              may_press: "{{ [[_det_post_j.buttons_may_press | default(0) | int(0), 0] | max, 100000] | min }}"
             _det_report: >-
               {{ (_det_post_j.line | default('installed in this run') | string | regex_replace('[^ -~]', '?') | regex_replace('[{}]', '?') | truncate(300))
                  ~ ' (' ~ ('login hook and journal reader' if (_det_post_j.mode | default('')) == 'hook+journal' else 'journal reader only') ~ ')'
                  ~ ('; a test message went out in this run' if (_det_plan.test | bool) else '') }}
           vars:
             _det_post_j: "{{ (_det_post.stdout | from_json) if ((_det_post.stdout | default('')) is match('^\\{')) else {} }}"
+
+        # The buttons' line for the report, when their files are part of
+        # the install: the program's own line when they are on, and a
+        # plain sentence when detection_buttons: false switched them off.
+        - name: "Detection D6: the buttons after this run"
+          when: _det_plan.buttons | default(false) | bool
+          ansible.builtin.set_fact:
+            _det_btn_report: >-
+              {%- if _det_status.buttons == 'on' -%}{{ _det_status.buttons_line | default('on', true) }}
+              {%- elif _det_status.buttons == 'dead' -%}{{ _det_status.buttons_line | default('DEAD', true) }}; {{ _det_status.may_press | int }} account(s) may press
+              {%- else -%}installed, but switched off (the settings say buttons = false): no alert gets a button, and Telegram is not asked for presses
+              {%- endif -%}
 
         - name: "Detection D6: the break-in watcher's status after this run"
           when: _det_plan.breakin | default(false) | bool
@@ -395,7 +472,9 @@
 
         - name: "Detection D6: result"
           ansible.builtin.debug:
-            msg: "{{ _det_status.line }}{{ ('; ' ~ _det_bk_status.line) if (_det_plan.breakin | default(false) | bool) else '' }}"
+            msg: >-
+              {{ _det_status.line }}{{ ('; ' ~ _det_bk_status.line) if (_det_plan.breakin | default(false) | bool) else '' }}{{
+              ('; buttons: ' ~ _det_status.buttons_line) if (_det_plan.buttons_on | default(false) | bool) else '' }}
 
   # The mark counts for 15 minutes from its file time. A unit that this run
   # restarted says "stopped" through a unit of its own, a moment later:

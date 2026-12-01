@@ -184,6 +184,21 @@ cve_watch_min_severity: "high"   # low | moderate | high | critical
 # To take break-in alerts out again: set detection_breakin: false and run
 # once with -e detection_breakin_remove=true. Login alerts stay.
 
+# --- Buttons on the alerts (role 08, new in 0.9) -----------------------
+# Off by default, also on a new server. They need detection_enabled: true.
+# With true, some alerts get buttons: "Not me" under a login alert (ends
+# the login, locks its key, blocks its address), and with break-in alerts
+# "Stop <service>" and "Lock this key". Every button asks once more before
+# it does anything. Use a Telegram bot of its own for each server with
+# buttons. Read "Buttons (0.9)" in the README before you switch them on.
+# detection_buttons: true
+# detection_buttons_users: [111111111]        # your Telegram account's number; needed in a group or a channel
+# detection_buttons_never_stop: ["postgresql.service"]   # never gets a "Stop" button
+# detection_buttons_never_lock: ["SHA256:REPLACE-WITH-A-KEYS-FINGERPRINT"]   # "Not me" never locks this key
+# detection_buttons_block: false              # "Not me" does not block the address
+# To take the buttons out again: set detection_buttons: false and run once
+# with -e detection_buttons_remove=true. The alerts stay.
+
 # --- An existing server ---------------------------------------------------
 # A server that already runs something (the auto_sec canary, for example)
 # starts like this. Every value "existing" picks is written out, so the
@@ -199,6 +214,7 @@ cve_watch_min_severity: "high"   # low | moderate | high | critical
 #   cve_watch_enabled: false
 #   detection_enabled: false          # login alerts: off until you turn them on
 #   detection_breakin: false          # break-in alerts: off until you turn them on
+#   detection_buttons: false          # buttons on the alerts: off until you turn them on
 #   ssh_admin_user: root
 #   ssh_admin_public_keys: ["ssh-ed25519 AAAA... you@laptop"]
 #   ssh_permit_root_login: keep

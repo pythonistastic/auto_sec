@@ -10,7 +10,176 @@ changes. auto_sec is a personal research project, not a production service — s
 
 ## [Unreleased]
 
-_Nothing yet._
+**Buttons on the alerts.** Opt-in per server (`detection_buttons: true`,
+which needs `detection_enabled: true`), off on `existing` and on `new`.
+Until now an alert only told you. Now some alerts have buttons: you
+press one in Telegram, say "Yes" with a second tap, and the server ends
+that login, stops that service or locks that key. Nothing acts by
+itself, and nothing acts before you have seen the message.
+
+### Added
+
+- **Buttons on the alerts (role 08, `detection_buttons: true`).**
+  - **Not me**, under a login alert (SSH or the console) and under "a
+    login looks around": ends that login's session and the other open
+    sessions that used the same key, locks the SSH key that was used,
+    and blocks the address for fail2ban's ban time through its `sshd`
+    jail, when that jail is active.
+  - **Stop \<service\>**, under a break-in alert about a service:
+    `systemctl stop`. The service is not disabled.
+  - **Lock this key**, under "A new SSH key can log in".
+  - No button under logins with `su`, `sudo` or Webmin, under the daily
+    message and under problem messages, and none for a service on the
+    never-stop list.
+  - **Two taps.** The first tap does nothing: the buttons change to
+    "Yes: ..." and "No". Only "Yes" within a minute, from the same
+    account, does it. A message then says what was done, what could
+    not be done, and whose press it was.
+  - **Who may press:** the Telegram accounts in
+    `detection_buttons_users`; without any, the chat itself when it is
+    a private chat with the bot; in a group or a channel nobody, until
+    an account is named. A press counts only in the chat of the alerts,
+    for an alert this server sent in the last 24 hours, and once.
+  - **Locking a key deletes nothing.** Its line in the key file becomes
+    a comment that says so. `sudo auto-sec-act undo CODE` puts it back
+    and takes the block off the address; `sudo auto-sec-act list` shows
+    what was done in the last 30 days.
+  - **Never stopped:** SSH and the consoles, a VPN, systemd's own
+    units, the network, the firewall, the disks, auto_sec's own units,
+    every unit that is not a `.service`, and what you add with
+    `detection_buttons_never_stop`. **Never locked:** the quiet keys,
+    and what you add with `detection_buttons_never_lock`.
+  - Settings: `detection_buttons_users`,
+    `detection_buttons_never_stop`, `detection_buttons_never_lock`,
+    `detection_buttons_block` (false: "Not me" blocks no address).
+- **Three programs, each with rights of its own.** The sender writes
+  down what a button would do when the alert goes out. A new service,
+  the listener (`auto-sec-buttons.service`), asks Telegram for presses:
+  outgoing only, no port is opened, one question at a time. It has
+  none of root's special rights, can write into its own two folders
+  only, and cannot open a local socket (so it cannot ask systemd or
+  another service on the server for anything). A new program without network, `/usr/local/sbin/auto-sec-act`,
+  reads what to do from the sender's record, never from the press, and
+  acts through the system's own tools (`systemctl`, `loginctl`,
+  `fail2ban-client`). So the part that takes in what people send
+  through Telegram can only say "button X was pressed". SECURITY.md has a new section about
+  it.
+- **One bot for one server.** A Telegram bot can serve the buttons of
+  one server only. The plan says so at every run with the buttons on
+  (N08-15), and the checker tells you after 10 minutes when another
+  program uses the bot.
+- **Proof of life.** Every run says `buttons: on, N account(s) may
+  press, last answer from Telegram <time>` or `buttons: DEAD (...)`
+  (W08-2) in the plan and the report. After an install the listener
+  must answer as running, or the run stops (M08-8). The checker also
+  tells you when the listener is down, when a pressed button waits and
+  is not acted on, and when the listener gets no answer from Telegram.
+  The daily message counts the buttons that were pressed.
+- **The report** says how many accounts may press (a count, not their
+  numbers) and shows the last 10 lines of what the buttons did.
+- **Refusals before any change, and before any connection:**
+  `detection_buttons: true` without `detection_enabled: true` (R08-11);
+  `detection_buttons_remove` together with `detection_buttons: true`, or
+  without login alerts on (R08-12); an account that is not a number
+  (R08-13), a key that is not a fingerprint (R08-14), a service that is
+  not a unit name (R08-15). A file with one of the new names that
+  auto_sec did not write stops the run as before (R08-3).
+- **Notes in the plan:** nobody can press yet, and how to learn your
+  number (N08-12); fail2ban's `sshd` jail is not active, so no address
+  will be blocked (N08-13, from a read-only question to fail2ban);
+  without break-in alerts only "Not me" appears (N08-14); one bot for
+  one server (N08-15). The plan names the accounts that may press by
+  their numbers, so your OK for a plan is an OK for exactly these
+  accounts.
+- **Switching off, and taking out.** `detection_buttons: false`
+  switches the buttons off and removes nothing: the settings then say
+  `buttons = false`, no alert gets a button, and Telegram is not asked
+  for presses (N08-17). `-e detection_buttons_remove=true` takes the
+  buttons out and leaves login alerts and break-in alerts working. The
+  listener is stopped first, and the acting program finishes an order
+  it is working on. What a button did stays: a locked key stays locked
+  (N08-16). `-e detection_remove=true` takes the buttons out with
+  everything else; `-e detection_breakin_remove=true` leaves them
+  alone.
+- **Tests.** `tests/detection/semantics`: a new part `t` for the three
+  programs (`test_buttons.py`), and four more groups in the role's lab
+  tests (a17 to a20: the new values, the plan and its id, an install
+  with a real listener against the pretend Telegram, a press, false
+  after true, the three removals). `tests/site` and `tests/report` know
+  the buttons. No test calls the real Telegram, and in the lab nothing
+  is really stopped, ended or blocked.
+
+### Changed
+
+- **`/etc/auto-sec/detect.conf` gets one more line on every server with
+  login alerts: `buttons = false`.** So the first run of this release on
+  such a server lists the settings file as replaced in its plan, next
+  to the new `auto-sec-detect` (and `auto-sec-breakin`, where break-in
+  alerts are installed), and starts the sender and the journal reader
+  again. The plan's line for the settings now ends with `buttons: off`.
+  Nothing else changes on a server without buttons: with that line the
+  programs send what 0.8.1 sent.
+- Taking login alerts out (`-e detection_remove=true`) also takes the
+  buttons out, where they are installed.
+- CONTRIBUTING: the rule "role 08 only tells" now names its one
+  exception, the acting program, and what must stay true of it.
+
+### Fixed
+
+- **The break-in watcher did not see some SSH keys that the SSH server
+  accepts.** Its reader of key files missed a key with a NUL byte right
+  behind it; a key with a carriage return, a form feed or a vertical
+  tab inside its line; and a key behind line 2000 of a file, behind the
+  file's first megabyte, or behind 200 other keys. Such a key gave no
+  "A new SSH key can log in" alert. A login with it still gave its
+  login alert. The watcher now reads a key line the way OpenSSH reads
+  it, and reads every line. A key file that holds more than auto_sec
+  reads (its first megabyte, 2000 keys) is told once: "The key file ...
+  holds more than auto_sec reads (...): a key further down can log in
+  and is not seen here. Look at this file." Checked against OpenSSH
+  9.6's own reader (`ssh-keygen -lf`) on 18 made-up files: the reader
+  of 0.8.1 missed 7 of them, the new one none. One thing to expect: on
+  a server whose key file holds more than 200 keys, the first change of
+  that file after the update lists the keys that were never looked at
+  as new.
+
+### Upgrading
+
+- Nothing of the buttons is installed until you set
+  `detection_buttons: true` in the server's `host_vars`. The wizard does
+  not ask for it.
+- On a server that has login alerts from 0.7 or 0.8, the first run with
+  this release replaces `auto-sec-detect` and `detect.conf` (the new
+  `buttons` line), and `auto-sec-breakin` where it is installed. It
+  restarts the sender, the journal reader and the break-in watcher and
+  sends a test message. The plan shows this. No PAM file changes.
+- Start with `-e autosec_plan_only=true` and read the plan.
+- Before you switch the buttons on: give this server a Telegram bot of
+  its own if it shares one with another server that has buttons, and in
+  a group or a channel name your account in `detection_buttons_users`.
+- Keep the key your auto_sec runs log in with in
+  `detection_quiet_ssh_keys`, as before. A quiet login gets no alert and
+  so no button, and its key is never locked.
+
+### Known limitations
+
+- You must see the message and press. A button ends what is still
+  running; it does not undo what was already done.
+- A wrong press on your own login locks your own key and can block your
+  own address. Your provider's console is then the way in. The quiet
+  keys are never locked.
+- Whoever takes over your Telegram account can press. Whoever is root
+  on the server can switch the buttons off.
+- The listener takes in what people send through Telegram and holds the
+  bot's token. It runs as root without root's special rights and is
+  shut in tightly, but it is still root: SECURITY.md says what somebody
+  who took it over could still do. A listener that does not run as root
+  is not built yet.
+- The other limits (a password login, two keys in one alert, an order
+  that waited more than 10 minutes, 4 buttons under a message) are in
+  the README under "Buttons (0.9)".
+- So far the buttons are tested in a lab only, with stand-ins for every
+  tool that acts.
 
 ## [0.8.1] - 2026-11-30
 

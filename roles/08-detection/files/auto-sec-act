@@ -18,8 +18,8 @@ with rights of its own:
   3  This program takes the order. It reads WHAT TO DO from the sender's
      record, never from the order, checks every value again, acts, and
      writes the result into the queue as a notice. The sender sends it.
-So the program that reads data from the internet can only say "button X
-was pressed". It cannot say what X does.
+So the program that takes in what people send through Telegram can only
+say "button X was pressed". It cannot say what X does.
 
 Commands:
   run          work through the orders that wait (auto-sec-act.service,
@@ -900,8 +900,10 @@ def handle(name, conf):
         return True
     code, by = order["code"], order["by"]
     if conf is None or not conf["buttons"]:
-        note(code, "", by, "dropped: buttons are off on this server")
-        return True
+        # (The listener took this press a moment before the buttons were switched off, and
+        # answered "Working on it": the owner must hear that nothing came of it.)
+        note(code, "", by, "nothing done: buttons are off on this server")
+        return tell(order, "A button was pressed, but the buttons are switched off on this server. Nothing was done.", [], now)
     rec, why = load_record(code, now)
     if rec is None and why == "no record":
         note(code, "", by, "dropped: no record of this button")

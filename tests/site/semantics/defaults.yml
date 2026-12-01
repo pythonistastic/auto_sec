@@ -26,6 +26,10 @@
               'detection_enabled': detection_enabled | string,
               'detection_breakin': detection_breakin | string,
               'detection_breakin_remove': detection_breakin_remove | string,
+              'detection_buttons': detection_buttons | string,
+              'detection_buttons_remove': detection_buttons_remove | string,
+              'detection_buttons_block': detection_buttons_block | string,
+              'detection_buttons_users': detection_buttons_users,
               'autosec_require_approval': autosec_require_approval | string,
               'egress_lockdown': egress_lockdown | string,
               'firewall_inbound': firewall_inbound} | to_json }}

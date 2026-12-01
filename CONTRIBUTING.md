@@ -89,9 +89,25 @@ or broaden OS support are welcome.
   mode and with a login test. Never use `--force`, never add a line
   that can fail or delay a login (`required`, no time limit), and never
   let the login hook start another program or wait for anything.
-- **Login alerts and break-in alerts only tell.** Nothing in role 08
-  ends a session, stops a program, bans an address or locks an account.
-  A login alert holds no command's arguments. A break-in alert shows a
+- **Login alerts and break-in alerts only tell.** The sender, the
+  journal reader, the break-in watcher and the role's own tasks end no
+  session, stop no program, ban no address and lock no account.
+- **One program acts, and only on a press: `auto-sec-act` (the buttons,
+  0.9).** The three pieces stay apart: the sender writes down what a
+  button does, the listener (the one program that takes in what people
+  send through Telegram) can only write "button X was pressed by this account", and
+  the acting program reads what to do from the sender's record, never
+  from the order. Do not merge them, and give the listener no right it
+  does not have (no capability, no local socket, no folder to write
+  into but its own two). `auto-sec-act` starts other programs only through
+  `run_tool()`: a list of words it built itself, no shell, and only the
+  system's own tools (`systemctl`, `loginctl`, `fail2ban-client`,
+  `sshd -T`). It runs no text from Telegram, from an event or from a
+  record, sends no signal to a process itself, and deletes no file of
+  the owner. A new kind of button needs a line in the README's table,
+  its limits said plainly, and tests in `test_buttons.py`. The three
+  unit files of the buttons are pinned line by line there.
+- **A login alert holds no command's arguments.** A break-in alert shows a
   command only after the hiding rule (`show()` in `auto-sec-breakin`),
   which hides whatever it is not sure of: a change there needs a case
   in `test_show.py`, and a new limit must be written into the program's
@@ -257,12 +273,21 @@ rewrite.
   - `c`, the rule that hides passwords (`test_show.py`): commands
     people really type with secrets of many shapes, made-up passwords
     in many places, and intruder commands that must stay readable.
+  - `t`, the buttons (`test_buttons.py`): the sender's record and row
+    for each button (and with the buttons off the messages of 0.8.1,
+    byte for byte), the listener with a list in memory and with the
+    fake Telegram, the acting program `auto-sec-act` with stand-ins for
+    every tool that acts, and the split between the three.
   - `a`, role 08's task files (`test_role.py`, `lab.yml`) on each
     `--ansible`: refusals, the plan, an install into a lab tree with a
     real sender, the PAM change with the release's real pam-auth-update
-    under a copy of the real guard script, the undo, removal; and the
+    under a copy of the real guard script, the undo, removal; the
     same for break-in alerts (the kernel probe is a stand-in there, and
-    the installed `auto-sec-breakin` answers `status` and `learned`).
+    the installed `auto-sec-breakin` answers `status` and `learned`);
+    and for the buttons (a real listener asks the fake Telegram and is
+    handed presses there, `fail2ban-client` is a stand-in, and the
+    acting program is installed and never started). While you work on
+    one thing, `--groups a17,a18` runs only those groups.
 - **Live** (`tests/detection/live/`). GitHub runners only: the real
   role on GitHub's Ubuntu 22.04 and 24.04 VMs, with a fake Telegram on
   the runner.

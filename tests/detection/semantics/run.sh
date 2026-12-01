@@ -35,16 +35,26 @@
 #      install into a lab tree (journal reader only), changes, removal;
 #      and the same with the break-in alerts (a stand-in answers the kernel
 #      probe and the watcher's unit is never really started: both need
-#      root), their removal alone and with everything
+#      root), their removal alone and with everything; and with the
+#      buttons (0.9): the new values and their refusals, the plan, its
+#      notes and its id, an install with the REAL listener against the fake
+#      Telegram and a press, a second run, buttons false after true, their
+#      removal alone, the removal of the break-in alerts that leaves them,
+#      and the removal of everything (a stand-in answers for fail2ban; the
+#      acting program is installed and never started)
 #
 # Usage: tests/detection/semantics/run.sh [--cache DIR]... [--ansible PLAYBOOK]...
-#                                         [--only "h p u b c t a"] [--keep]
+#                                         [--only "h p u b c t a"] [--groups LIST] [--keep]
 #   --cache DIR          where the .debs are kept (searched 3 levels deep; a
 #                        missing file is downloaded into the FIRST one).
 #                        Default: ~/.cache/auto-sec-detection-semantics
 #   --ansible PLAYBOOK   an ansible-playbook binary for the a checks (repeat
 #                        for several versions). Without it they are skipped.
 #   --only LIST          run only these parts
+#   --groups LIST        while you work on one thing: of part a only the
+#                        groups of test_role.py whose names begin with one of
+#                        these, parted by commas (a17,a18). The plan ids are
+#                        then not compared between versions. CI runs them all.
 #   --keep               keep the work directory and print its path
 # Needs: curl dpkg-deb sha256sum python3 perl with debconf's module (every
 # Debian and Ubuntu has it), timeout. shellcheck is used when it is there.
@@ -57,6 +67,7 @@ ROOT=$(cd "$HERE/../../.." && pwd)
 CACHES=()
 ANSIBLES=()
 ONLY="h p u b c t a"
+GROUPS_ONLY=""
 KEEP=0
 
 die() { echo "ERROR: $*" >&2; exit 2; }
@@ -66,6 +77,7 @@ while [ $# -gt 0 ]; do
     --cache) [ $# -ge 2 ] || die "--cache needs a directory"; CACHES+=("$2"); shift 2 ;;
     --ansible) [ $# -ge 2 ] || die "--ansible needs a path"; ANSIBLES+=("$2"); shift 2 ;;
     --only) [ $# -ge 2 ] || die "--only needs a list"; ONLY=$2; shift 2 ;;
+    --groups) [ $# -ge 2 ] || die "--groups needs a list"; GROUPS_ONLY=$2; shift 2 ;;
     --keep) KEEP=1; shift ;;
     -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
     *) die "unknown argument: $1" ;;
@@ -198,14 +210,18 @@ if want a; then
   n=0
   ids=""
   ids13=""
+  ids18=""
   for a in "${ANSIBLES[@]}"; do
     n=$((n + 1))
-    part "role-$n" python3 -I "$HERE/test_role.py" --ansible "$a" --x "$W/x" --work "$W/role"
+    part "role-$n" python3 -I "$HERE/test_role.py" --ansible "$a" --x "$W/x" --work "$W/role" --only "$GROUPS_ONLY"
     ids="$ids $(sed -n 's/^INFO  role *plan id a4 = \([0-9a-f]\{12\}\)$/\1/p' "$W/out/role-$n.txt")"
     ids13="$ids13 $(sed -n 's/^INFO  role *plan id a13 = \([0-9a-f]\{12\}\)$/\1/p' "$W/out/role-$n.txt")"
+    ids18="$ids18 $(sed -n 's/^INFO  role *plan id a18 = \([0-9a-f]\{12\}\)$/\1/p' "$W/out/role-$n.txt")"
     if [ "$KEEP" = 1 ]; then mv "$W/role" "$W/role-$n-kept"; fi
   done
-  if [ "$n" -ge 2 ]; then
+  if [ "$n" -ge 2 ] && [ -n "$GROUPS_ONLY" ]; then
+    skip role "--groups was given: the plan ids were not compared between the ansible-core versions"
+  elif [ "$n" -ge 2 ]; then
     # shellcheck disable=SC2086  # a list of ids, split on purpose
     set -- $ids
     if [ $# -eq "$n" ] && [ "$(printf '%s\n' "$@" | sort -u | wc -l)" = 1 ]; then
@@ -219,6 +235,13 @@ if want a; then
       pass role "the plan id of a first install with break-in alerts is the same with every ansible-core: $1"
     else
       fail role "the plan id with break-in alerts differs between ansible-core versions, or is missing:$ids13"
+    fi
+    # shellcheck disable=SC2086  # a list of ids, split on purpose
+    set -- $ids18
+    if [ $# -eq "$n" ] && [ "$(printf '%s\n' "$@" | sort -u | wc -l)" = 1 ]; then
+      pass role "the plan id of a first install with the buttons is the same with every ansible-core: $1"
+    else
+      fail role "the plan id with the buttons differs between ansible-core versions, or is missing:$ids18"
     fi
   fi
 fi

@@ -16,6 +16,15 @@
 #          with detection_breakin: false, and with detection_enabled: true
 #          (it leaves login alerts working; -e detection_remove=true takes
 #          everything out)
+#   R08-11 detection_buttons: true needs detection_enabled: true: the
+#          buttons are under the alerts that the sender sends
+#   R08-12 detection_buttons_remove (a one-off -e switch) only together
+#          with detection_buttons: false, and with detection_enabled: true
+#   R08-13 a value in detection_buttons_users is not the number of a
+#          Telegram account
+#   R08-14 a value in detection_buttons_never_lock is not a fingerprint
+#   R08-15 a value in detection_buttons_never_stop is not a unit name
+#          (the programs would drop each of these three without a word)
 #   and the shape of every detection_* value.
 #
 # Sets, on every host:
@@ -34,6 +43,13 @@
 #   _det_breakin_commands  bool  detection_breakin_commands
 #   _det_breakin_recon   bool  detection_breakin_recon
 #   _det_breakin_ignore  list  unit names or patterns
+#   _det_buttons_wanted  bool  detection_buttons
+#   _det_buttons_remove  bool  detection_buttons_remove
+#   _det_buttons_on      bool  the settings will say buttons = true
+#   _det_buttons_users   list  numbers of Telegram accounts, as text
+#   _det_buttons_never_stop  list  unit names or patterns
+#   _det_buttons_never_lock  list  SSH key fingerprints ("SHA256:...")
+#   _det_buttons_block   bool  detection_buttons_block
 
 - name: "Detection vars: the on/off switches are true or false"
   ansible.builtin.assert:
@@ -63,6 +79,19 @@
       detection_breakin_commands ({{ detection_breakin_commands | default(true) | string | truncate(20) }}),
       detection_breakin_recon ({{ detection_breakin_recon | default(true) | string | truncate(20) }}) and
       detection_breakin_remove ({{ detection_breakin_remove | default(false) | string | truncate(20) }}) must each be
+      true or false. Nothing has been changed.
+
+- name: "Detection vars: the button switches are true or false"
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - (detection_buttons | default(false) | string | lower) in _det_bool_words
+      - (detection_buttons_block | default(true) | string | lower) in _det_bool_words
+      - (detection_buttons_remove | default(false) | string | lower) in _det_bool_words
+    fail_msg: >-
+      detection_buttons ({{ detection_buttons | default(false) | string | truncate(20) }}),
+      detection_buttons_block ({{ detection_buttons_block | default(true) | string | truncate(20) }}) and
+      detection_buttons_remove ({{ detection_buttons_remove | default(false) | string | truncate(20) }}) must each be
       true or false. Nothing has been changed.
 
 # The values reach /etc/auto-sec/detect.conf and /etc/auto-sec/breakin.conf
@@ -128,6 +157,43 @@
       {%- endfor -%}
       {%- if iu | length > 64 -%}{%- set _ = errs.append('detection_breakin_ignore_units holds more than 64 names') -%}{%- endif -%}
       {%- endif -%}
+      {#- The buttons (0.9). auto-sec-detect and auto-sec-act read these three lists from
+          detect.conf and drop a value of another shape without a word. An account that is
+          dropped could not press, a key that is dropped could be locked, a service that is
+          dropped could be stopped: so each one is refused here, by its ID. -#}
+      {%- set bu = detection_buttons_users | default([]) -%}
+      {%- if bu is string or bu is mapping or bu is not sequence -%}
+      {%- set _ = errs.append('[R08-13] detection_buttons_users must be a list of Telegram account numbers, for example [111111111]') -%}
+      {%- else -%}
+      {%- for u in bu -%}
+      {%- if u is mapping or (u | string) is not match(_det_tg_id_re) or (u | string) is search('[\r\n]') or (u | string | int) >= (_det_tg_id_max | int) -%}
+      {%- set _ = errs.append('[R08-13] detection_buttons_users item ' ~ loop.index ~ ' is not the number of a Telegram account (a positive whole number)') -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- if bu | length > 64 -%}{%- set _ = errs.append('[R08-13] detection_buttons_users holds more than 64 numbers') -%}{%- endif -%}
+      {%- endif -%}
+      {%- set bl = detection_buttons_never_lock | default([]) -%}
+      {%- if bl is string or bl is mapping or bl is not sequence -%}
+      {%- set _ = errs.append('[R08-14] detection_buttons_never_lock must be a list of fingerprints, for example ["SHA256:..."]') -%}
+      {%- else -%}
+      {%- for k in bl -%}
+      {%- if k is not string or k is not match(_det_fp_re) or k is search('[\r\n]') -%}
+      {%- set _ = errs.append('[R08-14] detection_buttons_never_lock item ' ~ loop.index ~ ' is not a fingerprint like SHA256:<43 characters> (see: ssh-keygen -lf key.pub)') -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- if bl | length > 64 -%}{%- set _ = errs.append('[R08-14] detection_buttons_never_lock holds more than 64 keys') -%}{%- endif -%}
+      {%- endif -%}
+      {%- set bs = detection_buttons_never_stop | default([]) -%}
+      {%- if bs is string or bs is mapping or bs is not sequence -%}
+      {%- set _ = errs.append('[R08-15] detection_buttons_never_stop must be a list of unit names, for example [postgresql.service, "pm2-*.service"]') -%}
+      {%- else -%}
+      {%- for u in bs -%}
+      {%- if u is not string or u is not match(_det_unit_glob_re) or u is search('[\r\n]') -%}
+      {%- set _ = errs.append('[R08-15] detection_buttons_never_stop item ' ~ loop.index ~ ' is not a unit name (letters, digits and @ . _ : -, with * and ? as wildcards, at most 128 characters)') -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- if bs | length > 64 -%}{%- set _ = errs.append('[R08-15] detection_buttons_never_stop holds more than 64 names') -%}{%- endif -%}
+      {%- endif -%}
       {{ errs }}
 
 - name: "Detection vars: the detection_* values are valid"
@@ -177,6 +243,12 @@
     _det_breakin_commands: "{{ (detection_breakin_commands | default(true) | string | lower) in _det_yes_words }}"
     _det_breakin_recon: "{{ (detection_breakin_recon | default(true) | string | lower) in _det_yes_words }}"
     _det_breakin_ignore: "{{ detection_breakin_ignore_units | default([]) | map('string') | unique | list }}"
+    _det_buttons_wanted: "{{ (detection_buttons | default(false) | string | lower) in _det_yes_words }}"
+    _det_buttons_remove: "{{ (detection_buttons_remove | default(false) | string | lower) in _det_yes_words }}"
+    _det_buttons_users: "{{ detection_buttons_users | default([]) | map('string') | unique | list }}"
+    _det_buttons_never_stop: "{{ detection_buttons_never_stop | default([]) | map('string') | unique | list }}"
+    _det_buttons_never_lock: "{{ detection_buttons_never_lock | default([]) | map('string') | unique | list }}"
+    _det_buttons_block: "{{ (detection_buttons_block | default(true) | string | lower) in _det_yes_words }}"
     # Start values of what the preflight sets, so every later task finds them.
     _det_role_runs: false
     _det_installed: false
@@ -198,6 +270,18 @@
     _det_bk_report: "{{ 'not checked in this run' if (detection_breakin | default(false) | string | lower) in _det_yes_words else 'off (detection_breakin: false)' }}"
     _det_bk_learned: []
     _det_bk_quiet: []
+    # The buttons: the settings will say `buttons = true` (only when you ask
+    # for them); their files are part of this run's install (the preflight
+    # also looks at what an earlier run installed); and what the report shows.
+    _det_buttons_on: >-
+      {{ (detection_buttons | default(false) | string | lower) in _det_yes_words
+         and (detection_buttons_remove | default(false) | string | lower) not in _det_yes_words }}
+    _det_buttons_inst: >-
+      {{ (detection_buttons | default(false) | string | lower) in _det_yes_words
+         and (detection_buttons_remove | default(false) | string | lower) not in _det_yes_words }}
+    _det_buttons_there: false
+    _det_btn_report: "{{ 'not checked in this run' if (detection_buttons | default(false) | string | lower) in _det_yes_words else 'off (detection_buttons: false)' }}"
+    _det_btn_log: []
 
 - name: "Detection R08-2: detection_remove only with detection_enabled: false"
   ansible.builtin.assert:
@@ -233,6 +317,35 @@
                   if (_det_breakin_wanted | bool) else
                   ('detection_breakin_remove is set for ' ~ inventory_hostname ~ ', but detection_enabled is false.'
                    ~ ' This switch takes only the break-in alerts out and leaves login alerts working, so it needs'
+                   ~ ' detection_enabled: true in the same run. To take everything out, login alerts too, use'
+                   ~ ' -e detection_remove=true instead.') }}
+      Nothing has been changed.
+
+- name: "Detection R08-11: the buttons need login alerts (detection_enabled: true)"
+  ansible.builtin.assert:
+    quiet: true
+    that: not ((_det_buttons_wanted | bool) and not (_det_enabled | bool))
+    fail_msg: >-
+      [R08-11] detection_buttons is true for {{ inventory_hostname }}, but detection_enabled is false.
+      The buttons are under the alerts, and the sender of the login alerts sends those, so they need
+      detection_enabled: true. Set detection_enabled: true, or set detection_buttons: false.
+      {{ 'To take everything out with -e detection_remove=true, set detection_buttons: false as well. '
+         if (_det_remove | bool) else '' }}Nothing has been changed.
+
+- name: "Detection R08-12: detection_buttons_remove only with detection_buttons: false and detection_enabled: true"
+  when: _det_buttons_remove | bool
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - not (_det_buttons_wanted | bool)
+      - (_det_enabled | bool) or (_det_remove | bool)
+    fail_msg: >-
+      [R08-12] {{ ('detection_buttons_remove and detection_buttons are both true for ' ~ inventory_hostname
+                   ~ '. To take the buttons out, set detection_buttons: false in host_vars and run once with'
+                   ~ ' -e detection_buttons_remove=true. To keep them, drop -e detection_buttons_remove.')
+                  if (_det_buttons_wanted | bool) else
+                  ('detection_buttons_remove is set for ' ~ inventory_hostname ~ ', but detection_enabled is false.'
+                   ~ ' This switch takes only the buttons out and leaves the alerts working, so it needs'
                    ~ ' detection_enabled: true in the same run. To take everything out, login alerts too, use'
                    ~ ' -e detection_remove=true instead.') }}
       Nothing has been changed.

@@ -21,6 +21,12 @@
 #      on, the last line of section 4 no longer says that programs and
 #      file changes are not checked; facts of an odd shape count as not
 #      there. Every other case has no such fact: "not checked in this run"
+#   r19-r20 the buttons (role 08's facts): its line, and the last lines of
+#      what the acting program wrote down, as a code block of 10 lines at
+#      most, with text from the server that holds braces, a backtick, a
+#      link and a control character (filtered, 300 characters a line);
+#      facts of an odd shape count as not there. Every other case has no
+#      such fact: "not checked in this run", and no list
 #   every case: none of the removed, unmeasured claims is in the file, and
 #   the file is 0600 in a 0700 folder on this computer
 # Usage: tests/report/semantics/run.sh [--ansible PLAYBOOK]... [--keep]
@@ -105,11 +111,28 @@ BKLINE="break-in alerts: learning until 2026-12-06 09:12 UTC (213 programs of 41
   printf '  - !unsafe "2026-12-03 14:03 UTC: # not a heading {{ lookup(%s, %s) }}"\n' "'pipe'" "'id'"
 } >"$W/r17.yml"
 printf '_det_bk_report: ""\n_det_bk_status: "on"\n_det_bk_learned: "one string"\n_det_bk_quiet: {a: 1}\n' >"$W/r18.yml"
+# The buttons (role 08 sets _det_btn_report and _det_btn_log). The list is
+# text from the server (what the acting program wrote down), marked !unsafe
+# as role 08's facts are. 16 lines that are texts: the report shows the
+# last 10.
+BTNLINE="on, 2 account(s) may press, last answer from Telegram 2026-12-01 09:59:58 UTC"
+{
+  printf '_det_btn_report: "%s"\n' "$BTNLINE"
+  printf '_det_btn_log:\n'
+  for i in 1 2 3 4 5 6; do printf '  - "2026-12-01 08:0%d:00 UTC  0000000%d  stop_unit  by 111111111  too old to show"\n' "$i" "$i"; done
+  printf '  - "2026-12-01 09:14:02 UTC  0123abcd  not_me  by 111111111  the login was ended, the key was locked"\n'
+  # shellcheck disable=SC2016  # a literal backtick, not an expansion
+  printf '  - !unsafe "2026-12-01 09:15:00 UTC  {{ 7 * 7 }}  `id` [click](http://203.0.113.9/) {%% raw %%} \\e[31m"\n'
+  printf '  - 7\n  - [x]\n'
+  printf '  - "2026-12-01 09:16:00 UTC  %s"\n' "$(printf 'long %.0s' $(seq 1 100))"
+  for i in 1 2 3 4 5 6 7; do printf '  - "2026-12-01 09:2%d:00 UTC  89abcde%d  lock_key  by 111111111  the key was locked"\n' "$i" "$i"; done
+} >"$W/r19.yml"
+printf '_det_btn_report: ""\n_det_btn_log: "one string"\n' >"$W/r20.yml"
 RPLEAD="- **The hosting provider may know root's password** (read during this run): $RPTEXT"
 RPSSH=" Root can also log in over SSH with this password."
 rp_want() { # case: sets want, the one line about root's password the report must have
   case $1 in
-    r1|r11|r12|r14|r15|r16|r17|r18) want="- Root's password: not checked in this run" ;;
+    r1|r11|r12|r14|r15|r16|r17|r18|r19|r20) want="- Root's password: not checked in this run" ;;
     r2) want="- Root's password (read during this run): locked, so root cannot log in with a password" ;;
     r4) want="$RPLEAD$RPSSH" ;;
     r5|r6|r7) want="$RPLEAD" ;;
@@ -127,10 +150,10 @@ block() { # the lines of the code block of report $f that follows the first line
 
 for pb in "${ANSIBLES[@]}"; do
   tag=$(basename "$(dirname "$(dirname "$pb")")")
-  for c in r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15 r16 r17 r18; do
+  for c in r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15 r16 r17 r18 r19 r20; do
     d="$W/$tag-$c"; mkdir -p "$d"; cp "$HERE/play.yml" "$d/play.yml"
     case $c in
-      r17|r18) ev='{"ssh_port": 22}'; path="$W/stub-on:/usr/bin:/bin"; extra=(-e "@$W/$c.yml") ;;
+      r17|r18|r19|r20) ev='{"ssh_port": 22}'; path="$W/stub-on:/usr/bin:/bin"; extra=(-e "@$W/$c.yml") ;;
       r1) ev='{"_f2b_report": "fail2ban is not managed by auto_sec (fail2ban_hardening_enabled: keep)", "report_prepared_by": "Your Company", "ssh_port": 22}'
           path="$W/stub-off:/usr/bin:/bin"; extra=() ;;
       r2) ev='{"client_name": "Example Client", "client_domain": "app.example.com", "report_prepared_by": "Example Ops", "_fw_report": "ufw is on. Default: deny (incoming), allow (outgoing), disabled (routed)", "_f2b_report": "sshd jail: maxretry 5", "ssh_port": 22, "paranoia_level": "high", "_base_rootpw": {"verdict": "locked", "changed": "2026-05-11", "cloud": "2026-05-11", "kind": "named", "text": ""}}'
@@ -180,10 +203,27 @@ for pb in "${ANSIBLES[@]}"; do
     else
       # shellcheck disable=SC2016  # literal backticks, not an expansion
       fences=$(grep -cx '```' "$f")
-      [ "$fences" = 4 ] && grep -qx -- '- Break-in alerts (read during this run): not checked in this run' "$f" \
+      if [ "$c" = r19 ]; then wantf=6; else wantf=4; fi
+      [ "$fences" = "$wantf" ] && grep -qx -- '- Break-in alerts (read during this run): not checked in this run' "$f" \
         && grep -qx -- '- Other detection (programs that are started, file changes, network' "$f" \
         && ! grep -q 'What auto_sec learned so far' "$f" && ! grep -q 'Watched places that changed' "$f"
       ok "$tag $c: break-in alerts: not checked, no list, and programs and file changes are named as not checked" $?
+    fi
+    # The buttons: role 08's line and the last lines of what they did (r19), or no fact at all.
+    if [ "$c" = r19 ]; then
+      grep -Fxq -- "- Buttons on the alerts (read during this run): $BTNLINE" "$f"; ok "$tag r19: the buttons' line is role 08's own line" $?
+      did=$(block '- What the buttons did')
+      if [ "$(printf '%s\n' "$did" | wc -l)" = 10 ] \
+        && [ "$(printf '%s\n' "$did" | sed -n 1p)" = "2026-12-01 09:14:02 UTC  0123abcd  not_me  by 111111111  the login was ended, the key was locked" ] \
+        && [ "$(printf '%s\n' "$did" | sed -n 2p)" = "2026-12-01 09:15:00 UTC  ?? 7 * 7 ??  'id' [click](http://203.0.113.9/) ?% raw %? ?[31m" ] \
+        && [ "$(printf '%s\n' "$did" | sed -n 3p | wc -c)" = 301 ] \
+        && [ "$(printf '%s\n' "$did" | sed -n 10p)" = "2026-12-01 09:27:00 UTC  89abcde7  lock_key  by 111111111  the key was locked" ] \
+        && ! printf '%s\n' "$did" | grep -Eq 'too old to show|49'; then r=0; else r=1; fi
+      ok "$tag r19: what the buttons did: a code block of the last 10 lines, only texts, 300 characters a line, braces, backtick and control character filtered" "$r"
+      grep -q "^- What the buttons did: the last 10 lines that the acting program wrote down" "$f"; ok "$tag r19: the list says what it is" $?
+    else
+      grep -qx -- '- Buttons on the alerts (read during this run): not checked in this run' "$f" && ! grep -q 'What the buttons did' "$f"
+      ok "$tag $c: the buttons: not checked, and no list" $?
     fi
     if [ "$c" = r1 ]; then
       ! grep -Eq '^\*\*(Client|Domain|Prepared by):' "$f"; ok "$tag r1: unset header lines left out" $?

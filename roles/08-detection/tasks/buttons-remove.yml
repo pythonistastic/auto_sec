@@ -1,0 +1,112 @@
+---
+# roles/08-detection/tasks/buttons-remove.yml - take the buttons out again,
+# and leave login alerts and break-in alerts working.
+#
+# Only with -e detection_buttons_remove=true (and detection_buttons: false,
+# detection_enabled: true). Included by main.yml when the preflight found
+# something of the buttons on the host and planned its removal. Not in
+# --check.
+#
+# Setting detection_buttons to false removes nothing, as everywhere in
+# auto_sec: it switches the buttons off (the settings then say
+# `buttons = false`) and leaves their files and units in place. Taking them
+# out is a switch of its own, for the reasons the alerts have one
+# (remove.yml): a part that is half gone would be called a problem by the
+# checker for ever, and the one program on the server that acts must not
+# disappear, or stay, by a typo or a default. The plan lists every file,
+# and the plan id and your OK work as for any change.
+#
+# What main.yml has done before it includes this file:
+#   - the files were as the plan saw them (M08-1), and the mark that keeps
+#     "the watcher was stopped" and the checker quiet is set;
+#   - /etc/auto-sec/detect.conf was written again with `buttons = false`,
+#     and the sender and the journal reader were started again. From then
+#     on the sender puts no button under an alert, writes down nothing for
+#     a button and keeps no list of logins.
+# Here:
+#   Z1  stop the listener, let the acting program finish an order it is
+#       working on, then stop the unit that starts it and its own unit
+#       (buttons-stop.yml)
+#   Z2  delete the two boot links, the three unit files and the acting
+#       program (each only while it carries auto_sec's header line), the
+#       buttons' own files in their four folders (the orders, the
+#       listener's state, what each button would do, what was done and how
+#       to undo it) and the sender's list of the last logins; then the four
+#       folders, when they are empty
+#   Z3  daemon-reload (the units are gone), forget their failed marks, and
+#       what is left
+# What stays: everything of the login alerts and of the break-in alerts.
+# No PAM file is touched, so there is no automatic undo and no login test
+# here. And what a button did stays as it is (N08-16): a key that was
+# locked stays locked, an address that was blocked stays blocked until
+# fail2ban's time is over. With the acting program its `undo` goes too.
+# No last message is sent for this removal: auto-sec-detect has none for
+# it. The run's test message still comes (detection_test_alert).
+
+- name: "Detection buttons removal Z1: stop the units of the buttons"
+  ansible.builtin.include_tasks:
+    file: buttons-stop.yml
+  vars:
+    _det_btn_stop: "{{ _det_plan.btn_rm.stop }}"
+    _det_btn_job: "{{ _det_plan.btn_rm.job | bool }}"
+
+- name: "Detection buttons removal Z2: delete their links, their files and their folders"
+  ansible.builtin.include_tasks:
+    file: delete.yml
+  vars:
+    _det_del_units: "{{ _det_buttons_units }}"
+    _det_del_files: "{{ _det_buttons_only | reverse | list }}"
+    _det_del_dirs: "{{ _det_buttons_dirs }}"
+    _det_del_kept: "{{ _det_buttons_kept }}"
+
+- name: "Detection buttons removal Z3: systemd forgets the units"
+  when: (_det_plan.btn_rm.stop | length > 0) or (_det_plan.btn_rm.job | bool)
+  ansible.builtin.command:
+    argv: ["{{ _det_systemctl }}", daemon-reload]
+  changed_when: true
+
+# A unit that had failed before the removal would stay listed as failed,
+# with its file gone. (A name that systemd no longer knows only gets a
+# line on stderr: systemctl goes on with the next one.)
+- name: "Detection buttons removal Z3: forget a failed state of the units"
+  when: (_det_plan.btn_rm.stop | length > 0) or (_det_plan.btn_rm.job | bool)
+  ansible.builtin.command:
+    argv: >-
+      {{ [_det_systemctl, 'reset-failed'] + _det_plan.btn_rm.stop
+         + ([_det_buttons_job] if (_det_plan.btn_rm.job | bool) else []) }}
+  changed_when: false
+  failed_when: false
+
+- name: "Detection buttons removal Z3: what is left"
+  ansible.builtin.include_tasks:
+    file: read.yml
+
+- name: "Detection buttons removal Z3: everything of the buttons must be gone"
+  ansible.builtin.assert:
+    quiet: true
+    that: _det_btn_left | length == 0
+    fail_msg: >-
+      After the removal of the buttons, these are still on {{ inventory_hostname }}: {{ _det_btn_left | join(', ') }}
+      ({{ _det_rm_out.stdout_lines | default([]) | select('match', '^left ') | map('regex_replace', '[^ -~]', '?')
+      | map('regex_replace', '[{}]', '?') | join('; ') }}). A file that is no longer auto_sec's own, or a
+      folder that holds a file that is not auto_sec's, is left alone. Look at them by hand. Login
+      alerts and break-in alerts are not touched by this.
+  vars:
+    _det_not_gone: "{{ _det_now | dict2items | rejectattr('value.type', 'equalto', 'absent') | map(attribute='key') | list }}"
+    _det_btn_left: >-
+      {{ (_det_buttons_only | select('in', _det_not_gone) | map('extract', _det_targets) | map(attribute='dest') | list)
+         + (_det_buttons_units | select('in', _det_not_gone) | list)
+         + (_det_buttons_dirs | select('in', _det_not_gone) | list)
+         + ([_det_state ~ '/logins.json', _det_state ~ '/logins.json.new']
+            | select('in', _det_rm_out.stdout_lines | default([]) | select('match', '^left ') | map('regex_replace', '^left ', '') | list) | list) }}
+
+- name: "Detection buttons removal: done"
+  ansible.builtin.set_fact:
+    _det_btn_report: "taken out by this run (-e detection_buttons_remove=true)"
+    _det_btn_log: []
+
+- name: "Detection buttons removal: result"
+  ansible.builtin.debug:
+    msg: >-
+      The buttons are out of {{ inventory_hostname }}. Login alerts{{ ' and break-in alerts' if (_det_plan.breakin | default(false) | bool) else '' }}
+      stay and keep working; this run checks them next. A key that a button locked stays locked (N08-16).

@@ -28,6 +28,14 @@ include) with every path of the role pointed into a lab tree:
               watches that heartbeat. What the watcher itself does is
               tested in test_breakin.py and, with a kernel, in the live
               suite
+  the         `start auto-sec-buttons.service` starts the REAL listener
+  buttons     (auto-sec-detect --root <lab> listen) in the background. It
+              asks the fake Telegram, and a test hands it presses there.
+              stubs/fail2ban-client answers "is the jail sshd active?".
+              The acting program (auto-sec-act) is installed and never
+              started: nothing plays auto-sec-act.path here, and what the
+              program does needs root. It is tested in test_buttons.py
+              with stand-ins, and for real in the live suite
 
 Usage: test_role.py --ansible PLAYBOOK --x DIR --work DIR
   --x     the unpacked pinned packages (<x>/<set>/<package>/{root,control})
@@ -74,6 +82,7 @@ def load(name, path):
 pam = load("auto_sec_test_pam", os.path.join(HERE, "test_pam.py"))
 detect = load("auto_sec_detect_for_role", os.path.join(REPO, "roles", "08-detection", "files", "auto-sec-detect"))
 breakin = load("auto_sec_breakin_for_role", os.path.join(REPO, "roles", "08-detection", "files", "auto-sec-breakin"))
+act = load("auto_sec_act_for_role", os.path.join(REPO, "roles", "08-detection", "files", "auto-sec-act"))
 check, eq, info = pam.check, pam.eq, pam.info
 LINE, SHOWN, NAME = pam.LINE, pam.SHOWN, pam.NAME
 WHO = "role"
@@ -203,7 +212,7 @@ class Ctx:
                   "usr/bin", "usr/lib/x86_64-linux-gnu/security", "var/spool"):
             os.makedirs(t.path(d))
         os.makedirs(t.path("run/auto-sec"), mode=0o700)
-        for s in ("systemctl", "su", "probe.sh"):
+        for s in ("systemctl", "su", "probe.sh", "fail2ban-client"):
             shutil.copy(os.path.join(STUBS, s), t.path("stub/" + s))
             os.chmod(t.path("stub/" + s), 0o755)
         os.symlink("/usr/bin/timeout", t.path("usr/bin/timeout"))
@@ -297,6 +306,10 @@ class Lab:
             "_det_breakin_state": L + "/var/lib/auto-sec/breakin",
             "_det_breakin_cmd": ["/usr/bin/python3", "-I", L + "/usr/local/sbin/auto-sec-breakin", "--root", L],
             "_det_breakin_probe": [L + "/stub/probe.sh"],
+            # the buttons (the orders, the listener's folder and the records follow _det_spool and _det_state)
+            "_det_act_bin": L + "/usr/local/sbin/auto-sec-act",
+            "_det_act_state": L + "/var/lib/auto-sec/act",
+            "_det_f2b_client": L + "/stub/fail2ban-client",
         }
 
     def env(self, ci=True, extra=None):
@@ -305,12 +318,13 @@ class Lab:
             "PATH": self.path("stub") + ":" + os.environ.get("PATH", "/usr/bin:/bin"),
             "LAB_ROOT": self.root, "LAB_SD": self.sd, "LAB_BEATS": self.path("var/lib/auto-sec/detect"),
             "LAB_SENDER": "/usr/bin/python3 -I %s --root %s send" % (self.path("usr/local/sbin/auto-sec-detect"), self.root),
+            "LAB_LISTENER": "/usr/bin/python3 -I %s --root %s listen" % (self.path("usr/local/sbin/auto-sec-detect"), self.root),
             "ANSIBLE_ROLES_PATH": os.path.join(STUBS, "roles") + ":" + os.path.join(REPO, "roles"),
             "ANSIBLE_NOCOLOR": "1", "ANSIBLE_LOCALHOST_WARNING": "False", "ANSIBLE_INVENTORY_UNPARSED_WARNING": "False",
             "ANSIBLE_RETRY_FILES_ENABLED": "False", "ANSIBLE_FORCE_COLOR": "0", "LC_ALL": "C.UTF-8",
         })
         for k in ("GITHUB_ACTIONS", "AUTOSEC_CI_DETECT", "AUTOSEC_CI_INJECT_FAILURE", "LAB_SU_RC", "LAB_ON_SHOW",
-                  "LAB_PROBE", "LAB_BREAKIN_DOWN"):
+                  "LAB_PROBE", "LAB_BREAKIN_DOWN", "LAB_LISTENER_DOWN", "LAB_F2B"):
             e.pop(k, None)
         if ci:
             e["GITHUB_ACTIONS"] = "true"
@@ -424,16 +438,34 @@ class Lab:
         except (OSError, ValueError):
             return 0
 
+    def listener_pid(self):
+        """The process id of the lab's listener of the buttons, when one runs."""
+        try:
+            pid = int(read(os.path.join(self.sd, "listener.pid")).strip())
+        except (OSError, ValueError):
+            return 0
+        return pid if os.path.isdir("/proc/%d" % pid) else 0
+
+    def f2b_calls(self):
+        """What fail2ban-client was asked since the last look."""
+        path = os.path.join(self.sd, "f2b.calls")
+        try:
+            lines = [ln for ln in read(path).split("\n") if ln]
+        except OSError:
+            lines = []
+        open(path, "w").close()
+        return lines
+
     def stop(self):
-        """End the lab's sender, if one runs."""
-        pid = self.sender_pid()
-        if pid:
+        """End the lab's sender and its listener of the buttons, if they run."""
+        for name, pid in (("sender", self.sender_pid()), ("listener", self.listener_pid())):
+            if pid:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
             try:
-                os.kill(pid, signal.SIGTERM)
-            except OSError:
-                pass
-            try:
-                os.remove(os.path.join(self.sd, "sender.pid"))     # later this number can be another process's
+                os.remove(os.path.join(self.sd, name + ".pid"))     # later this number can be another process's
             except OSError:
                 pass
 
@@ -606,7 +638,7 @@ def a4_plan(ctx):
         "write: %s/usr/local/sbin/auto-sec-login-hook" % L,
         "write: %s/etc/auto-sec/detect.conf (0600): the Telegram token and chat id; quiet accounts: auditor; "
         "quiet SSH keys: auto_sec runs (SHA256:91kT...z+JXR8); daily message at 09:00 server time; login hook and journal reader; "
-        "break-in alerts: off; TEST MODE: messages go to %s" % (L, ctx.sink.api),
+        "break-in alerts: off; buttons: off; TEST MODE: messages go to %s" % (L, ctx.sink.api),
         "write: %s/etc/systemd/system/auto-sec-alive.timer: daily at 09:00 server time" % L,
         "start: auto-sec-alert.service: the sender (start at boot) (start)",
         "start: auto-sec-login-watch.service: the journal reader (start at boot) (start)",
@@ -862,6 +894,17 @@ def a7_journal_only(ctx):
         "login_hook": "false", "breakin": "false", "api_base": ctx.sink.api})
     eq(WHO, "a7 nothing of the break-in alerts was installed (detection_breakin: false is the default)",
        [rel for rel in snap(L) if "breakin" in rel], [])
+    detect.ROOT = L
+    try:
+        got = detect.load_conf()
+    finally:
+        detect.ROOT = ""
+    eq(WHO, "a7 the settings say buttons = false and hold no other line of the buttons; the real auto-sec-detect reads that as off; "
+            "and nothing of the buttons was installed (detection_buttons: false is the default)",
+       (cp.get("detect", "buttons"), [k for k in ("button_users", "never_stop", "never_lock", "block") if cp.has_option("detect", k)],
+        got["buttons"], got["bad"], [rel for rel in snap(L) if "auto-sec-act" in rel or "auto-sec-buttons" in rel or rel.endswith("/orders")
+                                     or rel.endswith("/listen") or rel.endswith("/actions") or rel.endswith("auto-sec/act")]),
+       ("false", [], False, [], []))
     eq(WHO, "a7 its first line is auto_sec's header",
        read(lab.path("etc/auto-sec/detect.conf")).split("\n")[0],
        "# Written by auto_sec (role 08). auto_sec changes this file only while this line is first.")
@@ -1433,7 +1476,7 @@ def a13_breakin_plan(ctx):
         "%s/var/lib/auto-sec/detect, %s/var/lib/auto-sec/breakin" % (L, L, L, L, L),
         "write: %s/usr/local/sbin/auto-sec-detect" % L,
         "write: %s/usr/local/sbin/auto-sec-breakin" % L,
-        "daily message at 09:00 server time; login hook and journal reader; break-in alerts: on; TEST MODE: messages go to %s" % ctx.sink.api,
+        "daily message at 09:00 server time; login hook and journal reader; break-in alerts: on; buttons: off; TEST MODE: messages go to %s" % ctx.sink.api,
         conf_line + "; TEST MODE: the command auto-sec-breakin arm can end the learning time",
         "write: %s/etc/systemd/system/%s" % (L, BK_UNIT),
         "start: auto-sec-alert.service: the sender (start at boot) (start)",
@@ -1756,7 +1799,7 @@ def a15_breakin_later(ctx):
         "replace: %s/usr/local/sbin/auto-sec-detect" % L,
         "write: %s/usr/local/sbin/auto-sec-breakin" % L,
         "replace: %s/etc/auto-sec/detect.conf (0600): " % L,
-        "journal reader only; break-in alerts: on; TEST MODE",
+        "journal reader only; break-in alerts: on; buttons: off; TEST MODE",
         "write: %s/etc/auto-sec/breakin.conf (0600): learning time 7 days; " % L,
         "write: %s/etc/systemd/system/%s" % (L, BK_UNIT),
         "restart: auto-sec-alert.service: the sender (restart)",
@@ -1844,7 +1887,7 @@ def a16_breakin_removal(ctx):
         "08 detection: network-call: one last message, from the server to api.telegram.org: break-in alerts are being taken out "
         "(login alerts stay)",
         "replace: %s/etc/auto-sec/detect.conf (0600): " % L,
-        "journal reader only; break-in alerts: off; TEST MODE",
+        "journal reader only; break-in alerts: off; buttons: off; TEST MODE",
         "restart: auto-sec-alert.service: the sender (restart)",
         "restart: auto-sec-login-watch.service: the journal reader (restart)",
         "stop: " + BK_UNIT,
@@ -2003,6 +2046,898 @@ def a16_breakin_removal(ctx):
     check(WHO, "a16 the Telegram token is in no output of any run of this suite (%d runs)" % len(ctx.logs),
           all(TOKEN not in log and TOKEN.split(":")[1] not in log for log in ctx.logs))
     check(WHO, "a16 it is in the sender's settings file, and in no file of the break-in part",
+          TOKEN in read(lab.path("etc/auto-sec/detect.conf"))
+          and [rel for rel, (kind, _m, _h) in snap(lab.root).items() if kind == "file" and rel != "etc/auto-sec/detect.conf"
+               and TOKEN.encode() in open(lab.path(rel), "rb").read()] == [])
+
+
+# ------------------------------------------------------------------- the buttons
+BTN_UNIT = "auto-sec-buttons.service"
+ACT_PATH = "auto-sec-act.path"
+ACT_JOB = "auto-sec-act.service"
+ACT_BIN = "usr/local/sbin/auto-sec-act"
+BTN_UNIT_FILE = "etc/systemd/system/" + BTN_UNIT
+ACT_PATH_FILE = "etc/systemd/system/" + ACT_PATH
+ACT_JOB_FILE = "etc/systemd/system/" + ACT_JOB
+BTN_LINK = "etc/systemd/system/multi-user.target.wants/" + BTN_UNIT
+ACT_LINK = "etc/systemd/system/paths.target.wants/" + ACT_PATH
+ORDERS = "var/spool/auto-sec/orders"
+LISTEN = "var/lib/auto-sec/detect/listen"
+ACTIONS = "var/lib/auto-sec/detect/actions"
+ACT_DIR = "var/lib/auto-sec/act"
+LOGINS_JSON = "var/lib/auto-sec/detect/logins.json"
+BTN_DIRS = [ORDERS, LISTEN, ACTIONS, ACT_DIR]
+BTN_FILES = [ACT_BIN, ACT_JOB_FILE, ACT_PATH_FILE, BTN_UNIT_FILE]
+OTHER_FP = "SHA256:kYCVg3P00Hi90avKsg7gku5eBXW1oNQSGxCAndEHFOQ"
+OWNER, STRANGER = 111111111, 999000999         # made-up numbers of Telegram accounts
+BANNED = "203.0.113.77"                        # what the lab's fail2ban-client prints as blocked: no run may show it
+# (The seconds are the listener's own: a change of auto-sec-detect must change this line of the plan too.)
+BTN_NOW = ("network-call: from now on, from the server to api.telegram.org: the listener asks whether a button was pressed "
+           "(one question at a time; Telegram may keep it open for up to %d seconds, then the next one is asked; outgoing only, "
+           "no port is opened), answers each press and changes the buttons under that message; and one message says what a "
+           "pressed button did" % detect.POLL)
+BTN_OFF = "installed, but switched off (the settings say buttons = false): no alert gets a button, and Telegram is not asked for presses"
+N12 = ("[N08-12] nobody can press a button yet. telegram_chat_id is not a private chat with the bot (the number of a group or a "
+       "channel is below zero), and detection_buttons_users names no account. The buttons are shown, and a press does nothing. To "
+       "learn the number of your account, press a button once: Telegram then shows \"This Telegram account may not press ... Its "
+       "number is ...\". Put that number into detection_buttons_users and run again.")
+N13 = ("[N08-13] fail2ban's jail sshd is not active on this server right now. While that is so, \"Not me\" ends the login and locks "
+       "the key, but it does not block the address, and its result message says so. The acting program asks fail2ban again at every "
+       "press: once the jail is active, the address is blocked too. If you do not want the address blocked at all, set "
+       "detection_buttons_block: false.")
+N14 = ("[N08-14] the buttons are on without break-in alerts: only \"Not me\" under a login alert will appear. \"Stop <service>\" and "
+       "\"Lock this key\" belong to the break-in alerts (detection_breakin: true).")
+N15 = ("[N08-15] one Telegram bot can serve the buttons of one server only. If the token of this bot is also on another server with "
+       "the buttons on, the two get in each other's way: a press reaches the wrong server, or none. Give each server with buttons a "
+       "bot of its own (BotFather).")
+N16 = ("[N08-16] taking the buttons out does not undo what a button did. A key that a button locked stays locked: in the key file "
+       "its line is a comment that begins with \"# auto_sec locked this key\". Before this run, `sudo auto-sec-act undo CODE` puts "
+       "such a key back (`sudo auto-sec-act list` shows the codes). After it, delete the text in front of the key by hand. An "
+       "address that a button blocked stays blocked until fail2ban's ban time is over. A service that a button stopped stays "
+       "stopped until you start it.")
+N17 = ("[N08-17] detection_buttons is false, but the buttons of an earlier run are on this server. Their files and units stay and "
+       "are kept up to date (false removes nothing), and they are switched off: the settings say buttons = false, so no alert gets "
+       "a button, the listener asks Telegram nothing, and a press on an old button does nothing. To take them out, run once with "
+       "-e detection_buttons_remove=true: the plan then lists every file that goes.")
+
+
+def btn(ctx, **more):
+    """Login alerts (journal reader only: no PAM step) with the buttons. One account may press."""
+    v = on(ctx, detection_login_hook=False, detection_buttons=True, detection_buttons_users=[OWNER])
+    v.update(more)
+    return v
+
+
+def btn_things(lab):
+    """What is in the lab of the buttons: paths (relative), sorted."""
+    own = BTN_FILES + [BTN_LINK, ACT_LINK, LOGINS_JSON, LOGINS_JSON + ".new"]
+    return sorted(rel for rel in snap(lab.root) if rel in own or any(rel == d or rel.startswith(d + "/") for d in BTN_DIRS))
+
+
+def listener_said(lab):
+    """The listener's own state file in the lab."""
+    try:
+        return json.loads(read(lab.path(LISTEN + "/state.json")))
+    except (OSError, ValueError):
+        return {}
+
+
+def heard(lab, since, wait=20.0):
+    """Wait until the lab's listener got an answer from (the fake) Telegram after `since`. Returns that time, or 0."""
+    end = time.monotonic() + wait
+    while True:
+        got = listener_said(lab).get("last_ok") or 0
+        if got > since or time.monotonic() > end:
+            return got if got > since else 0
+        time.sleep(0.3)
+
+
+def sink_lines(ctx, name):
+    """The lines of one of the fake Telegram's own files (polls, calls), as objects."""
+    try:
+        return [json.loads(ln) for ln in read(os.path.join(ctx.sink.dir, name)).split("\n") if ln.strip()]
+    except OSError:
+        return []
+
+
+def press(ctx, uid, who, mid, data):
+    """A press of a button, as Telegram hands it to a listener that asks: one more line for the fake Telegram to give out."""
+    upd = {"update_id": uid, "callback_query": {"id": "q%d" % uid, "from": {"id": who, "first_name": "Lab"},
+                                                 "message": {"message_id": mid, "chat": {"id": -100123}}, "data": data}}
+    with open(os.path.join(ctx.sink.dir, "updates"), "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(upd) + "\n")
+
+
+def answered(ctx, qid, wait=15.0):
+    """The short text the listener sent back for one press (answerCallbackQuery), or None."""
+    end = time.monotonic() + wait
+    while True:
+        got = [c for c in sink_lines(ctx, "calls") if c.get("method") == "answerCallbackQuery" and c.get("callback_query_id") == qid]
+        if got or time.monotonic() > end:
+            return got[-1].get("text") if got else None
+        time.sleep(0.3)
+
+
+def button_files(lab, order=True):
+    """What the three programs keep in the folders of the buttons, by every name they use (spec 7.2): the role's
+    removal must know each one. No acting program runs in the lab, so its files are made here.
+    order=False: without an order that waits. A removal waits half a minute for the acting program to take one,
+    and in the lab none ever does."""
+    code = "0123456789abcdef" * 2
+    made = []
+    for rel, names in ((ORDERS, ["o.lab1.ord", ".tmp.lab1"] if order else [".tmp.lab1"]),
+                       (LISTEN, ["state.json", "state.json.new", "alive"]),
+                       (ACTIONS, [code + ".json", code + ".json.new"]),
+                       (ACT_DIR, [code + ".done", code + ".undo.json", code + ".undo.json.new", "done.log", "done.log.new", "changed",
+                                  "changed.new", "lock"])):
+        for name in names:
+            path = lab.path(rel + "/" + name)
+            if not os.path.lexists(path):
+                with open(path, "wb") as fh:
+                    fh.write(b"{}")
+            made.append(rel + "/" + name)
+    for rel in (LOGINS_JSON, LOGINS_JSON + ".new"):
+        if not os.path.lexists(lab.path(rel)):
+            with open(lab.path(rel), "wb") as fh:
+                fh.write(b"{}")
+        made.append(rel)
+    return made
+
+
+def btn_installed(ctx, attr, name, **more):
+    """The lab an earlier group left with the buttons installed and on, or a new one (when this group is run alone)."""
+    lab = getattr(ctx, attr, None)
+    if lab is None or not os.path.exists(lab.path(BTN_UNIT_FILE)):
+        lab = Lab(ctx, name)
+        r = lab.play(btn(ctx, detection_test_alert=False, **more))
+        if not eq(WHO, "(lab) an install with the buttons for %s" % name, r.rc, 0):
+            info(WHO, "log: " + r.n[-1500:])
+            return None
+        lab.calls()
+        lab.marks()
+    return lab
+
+
+# --------------------------------------------------------------------- a17
+@group
+def a17_buttons_values(ctx):
+    """The buttons: R08-11 to R08-15 and the shape of every new value, refused before anything is read"""
+    lab = Lab(ctx, "btn-values")
+    before = snap(lab.root)
+    base = btn(ctx)
+
+    def refused(what, extra, texts):
+        v = dict(base)
+        v.update(extra)
+        r = lab.play(v)
+        texts = [texts] if isinstance(texts, str) else texts
+        check(WHO, "a17 " + what, r.rc != 0 and all(r.has(t) for t in texts) and r.has(NOTHING) and r.out is None,
+              "rc %s: %s" % (r.rc, r.n[-700:]))
+        return r
+
+    refused("R08-11: detection_buttons: true with detection_enabled: false", {"detection_enabled": False},
+            ["[R08-11] detection_buttons is true for localhost, but detection_enabled is false",
+             "Set detection_enabled: true, or set detection_buttons: false"])
+    refused("R08-11: also together with -e detection_remove=true, and it says what to set", {"detection_enabled": False, "detection_remove": True},
+            ["[R08-11]", "To take everything out with -e detection_remove=true, set detection_buttons: false as well"])
+    refused("R08-12: detection_buttons_remove together with detection_buttons: true", {"detection_buttons_remove": True},
+            ["[R08-12] detection_buttons_remove and detection_buttons are both true for localhost",
+             "set detection_buttons: false in host_vars and run once with -e detection_buttons_remove=true"])
+    refused("R08-12: detection_buttons_remove with detection_enabled: false (it must leave the alerts working)",
+            {"detection_enabled": False, "detection_buttons": False, "detection_buttons_remove": True},
+            ["[R08-12] detection_buttons_remove is set for localhost, but detection_enabled is false",
+             "To take everything out, login alerts too, use -e detection_remove=true instead"])
+    refused("detection_buttons: maybe", {"detection_buttons": "maybe"}, ["detection_buttons (maybe)", "must each be true or false"])
+    refused("detection_buttons_block and detection_buttons_remove that are not true or false",
+            {"detection_buttons_block": "perhaps", "detection_buttons_remove": "later"},
+            ["detection_buttons_block (perhaps)", "detection_buttons_remove (later)", "must each be true or false"])
+    refused("each of the three lists given as one string: all three are said in one message, each with its ID",
+            {"detection_buttons_users": "111111111", "detection_buttons_never_lock": OTHER_FP, "detection_buttons_never_stop": "postgresql.service"},
+            ["[R08-13] detection_buttons_users must be a list of Telegram account numbers",
+             "[R08-14] detection_buttons_never_lock must be a list of fingerprints",
+             "[R08-15] detection_buttons_never_stop must be a list of unit names"])
+    # Values that auto-sec-detect and auto-sec-act would drop without a word. The first item of each list is a good one.
+    users = [OWNER, 0, -5, "abc", 1.5, True, "0123", 2 ** 62, "111 222", "", "12345678901234567890", {"id": OWNER}]
+    keys = [OTHER_FP, "SHA256:short", "MD5:" + "a" * 43, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPlaceholderPlaceholderPlaceholderPlacehold lab",
+            7, OTHER_FP + "\n", {"fingerprint": OTHER_FP}]
+    units = ["ok.service", "two words.service", "a/b.service", "x" * 129, 7, "semi;colon", "new\nline"]
+    r = refused("values of another shape in the three lists: every bad item is named, with its list's ID",
+                {"detection_buttons_users": users, "detection_buttons_never_lock": keys, "detection_buttons_never_stop": units},
+                ["[R08-13] detection_buttons_users item %d is not the number of a Telegram account (a positive whole number)" % i
+                 for i in range(2, len(users) + 1)]
+                + ["[R08-14] detection_buttons_never_lock item %d is not a fingerprint like SHA256:<43 characters>" % i
+                   for i in range(2, len(keys) + 1)]
+                + ["[R08-15] detection_buttons_never_stop item %d is not a unit name" % i for i in range(2, len(units) + 1)])
+    check(WHO, "a17 ... and the good first item of each list is not named", not r.has("detection_buttons_users item 1 ")
+          and not r.has("detection_buttons_never_lock item 1 ") and not r.has("detection_buttons_never_stop item 1 "), r.n[-900:])
+    # The programs' own readers drop exactly these: the role refuses what they would not take.
+    kept = [u for u in users if re.fullmatch(r"[1-9][0-9]{0,18}", str(u)) and detect.tg_id(int(str(u))) is not None]
+    eq(WHO, "a17 ... auto-sec-detect's own reader would keep only the first of those accounts, a unit name only when the role takes it too",
+       (kept, [u for u in units if isinstance(u, str) and re.fullmatch(r"[A-Za-z0-9@._:*?-]{1,128}", u)],
+        [k for k in keys if isinstance(k, str) and detect.KEY_PRINT.fullmatch(k)]), ([OWNER], ["ok.service"], [OTHER_FP]))
+    many = ["SHA256:" + ("%043d" % i) for i in range(65)]
+    refused("more than 64 values in each list",
+            {"detection_buttons_users": list(range(1, 66)), "detection_buttons_never_lock": many,
+             "detection_buttons_never_stop": ["u%d.service" % i for i in range(65)]},
+            ["[R08-13] detection_buttons_users holds more than 64 numbers", "[R08-14] detection_buttons_never_lock holds more than 64 keys",
+             "[R08-15] detection_buttons_never_stop holds more than 64 names"])
+    eq(WHO, "a17 the lab tree is unchanged after all of them, fail2ban was never asked, no message was sent",
+       (diff(before, snap(lab.root)), lab.f2b_calls(), ctx.sink.new()), ([], [], []))
+    r = lab.play(btn(ctx, detection_buttons_users=[1, "4611686018427387903", OWNER, OWNER],
+                     detection_buttons_never_stop=["postgresql.service", "pm2-*.service", "a?c.service", "x:y@z_1.service", "u" * 128],
+                     detection_buttons_never_lock=[OTHER_FP, QUIET_FP], detection_buttons_block="no"),
+                 args=["-e", "autosec_plan_only=true"])
+    check(WHO, "a17 the widest values that are allowed pass, and the plan shows them (who may press by number, the keys shortened)",
+          r.rc == 0 and r.has('buttons: on; may press: the Telegram accounts 1, 4611686018427387903, %d; never stopped, next to the built-in '
+                              'list: postgresql.service, pm2-*.service, a?c.service, x:y@z_1.service, %s; never locked, next to the quiet '
+                              'keys: SHA256:kYCV...dEHFOQ, SHA256:91kT...z+JXR8; "Not me" blocks the address: no' % (OWNER, "u" * 128)),
+          (r.rc, r.n[-1500:]))
+    r = lab.play(dict(OFF_BK, detection_buttons_remove=True))
+    check(WHO, "a17 -e detection_buttons_remove=true next to -e detection_remove=true is no refusal (everything goes anyway)",
+          r.rc == 0 and not r.has("[R08-12]") and r.has("removal: nothing of auto_sec's detection is on this server"), (r.rc, r.n[-400:]))
+
+
+# --------------------------------------------------------------------- a18
+@group
+def a18_buttons_plan(ctx):
+    """The buttons: the plan of a first install, every note, the plan id, --check"""
+    lab = Lab(ctx, "btn-plan")
+    L = lab.root
+    before = snap(L)
+    v = on(ctx, detection_login_hook=False, detection_buttons=True)         # no account is named, and the chat is a group
+    r = lab.play(v, args=["-e", "autosec_plan_only=true"])
+    eq(WHO, "a18 plan only: the run passes", r.rc, 0)
+    lines = [
+        "08 detection: write: folders, root only (0700): %s/etc/auto-sec, %s/var/spool/auto-sec, %s/var/spool/auto-sec/events, "
+        "%s/var/lib/auto-sec/detect, %s/%s, %s/%s, %s/%s, %s/%s" % (L, L, L, L, L, ORDERS, L, LISTEN, L, ACTIONS, L, ACT_DIR),
+        "write: %s/usr/local/sbin/auto-sec-detect" % L,
+        "write: %s/%s: the acting program of the buttons" % (L, ACT_BIN),
+        'journal reader only; break-in alerts: off; buttons: on; may press: NOBODY yet (N08-12); never stopped, next to the built-in list: '
+        'none; never locked, next to the quiet keys: none; "Not me" blocks the address: yes; TEST MODE: messages go to %s' % ctx.sink.api,
+        "write: %s/%s: the acting program's unit (auto-sec-act.path starts it when a pressed button waits; this run does not start it)"
+        % (L, ACT_JOB_FILE),
+        "write: %s/%s" % (L, ACT_PATH_FILE),
+        "write: %s/%s" % (L, BTN_UNIT_FILE),
+        "start: auto-sec-alert.service: the sender (start at boot) (start)",
+        "start: %s: starts the acting program when a pressed button waits (start at boot) (start)" % ACT_PATH,
+        "start: %s: the listener of the buttons (start at boot) (start)" % BTN_UNIT,
+        "network-call: from now on, from the server to api.telegram.org: a message at every login that is not quiet, one a day at 09:00, "
+        "and one when detection stops or has a problem",
+        BTN_NOW,
+        "network-call: one test message now, from the server to api.telegram.org",
+        "server: 15 files, 0 packages, 7 services (re)started, 0 firewall rules, 3 outside service(s) called",
+        "plan only: nothing changes in this run",
+    ]
+    eq(WHO, "a18 every line of the plan for the buttons: 4 folders, the acting program, 3 unit files, 2 units, what the server asks "
+            "Telegram from now on, the totals", [ln for ln in lines if not r.has(ln)], [])
+    check(WHO, "a18 the acting program's own unit is never started by a run, and nothing starts it at boot",
+          not r.has("start: " + ACT_JOB) and not r.has("enable: " + ACT_JOB) and not r.has("wants/" + ACT_JOB)
+          and not r.has(ACT_JOB + " (start"), r.n[-900:])
+    eq(WHO, "a18 the notes: nobody can press yet (N08-12), fail2ban's jail is not active (N08-13), only 'Not me' without break-in "
+            "alerts (N08-14), one bot for one server (N08-15)", [n[:8] for n in (N12, N13, N14, N15) if not r.has(n)], [])
+    check(WHO, "a18 ... and no note that belongs to another case", not r.has("[N08-16]") and not r.has("[N08-17]") and not r.has("[W08-2]"))
+    eq(WHO, "a18 what the preflight planned, and the report's line about the buttons",
+       (r.out["apply"], r.out["plan"]["buttons"], r.out["plan"]["buttons_on"], r.out["plan"]["btn_fresh"], r.out["plan"]["btn_listen"],
+        len(r.out["plan"]["write"]), r.out["plan"]["reload"], r.out["btn_report"], r.out["btn_log"], r.out["plan"]["btn_rm"]),
+       (True, True, True, True, True, 14, False, "not installed yet: this run installs them", [],
+        {"files": [], "links": [], "dirs": [], "stop": [], "job": False}))
+    eq(WHO, "a18 the lab tree is unchanged, nothing was started, no message was sent, and fail2ban was asked one thing",
+       (diff(before, snap(L)), lab.calls(), ctx.sink.new(), lab.f2b_calls()), ([], [], [], ["status sshd"]))
+    pid = r.plan_id()
+    # Two accounts, break-in alerts too, and a jail that is active.
+    v2 = dict(v, detection_buttons_users=[OWNER, 222222222], detection_breakin=True)
+    r2 = lab.play(v2, args=["-e", "autosec_plan_only=true"], env={"LAB_F2B": "on"})
+    check(WHO, "a18 two accounts named, break-in alerts on, the jail sshd active: only the note about the one bot is left (N08-15), "
+               "and the plan names the accounts",
+          r2.rc == 0 and r2.has(N15) and not r2.has("[N08-12]") and not r2.has("[N08-13]") and not r2.has("[N08-14]")
+          and r2.has("break-in alerts: on; buttons: on; may press: the Telegram accounts %d, 222222222; never stopped" % OWNER)
+          and r2.has(BTN_NOW) and r2.plan_id() not in ("", pid), (r2.rc, r2.plan_id(), r2.n[-1500:]))
+    check(WHO, "a18 ... of fail2ban's answer only yes or no came back: the address it names as blocked is in no output",
+          lab.f2b_calls() == ["status sshd"] and BANNED not in r2.log and BANNED not in json.dumps(r2.out))
+    # The plan as an operator gets it (no test switch). Its id does not hold
+    # the sink's port, so run.sh can compare it between ansible-core versions.
+    plain = {k: val for k, val in v2.items() if k not in ("autosec_ci", "autosec_ci_detect_api")}
+    rp = lab.play(plain, args=["-e", "autosec_plan_only=true"], ci=False, env={"LAB_F2B": "on"})
+    check(WHO, "a18 the plan as an operator gets it (no test switch): the same lines without TEST MODE",
+          rp.rc == 0 and not rp.has("TEST MODE") and bool(rp.plan_id()) and rp.plan_id() != r2.plan_id() and rp.has(BTN_NOW)
+          and rp.has('"Not me" blocks the address: yes"') and diff(before, snap(L)) == [], (rp.rc, rp.n[-900:]))
+    info(WHO, "plan id a18 = %s" % rp.plan_id())
+    r3 = lab.play(dict(v2, detection_buttons_users=[OWNER, 333333333]), args=["-e", "autosec_plan_only=true"], env={"LAB_F2B": "on"})
+    check(WHO, "a18 another account in the list gives another plan id: your OK for a plan is an OK for exactly these accounts",
+          r3.rc == 0 and r3.plan_id() not in ("", pid, r2.plan_id()) and r3.has("the Telegram accounts %d, 333333333;" % OWNER),
+          (r3.rc, r2.plan_id(), r3.plan_id()))
+    lab.f2b_calls()
+    r4 = lab.play(dict(v2, detection_buttons=False), args=["-e", "autosec_plan_only=true"], env={"LAB_F2B": "on"})
+    check(WHO, "a18 the same server without the buttons: another id, 'buttons: off', no file, unit, folder or call of theirs, "
+               "no note, and fail2ban is not asked",
+          r4.rc == 0 and r4.plan_id() not in ("", r2.plan_id()) and r4.has("break-in alerts: on; buttons: off; TEST MODE")
+          and not r4.has("auto-sec-act") and not r4.has(BTN_UNIT) and not r4.has(L + "/" + ORDERS) and not r4.has("the listener asks")
+          and not any(r4.has("[N08-%d]" % i) for i in (12, 13, 14, 15, 16, 17)) and lab.f2b_calls() == []
+          and r4.out["btn_report"] == "off (detection_buttons: false): no buttons under auto_sec's alerts on this server"
+          and r4.out["plan"]["buttons"] is False, (r4.rc, r4.plan_id(), r4.out and r4.out["btn_report"], r4.n[-900:]))
+    r5 = lab.play(dict(v, telegram_chat_id="123456789", detection_buttons_block=False), args=["-e", "autosec_plan_only=true"])
+    check(WHO, "a18 a private chat and no account named: the chat itself may press (no N08-12); with detection_buttons_block: false "
+               "fail2ban is not asked and N08-13 is not said",
+          r5.rc == 0 and r5.has('buttons: on; may press: the chat itself (a private chat with the bot); never stopped, next to the built-in '
+                                'list: none; never locked, next to the quiet keys: none; "Not me" blocks the address: no')
+          and not r5.has("[N08-12]") and not r5.has("[N08-13]") and r5.has(N14) and r5.has(N15) and lab.f2b_calls() == [],
+          (r5.rc, r5.n[-1200:]))
+    r6 = lab.play(v, args=["--check"])
+    check(WHO, "a18 --check: passes, says what the real run does, changes nothing; the same plan has the same id again",
+          r6.rc == 0 and r6.has("Check mode: the real run writes") and r6.has("%s/%s" % (L, ACT_BIN)) and r6.has(BTN_UNIT)
+          and diff(before, snap(L)) == [] and lab.calls() == [] and ctx.sink.new() == [] and bool(pid) and r6.plan_id() == pid,
+          (r6.rc, pid, r6.plan_id(), diff(before, snap(L)), r6.n[-500:]))
+
+
+# --------------------------------------------------------------------- a19
+@group
+def a19_buttons_install(ctx):
+    """The buttons: the install into the lab, the real listener and a press, a second run, changes, M08-8, false after true"""
+    lab = Lab(ctx, "btn")
+    L = lab.root
+    f2b = {"LAB_F2B": "on"}
+    v = bk(ctx, detection_buttons=True, detection_buttons_users=[OWNER],
+           detection_buttons_never_stop=["postgresql.service", "pm2-*.service"], detection_buttons_never_lock=[OTHER_FP])
+    t0 = time.time()
+    r = lab.play(v, env=f2b)
+    if not eq(WHO, "a19 the install with break-in alerts and the buttons passes", r.rc, 0):
+        info(WHO, "log: " + r.n[-2500:])
+        return
+    eq(WHO, "a19 the acting program (0700), its unit, the unit that starts it and the listener's unit (0644), and the four folders (0700) are there",
+       {rel: (stat.S_IMODE(os.lstat(lab.path(rel)).st_mode) if os.path.exists(lab.path(rel)) else None) for rel in BTN_FILES + BTN_DIRS},
+       {ACT_BIN: 0o700, ACT_JOB_FILE: 0o644, ACT_PATH_FILE: 0o644, BTN_UNIT_FILE: 0o644, ORDERS: 0o700, LISTEN: 0o700, ACTIONS: 0o700,
+        ACT_DIR: 0o700})
+    eq(WHO, "a19 the program and the three units are byte for byte the role's files",
+       [n for n, src in ((ACT_BIN, "auto-sec-act"), (ACT_JOB_FILE, ACT_JOB), (ACT_PATH_FILE, ACT_PATH), (BTN_UNIT_FILE, BTN_UNIT))
+        if sha(lab.path(n)) != sha(os.path.join(pam.FILES, src))], [])
+    eq(WHO, "a19 two links start the listener and the unit that starts the acting program at boot (no systemctl enable); the acting "
+            "program's own unit has no link",
+       ([os.readlink(lab.path(ln)) if os.path.islink(lab.path(ln)) else None for ln in (BTN_LINK, ACT_LINK)],
+        [rel for rel in snap(L) if rel.endswith(".wants/" + ACT_JOB)]), ([lab.path(BTN_UNIT_FILE), lab.path(ACT_PATH_FILE)], []))
+    eq(WHO, "a19 systemd was asked to start the five units, the watcher, the unit that starts the acting program and then the listener: "
+            "never the acting program itself, and no daemon-reload for new unit files",
+       lab.calls(), ["start " + u for u in UNITS + [BK_UNIT, ACT_PATH, BTN_UNIT]])
+    started = lab.marks()
+    check(WHO, "a19 ... each of them while the mark of a running auto_sec run was fresh (no 'the watcher was stopped' during a run)",
+          [(verb, u) for verb, u, _age in started] == [("start", u) for u in UNITS + [BK_UNIT, ACT_PATH, BTN_UNIT]]
+          and all(age is not None and age < 300 for _v, _u, age in started), started)
+    # The names in the role's tables against the programs' own, and against the one unit that is shut into two folders.
+    rw = [ln.split("=", 1)[1].split() for ln in read(os.path.join(pam.FILES, BTN_UNIT)).split("\n") if ln.startswith("ReadWritePaths=")]
+    eq(WHO, "a19 the four folders the role made are the ones the three programs use, and the two that the listener's unit may write into "
+            "are among them",
+       (rw, detect.ORDERS, detect.STATE + "/" + detect.LISTEN, detect.STATE + "/" + detect.ACTIONS, detect.STATE + "/" + detect.LOGINS_FILE,
+        detect.ACT, act.ORDERS, act.RECORDS, act.LOGINS, act.OWN),
+       ([["/" + ORDERS, "/" + LISTEN]], "/" + ORDERS, "/" + LISTEN, "/" + ACTIONS, "/" + LOGINS_JSON, "/" + ACT_DIR, "/" + ORDERS,
+        "/" + ACTIONS, "/" + LOGINS_JSON, "/" + ACT_DIR))
+    conf = lab.conf("detect.conf", "detect")
+    eq(WHO, "a19 the settings hold the five values of the buttons",
+       {k: conf.get(k) for k in ("buttons", "button_users", "never_stop", "never_lock", "block", "breakin")},
+       {"buttons": "true", "button_users": str(OWNER), "never_stop": "postgresql.service pm2-*.service", "never_lock": OTHER_FP,
+        "block": "true", "breakin": "true"})
+    detect.ROOT = act.ROOT = L
+    try:
+        got, got_act = detect.load_conf(), act.load_conf()
+    finally:
+        detect.ROOT = act.ROOT = ""
+    eq(WHO, "a19 the real auto-sec-detect reads them without a complaint: the buttons are on, the one account may press, and the two "
+            "services of yours never get a 'Stop' button",
+       (got["buttons"], sorted(detect.may_press(got)), got["never_stop"], sorted(got["never_lock"]), got["bad"],
+        detect.never_stop("pm2-root.service", got["never_stop"]), detect.never_stop("nginx.service", got["never_stop"])),
+       (True, [OWNER], ["postgresql.service", "pm2-*.service"], [OTHER_FP], [], True, False))
+    eq(WHO, "a19 the real auto-sec-act reads the same: on, the address block on, the same services, and the quiet key next to yours",
+       (got_act["buttons"], got_act["block"], got_act["never_stop"], sorted(got_act["never_lock"])),
+       (True, True, ["postgresql.service", "pm2-*.service"], sorted([OTHER_FP, QUIET_FP])))
+    pid = lab.listener_pid()
+    last = heard(lab, t0)
+    polls = sink_lines(ctx, "polls")
+    check(WHO, "a19 the REAL listener was started by the run, keeps its state in the folder the role made, and asks (the fake) Telegram "
+               "for presses of buttons and nothing else, with one question that may stay open for %d seconds" % detect.POLL,
+          pid > 0 and last > 0 and os.path.exists(lab.path(LISTEN + "/alive")) and bool(polls)
+          and polls[-1].get("timeout") == detect.POLL and polls[-1].get("allowed_updates") == ["callback_query"], (pid, last, polls[-1:]))
+    st = lab.status()
+    eq(WHO, "a19 the installed sender watches all of it: login alerts on, the watcher on, the buttons on, one account may press, no problem",
+       (st.get("verdict"), st.get("breakin_verdict"), st.get("buttons_verdict"), st.get("buttons_may_press"), st.get("problems")),
+       ("on", "on", "on", 1, []))
+    check(WHO, "a19 the status after the run, for the report: the program's own line, with a count and no number of an account",
+          r.after["status"]["buttons"] == "on" and int(r.after["status"]["may_press"]) == 1     # (2.16 keeps a number in a fact as text)
+          and r.after["btn_report"].startswith("on, 1 account(s) may press, last answer from Telegram ")
+          and str(OWNER) not in json.dumps(r.after), r.after)
+    msgs = ctx.sink.new(wait=5)
+    check(WHO, "a19 one test message went out, and nothing else; fail2ban was asked one thing, and its jail is active (no N08-13)",
+          len(msgs) == 1 and msgs[0].startswith("auto_sec test ") and lab.f2b_calls() == ["status sshd"] and not r.has("[N08-13]")
+          and not r.has("[N08-14]") and r.has(N15) and BANNED not in r.log, (msgs, r.n[-600:]))
+    timer(ctx, lab, "a19")
+
+    # a login, its alert with a button, and two presses
+    rec = dict(fixture(kind="accepted", method="password", user="root"))
+    rec["__REALTIME_TIMESTAMP"] = str(int(time.time() * 1000000))
+    seen = len(ctx.sink.all())
+    lab.event(rec)
+    end = time.monotonic() + 20
+    alert = None
+    while alert is None and time.monotonic() < end:
+        alert = ([m for m in ctx.sink.all()[seen:] if "logged in over SSH" in m.get("text", "")] or [None])[0]
+        time.sleep(0.3)
+    ctx.sink.new()
+    rows = (alert or {}).get("reply_markup", {}).get("inline_keyboard", [])
+    data = rows[0][0].get("callback_data", "") if rows and rows[0] else ""
+    code = data[2:]
+    check(WHO, "a19 a login alert of the real sender now has the button 'Not me', and the sender wrote down what it would do, and the "
+               "login, in the places the role made",
+          bool(alert) and len(rows) == 1 and rows[0][0].get("text") == "Not me" and bool(re.fullmatch(r"a:[0-9a-f]{32}", data))
+          and os.path.isfile(lab.path(ACTIONS + "/" + code + ".json")) and os.path.isfile(lab.path(LOGINS_JSON))
+          and stat.S_IMODE(os.lstat(lab.path(ACTIONS + "/" + code + ".json")).st_mode) == 0o600, (alert, btn_things(lab)))
+    if alert and code:
+        mid = alert["n"]
+        press(ctx, 1, STRANGER, mid, "a:" + code)
+        told = answered(ctx, "q1")
+        check(WHO, "a19 a press from an account that is not named: it is told so, with its own number (that is how you learn yours), "
+                   "and no order is written",
+              told == "This Telegram account may not press auto_sec's buttons on localhost. Its number is %d." % STRANGER
+              and os.listdir(lab.path(ORDERS)) == [], (told, os.listdir(lab.path(ORDERS))))
+        press(ctx, 2, OWNER, mid, "a:" + code)
+        first = answered(ctx, "q2")
+        press(ctx, 3, OWNER, mid, "y:" + code)
+        second = answered(ctx, "q3")
+        orders = os.listdir(lab.path(ORDERS))
+        check(WHO, "a19 the named account presses and says Yes: the listener writes one order (0600) into the folder the role made",
+              first == "Press Yes within a minute to do it." and second == "Working on it. The result comes as a message."
+              and len(orders) == 1 and bool(re.fullmatch(r"o\.[0-9A-Za-z._-]+\.ord", orders[0]))
+              and stat.S_IMODE(os.lstat(lab.path(ORDERS + "/" + orders[0])).st_mode) == 0o600, (first, second, orders))
+        # Nothing plays auto-sec-act.path in the lab, so no acting program takes the order: it is taken away by hand.
+        for name in orders:
+            os.remove(lab.path(ORDERS + "/" + name))
+    open(os.path.join(ctx.sink.dir, "updates"), "w").close()        # a later listener must not be handed these presses again
+
+    # a second run
+    skip = ("var/lib/auto-sec/detect", "var/spool/auto-sec/events", BK_DIR)
+    installed = snap(L, skip=skip)
+    lab.calls()
+    r = lab.play(v, env=f2b)
+    check(WHO, "a19 the second run: no change, and the plan shows the buttons' own line",
+          r.rc == 0 and r.has("08 detection: no change") and r.out["plan_08"] == [] and r.out["apply"] is False
+          and bool(re.search(r"08 detection: buttons: on, 1 account\(s\) may press, last answer from Telegram 20\d\d-", r.n))
+          and r.has(N15) and not r.has(BTN_NOW) and r.out["btn_report"].startswith("on, 1 account(s) may press, "),
+          (r.rc, r.out and r.out["btn_report"], r.n[-1200:]))
+    eq(WHO, "a19 the second run wrote nothing, started nothing, sent nothing",
+       (diff(installed, snap(L, skip=skip)), lab.calls(), ctx.sink.new()), ([], [], []))
+
+    # What the acting program wrote down, for the report. And the program on the server is not trusted: an
+    # auto-sec-detect that someone with root changed, and a list with braces, control characters and far too much.
+    log = ["2026-12-01 10:%02d:00 UTC  0123abcd  not_me  by %d  done" % (i, OWNER) for i in range(14)]
+    log[12] = "2026-12-01 10:12:00 UTC  {{ 7 * 7 }}  `id` \x1b[31m {% raw %}  by 1  x"
+    log[13] = "2026-12-01 10:13:00 UTC  " + "long " * 100
+    with open(lab.path(ACT_DIR + "/done.log"), "w", encoding="utf-8") as fh:
+        fh.write("\n".join(log) + "\n")
+    hostile = os.path.join(lab.base, "hostile-detect")
+    pam.write(hostile, "#!/bin/sh\n# (lab) stands for an auto-sec-detect that someone with root changed\ncat \"$0.$1\"\n", 0o755)
+    pam.write(hostile + ".status", json.dumps({
+        "verdict": "on", "line": "detection: on, last alive message never", "mode": "journal", "test_mode": False,
+        "buttons_verdict": "on", "buttons_line": "on, {{ 7 * 7 }} {% raw %} \x1b[31m`id` " + "x" * 600,
+        "buttons_may_press": "a great many"}) + "\n")
+    r = lab.play(dict(v, _det_cmd=[hostile]), args=["-e", "autosec_plan_only=true"], env=f2b)
+    got = (r.out or {}).get("btn_log", [])
+    check(WHO, "a19 for the report: the last 10 lines of what the acting program wrote down, each cut to 300 characters, without "
+               "braces or control characters",
+          r.rc == 0 and len(got) == 10 and got[0] == log[4] and got[8] == "2026-12-01 10:12:00 UTC  ?? 7 * 7 ??  `id` ?[31m ?% raw %?  by 1  x"
+          and 295 <= len(got[9]) <= 300 and got[9].startswith("2026-12-01 10:13:00 UTC  long long ")
+          and all(re.fullmatch(r"[ -z|~]*", ln) for ln in got), (r.rc, got[:1], got[8:]))
+    line = r.out["status"]["buttons_line"] if r.out else ""
+    check(WHO, "a19 a changed auto-sec-detect: its line about the buttons is shown cut and cleaned, a count that is no number counts as 0, "
+               "and nothing of it is run as a template",
+          r.rc == 0 and line.startswith("on, ?? 7 * 7 ?? ?% raw %? ?[31m`id`") and len(line) <= 303 and int(r.out["status"]["may_press"]) == 0
+          and r.out["btn_report"] == line and r.has("08 detection: buttons: on, ?? 7 * 7 ?? ?% raw %? ?[31m`id`")
+          and "{{ 7" not in r.log and "49" not in line, (r.rc, line[:80], r.out and r.out["status"]))
+    os.remove(lab.path(ACT_DIR + "/done.log"))
+
+    # a changed setting
+    lab.calls()
+    old_pid = lab.listener_pid()
+    v = dict(v, detection_buttons_users=[OWNER, 222222222])
+    r = lab.play(v, env=f2b)
+    check(WHO, "a19 one more account: the plan replaces the settings and restarts the sender, the journal reader and the listener, "
+               "which reads its settings only when it starts",
+          r.rc == 0 and r.has("08 detection: replace: %s/etc/auto-sec/detect.conf (0600): " % L)
+          and r.has("may press: the Telegram accounts %d, 222222222;" % OWNER)
+          and r.has("restart: %s: the listener of the buttons (restart)" % BTN_UNIT) and not r.has("restart: " + ACT_PATH)
+          and not r.has("restart: " + BK_UNIT) and not r.has(BTN_NOW) and not r.has("daemon-reload: systemd"), (r.rc, r.n[-900:]))
+    eq(WHO, "a19 ... systemd restarted those three, nothing else, and the settings name both accounts",
+       (lab.calls(), lab.conf("detect.conf", "detect").get("button_users")),
+       (["restart auto-sec-alert.service", "restart auto-sec-login-watch.service", "restart " + BTN_UNIT], "%d 222222222" % OWNER))
+    st = lab.status()
+    check(WHO, "a19 ... another listener runs now, and two accounts may press",
+          lab.listener_pid() not in (0, old_pid) and st.get("buttons_verdict") == "on" and st.get("buttons_may_press") == 2
+          and st.get("problems") == [], (old_pid, lab.listener_pid(), st))
+    eq(WHO, "a19 ... a test message went out, and no 'the watcher was stopped' message", [t[:13] for t in ctx.sink.new(wait=5)], ["auto_sec test"])
+    v = dict(v, detection_test_alert=False)
+
+    # dead
+    gone = lab.listener_pid()
+    if gone:                    # (never signal 0: that would be this test's own process group)
+        os.kill(gone, signal.SIGTERM)
+    end = time.monotonic() + 10
+    while gone and os.path.isdir("/proc/%d" % gone) and time.monotonic() < end:
+        time.sleep(0.1)
+    os.remove(os.path.join(lab.sd, "unit." + BTN_UNIT))
+    old = time.time() - 3600
+    os.utime(lab.path(LISTEN + "/alive"), (old, old))
+    r = lab.play(v, args=["-e", "autosec_plan_only=true"], env=f2b)
+    check(WHO, "a19 the listener is gone: the plan says 'buttons: DEAD' (W08-2) and plans to start it; login alerts and break-in "
+               "alerts stay on",
+          r.rc == 0 and r.has("[W08-2] WARNING: buttons: DEAD (the listener of the buttons is not running (%s: inactive)) on localhost. "
+                              "No press is heard until the listener runs again. On the server: sudo auto-sec-detect status" % BTN_UNIT)
+          and r.has("08 detection: start: %s: the listener of the buttons (start)" % BTN_UNIT) and r.out["status"]["buttons"] == "dead"
+          and r.out["status"]["verdict"] == "on" and r.out["bk_status"]["verdict"] == "on"
+          and r.out["btn_report"] == "DEAD (the listener of the buttons is not running (%s: inactive)); 2 account(s) may press" % BTN_UNIT,
+          (r.rc, r.out and r.out["btn_report"], r.n[-900:]))
+    run_out(lab)
+    lab.detect("check")
+    msgs = ctx.sink.new(wait=5)
+    check(WHO, "a19 the independent checker says so in the chat by itself", len(msgs) == 1
+          and msgs[0].startswith("auto_sec detection problem: localhost") and "the listener of the buttons is not running" in msgs[0], msgs)
+    r = lab.play(v, env=f2b)
+    check(WHO, "a19 the next run starts it again: the buttons answer 'on'",
+          r.rc == 0 and r.after["status"]["buttons"] == "on" and lab.calls() == ["start " + BTN_UNIT] and lab.listener_pid() > 0,
+          (r.rc, r.after, r.n[-600:]))
+    run_out(lab)
+    lab.detect("check")
+    ctx.sink.new(wait=5)
+
+    # false removes nothing, and switches the buttons off
+    off = dict(v, detection_buttons=False)
+    things = btn_things(lab)
+    lab.f2b_calls()
+    r = lab.play(off, env=f2b)
+    check(WHO, "a19 detection_buttons: false with the buttons installed: the settings are written again with 'buttons: off', the "
+               "three services are started again, and nothing is removed or stopped (N08-17)",
+          r.rc == 0 and r.has("08 detection: replace: %s/etc/auto-sec/detect.conf (0600): " % L)
+          and r.has("journal reader only; break-in alerts: on; buttons: off; TEST MODE") and r.has(N17)
+          and not r.has("[N08-15]") and not r.has("[N08-16]") and not r.has("remove: ") and not r.has("stop: ")
+          and r.out["buttons_inst"] is True and r.out["buttons_on"] is False and r.out["buttons_there"] is True
+          and r.out["plan"]["btn_rm"]["files"] == [] and lab.f2b_calls() == [], (r.rc, r.out and r.out["plan"], r.n[-1200:]))
+    conf = lab.conf("detect.conf", "detect")
+    eq(WHO, "a19 ... systemd restarted the sender, the journal reader and the listener; every file, link and folder of the buttons "
+            "is still there; the settings say buttons = false and hold none of the four other values",
+       (lab.calls(), btn_things(lab) == things, conf.get("buttons"), [k for k in ("button_users", "never_stop", "never_lock", "block") if k in conf]),
+       (["restart auto-sec-alert.service", "restart auto-sec-login-watch.service", "restart " + BTN_UNIT], True, "false", []))
+    asked = len(sink_lines(ctx, "polls"))
+    time.sleep(3)
+    said = read(os.path.join(lab.sd, "listener.log"))
+    check(WHO, "a19 ... the listener runs and asks Telegram nothing: its own log says so, and no question reaches the fake Telegram",
+          lab.listener_pid() > 0 and "buttons are off (buttons = false in /etc/auto-sec/detect.conf): Telegram is not asked" in said
+          and len(sink_lines(ctx, "polls")) == asked and TOKEN not in said, (lab.listener_pid(), asked, said[-300:]))
+    st = lab.status()
+    eq(WHO, "a19 ... the sender says the buttons are off, and has no problem with that; the report's line says it plainly",
+       (st.get("verdict"), st.get("buttons_verdict"), st.get("problems"), r.after["btn_report"]), ("on", "off", [], BTN_OFF))
+    seen = len(ctx.sink.all())
+    lab.event(fixture(kind="accepted", method="password", user="root"))
+    msgs = ctx.sink.new(wait=15)
+    check(WHO, "a19 ... a login still sends its alert, now without a button",
+          len(msgs) == 1 and "root logged in over SSH with a PASSWORD" in msgs[0] and "reply_markup" not in ctx.sink.all()[seen], msgs)
+    kept = snap(L, skip=skip)
+    r = lab.play(off, env=f2b)
+    check(WHO, "a19 the next run with false: no change, the note again, and nothing written, started or sent",
+          r.rc == 0 and r.has("08 detection: no change") and r.has(N17) and r.out["btn_report"] == BTN_OFF
+          and diff(kept, snap(L, skip=skip)) == [] and lab.calls() == [] and ctx.sink.new() == [], (r.rc, r.out and r.out["btn_report"], r.n[-900:]))
+    r = lab.play({"detection_enabled": False})
+    check(WHO, "a19 detection_enabled: false as well: nothing is removed either, and the note names the buttons too (N08-1)",
+          r.rc == 0 and r.has("08 detection: no change") and r.has("The buttons of an earlier run stay as they are too, and go with them.")
+          and not r.has("[N08-17]") and diff(kept, snap(L, skip=skip)) == [] and lab.calls() == [], (r.rc, r.n[-700:]))
+
+    # true again
+    r = lab.play(v, args=["-e", "autosec_plan_only=true"], env=f2b)
+    check(WHO, "a19 detection_buttons: true again: the plan writes the settings, restarts the three services, and says that the "
+               "server asks Telegram for presses from now on",
+          r.rc == 0 and r.has("break-in alerts: on; buttons: on; may press: the Telegram accounts %d, 222222222;" % OWNER) and r.has(BTN_NOW)
+          and r.has("restart: %s: the listener of the buttons (restart)" % BTN_UNIT) and not r.has("write: %s/%s" % (L, ACT_BIN))
+          and r.out["btn_report"] == "installed, but switched off in the settings on the server: this run switches them on"
+          and r.out["plan"]["btn_fresh"] is False and r.out["plan"]["btn_listen"] is True, (r.rc, r.out and r.out["btn_report"], r.n[-900:]))
+    t1 = time.time()
+    r = lab.play(v, env=f2b)
+    check(WHO, "a19 ... and the run does it: the listener asks again, and the buttons answer 'on'",
+          r.rc == 0 and heard(lab, t1) > 0 and lab.status().get("buttons_verdict") == "on" and r.after["status"]["buttons"] == "on"
+          and lab.calls() == ["restart auto-sec-alert.service", "restart auto-sec-login-watch.service", "restart " + BTN_UNIT],
+          (r.rc, r.after, r.n[-600:]))
+    ctx.sink.new(wait=2)
+    timer(ctx, lab, "a19, at its end")
+    lab.kept = True             # a20 takes the buttons out of this lab
+    ctx.btn_lab = lab
+
+    # M08-8: a listener that does not come up
+    low = Lab(ctx, "btn-down")
+    jv = btn(ctx, detection_test_alert=False)
+    r = low.play(jv, env={"LAB_LISTENER_DOWN": "1"})
+    check(WHO, "a19 M08-8: the buttons are installed but their listener does not answer as running: the run stops and says where to look",
+          r.rc != 0 and r.has("[M08-8] The buttons are installed on localhost, but their listener does not answer as running: "
+                              "DEAD (the listener of the buttons is not running (%s: failed))." % BTN_UNIT)
+          and r.has("The alerts work, but a press is not heard. On the server: sudo auto-sec-detect status; journalctl -u auto-sec-buttons -n 30")
+          and r.has("To take the buttons out instead: detection_buttons: false and one run with -e detection_buttons_remove=true"),
+          (r.rc, r.n[-900:]))
+    st = low.status()
+    eq(WHO, "a19 ... login alerts were installed and proven before that: on, and their status names the listener as the problem",
+       (st.get("verdict"), st.get("buttons_verdict"), low.calls()), ("on", "dead", ["start " + u for u in UNITS + [ACT_PATH, BTN_UNIT]]))
+    check(WHO, "a19 ... and the plan said that only 'Not me' will appear (N08-14) and that the jail sshd is not active (N08-13)",
+          r.has(N13) and r.has(N14) and r.has(N15) and low.f2b_calls() == ["status sshd"], r.n[-900:])
+    r = low.play(jv)
+    check(WHO, "a19 the next run starts the listener: on, and nothing else is written",
+          r.rc == 0 and low.calls() == ["start " + BTN_UNIT] and r.after["status"]["buttons"] == "on" and low.listener_pid() > 0
+          and not r.has("write: %s" % low.path(ACT_BIN)) and low.status().get("problems") == [], (r.rc, low.status(), r.n[-700:]))
+    eq(WHO, "a19 no message went out in these runs (detection_test_alert: false, and no stop message during a run)", ctx.sink.new(wait=2), [])
+    timer(ctx, low, "a19, the second lab")
+    low.kept = True             # a20 takes the buttons out of this lab too
+    ctx.btn_down = low
+
+
+# --------------------------------------------------------------------- a20
+@group
+def a20_buttons_removal(ctx):
+    """The buttons taken out alone (-e detection_buttons_remove=true), left alone by the removal of the break-in alerts, and
+    taken out with everything (-e detection_remove=true)"""
+    lab = btn_installed(ctx, "btn_lab", "btn-rm", detection_breakin=True)
+    if lab is None:
+        return
+    L = lab.root
+    timer(ctx, lab, "a20")
+    v = bk(ctx, detection_buttons=False, detection_test_alert=False)       # break-in alerts stay as they are
+    rm = dict(v, detection_buttons_remove=True)
+    skip = ("var/lib/auto-sec/detect/state.json", LISTEN + "/state.json")
+
+    # refusals first: nothing may change
+    before = snap(L, skip=skip)
+    open(os.path.join(lab.sd, "pending"), "w").close()
+    r = lab.play(rm)
+    os.remove(os.path.join(lab.sd, "pending"))
+    check(WHO, "a20 R08-5: taking the units of the buttons out ends with a daemon-reload, which would load unit edits of yours: refused",
+          r.rc != 0 and r.has("[R08-5] localhost has unit edits systemd has not loaded yet: lab-edited.service. Taking the units of the "
+                              "buttons out ends with a daemon-reload, which would load them too.") and r.has(NOTHING), (r.rc, r.n[-600:]))
+    text = read(lab.path(ACT_BIN))
+    pam.write(lab.path(ACT_BIN), "\n".join(ln for i, ln in enumerate(text.split("\n")) if i != 1), 0o700)
+    r = lab.play(rm)
+    check(WHO, "a20 R08-3: the acting program lost auto_sec's header line: nothing of the buttons is removed",
+          r.rc != 0 and r.has("[R08-3] %s on localhost is not auto_sec's" % lab.path(ACT_BIN)) and r.has(NOTHING), (r.rc, r.n[-600:]))
+    pam.write(lab.path(ACT_BIN), text, 0o700)
+    eq(WHO, "a20 ... after both refusals nothing changed, nothing was stopped, no message was sent",
+       (diff(before, snap(L, skip=skip)), lab.calls(), ctx.sink.new()), ([], [], []))
+
+    # the plan
+    r = lab.play(rm, args=["-e", "autosec_plan_only=true"])
+    dirs = ", ".join("%s/%s" % (L, d) for d in BTN_DIRS)
+    lines = [
+        "08 detection: replace: %s/etc/auto-sec/detect.conf (0600): " % L,
+        "journal reader only; break-in alerts: on; buttons: off; TEST MODE",
+        "restart: auto-sec-alert.service: the sender (restart)",
+        "restart: auto-sec-login-watch.service: the journal reader (restart)",
+        "stop: " + BTN_UNIT,
+        "stop: " + ACT_PATH,
+        "stop: %s (the acting program: an order it is working on is finished first)" % ACT_JOB,
+        "remove: %s/%s (a link)" % (L, ACT_LINK),
+        "remove: %s/%s (a link)" % (L, BTN_LINK),
+        "remove: %s/%s" % (L, BTN_UNIT_FILE),
+        "remove: %s/%s" % (L, ACT_PATH_FILE),
+        "remove: %s/%s" % (L, ACT_JOB_FILE),
+        "remove: %s/%s" % (L, ACT_BIN),
+        "remove: the buttons' own files in %s, and the sender's list of the last logins (%s/%s), then the folders that are empty: %s"
+        % (dirs, L, LOGINS_JSON, dirs),
+        "daemon-reload: systemd (the units of the buttons are gone)",
+        "server: 1 files, 0 packages, 3 services (re)started, 0 firewall rules, 7 removed, 3 unit(s) stopped",
+        "08 removal: a file that is not auto_sec's stays, and so does its folder",
+    ]
+    eq(WHO, "a20 the plan of the removal: the settings rewritten, the two restarts, the three units stopped, every link, file and "
+            "folder that goes, the daemon-reload",
+       ([ln for ln in lines if not r.has(ln)], r.rc), ([], 0))
+    check(WHO, "a20 ... it says that what a button did stays (N08-16); nothing of PAM, no undo, nothing of the break-in alerts, no "
+               "'last message' (the programs have none for the buttons); and the report line says what the run will do",
+          r.has(N16) and not r.has("pam-auth-update") and not r.has("the automatic undo") and not r.has("[N08-17]")
+          and not r.has("one last message") and not r.has(BK_UNIT) and not r.has(lab.path(BK_DIR))
+          and r.out["btn_report"] == "being taken out by this run (-e detection_buttons_remove=true)"
+          and r.out["plan"]["btn_rm"] == {"files": ["listener", "act_path", "act_service", "act"], "links": [ACT_PATH, BTN_UNIT],
+                                          "dirs": [lab.path(d) for d in BTN_DIRS], "stop": [BTN_UNIT, ACT_PATH], "job": True},
+          (r.out and r.out["plan"], r.n[-900:]))
+    eq(WHO, "a20 ... and the plan changed nothing", (diff(before, snap(L, skip=skip)), lab.calls(), ctx.sink.new()), ([], [], []))
+    pid = r.plan_id()
+    r = lab.play(rm, args=["--check"])
+    check(WHO, "a20 --check: says what the real run takes out, and takes nothing out; the same plan has the same id",
+          r.rc == 0 and r.has("takes the buttons out (stops %s, %s, %s, removes %s/%s" % (BTN_UNIT, ACT_PATH, ACT_JOB, L, BTN_UNIT_FILE))
+          and diff(before, snap(L, skip=skip)) == [] and lab.calls() == [] and ctx.sink.new() == []
+          and bool(pid) and r.plan_id() == pid, (r.rc, pid, r.plan_id(), r.n[-700:]))
+    r = lab.play(dict(rm, autosec_require_approval=True))
+    check(WHO, "a20 with autosec_require_approval the removal needs your OK like any change (R00-4), and nothing is taken out without it",
+          r.rc != 0 and r.has("[R00-4]") and r.plan_id() == pid and diff(before, snap(L, skip=skip)) == []
+          and lab.calls() == [] and ctx.sink.new() == [], (r.rc, r.plan_id(), r.n[-500:]))
+
+    # a file of yours in the acting program's folder stays, and the run says so
+    made = button_files(lab)
+    pam.write(lab.path(ACT_DIR + "/notes-of-mine.txt"), "mine\n")
+    lab.marks()
+    r = lab.play(dict(rm, autosec_require_approval=True), args=["-e", "autosec_approve=" + pid])
+    left = [ACT_DIR, ACT_DIR + "/notes-of-mine.txt"]
+    check(WHO, "a20 a file of yours in the acting program's folder: it stays, its folder stays, and the run stops and names the folder",
+          r.rc != 0 and r.plan_id() == pid and r.has("After the removal of the buttons, these are still on localhost: %s/%s" % (L, ACT_DIR))
+          and r.has("left %s/%s" % (L, ACT_DIR)) and r.has("Login alerts and break-in alerts are not touched by this")
+          and btn_things(lab) == left, (r.rc, btn_things(lab), r.n[-900:]))
+    check(WHO, "a20 ... every file the three programs keep in the four folders went (%d names), and the sender's list of the last "
+               "logins: the removal list of the role knows them all" % len(made), len(made) == 17 and btn_things(lab) == left,
+          (made, btn_things(lab)))
+    check(WHO, "a20 ... an order waited in the folder, and in the lab no acting program takes one: the run waited half a minute "
+               "for it, said so, and went on",
+          r.has("WARNING: an order waited and the acting program did not take it on localhost. A button that was pressed in the last "
+                "minutes may not have been acted on: look for its result message in your chat. The run goes on."), r.n[-1500:])
+    eq(WHO, "a20 ... the listener was stopped first, after the sender had its new settings; then the unit that starts the acting "
+            "program and the acting program's own unit; then systemd was told",
+       lab.calls(), ["restart auto-sec-alert.service", "restart auto-sec-login-watch.service", "stop " + BTN_UNIT,
+                     "stop %s %s" % (ACT_PATH, ACT_JOB), "daemon-reload", "reset-failed %s %s %s" % (BTN_UNIT, ACT_PATH, ACT_JOB)])
+    stopped = lab.marks()
+    check(WHO, "a20 ... all of it while the mark of a running auto_sec run was fresh: the stopped listener sends no 'the watcher was "
+               "stopped', and it is really gone",
+          [(verb, u) for verb, u, _age in stopped] == [("restart", "auto-sec-alert.service"), ("restart", "auto-sec-login-watch.service"),
+                                                       ("stop", BTN_UNIT), ("stop", ACT_PATH), ("stop", ACT_JOB)]
+          and all(age is not None and age < 300 for _v, _u, age in stopped) and lab.listener_pid() == 0, (stopped, lab.listener_pid()))
+    os.remove(lab.path(ACT_DIR + "/notes-of-mine.txt"))
+    ctx.sink.new(wait=2)
+    r = lab.play(rm)
+    check(WHO, "a20 the next removal run takes the empty folder out and has nothing else to do",
+          r.rc == 0 and r.has("remove: the buttons' own files in %s/%s, and the sender's list of the last logins (%s/%s), then the folders "
+                              "that are empty: %s/%s" % (L, ACT_DIR, L, LOGINS_JSON, L, ACT_DIR))
+          and not r.has("stop: ") and not r.has("daemon-reload: systemd") and btn_things(lab) == [] and lab.calls() == []
+          and r.has("The buttons are out of localhost. Login alerts and break-in alerts stay and keep working"),
+          (r.rc, btn_things(lab), r.n[-900:]))
+    st = lab.status()
+    eq(WHO, "a20 login alerts and break-in alerts stay and work: on, no problem, and the settings say buttons = false and breakin = true",
+       (st.get("verdict"), st.get("breakin_verdict"), st.get("buttons_verdict"), st.get("problems"),
+        lab.conf("detect.conf", "detect").get("buttons"), lab.conf("detect.conf", "detect").get("breakin"), r.after["btn_report"],
+        r.after["status"]["verdict"], os.path.exists(lab.path(BK_UNIT_FILE)), os.path.exists(lab.path(BK_BIN))),
+       ("on", "on", "off", [], "false", "true", "taken out by this run (-e detection_buttons_remove=true)", "on", True, True))
+    seen = len(ctx.sink.all())
+    lab.event(fixture(kind="accepted", method="password", user="root"))
+    msgs = ctx.sink.new(wait=15)
+    check(WHO, "a20 ... a root login with a password still sends its alert, without a button, and the sender keeps no list of logins "
+               "for the buttons any more",
+          len(msgs) == 1 and "root logged in over SSH with a PASSWORD" in msgs[0] and "reply_markup" not in ctx.sink.all()[seen]
+          and not os.path.exists(lab.path(LOGINS_JSON)) and not os.path.exists(lab.path(ACTIONS)), (msgs, btn_things(lab)))
+    r = lab.play(rm)
+    check(WHO, "a20 a removal run where nothing of the buttons is left: no change, and it says so",
+          r.rc == 0 and r.has("08 detection: no change") and r.has("removal: nothing of auto_sec's buttons is on this server")
+          and not r.has("[N08-16]") and lab.calls() == [] and ctx.sink.new() == []
+          and r.out["btn_report"] == "off (detection_buttons: false): no buttons under auto_sec's alerts on this server", (r.rc, r.n[-600:]))
+    # The way most servers get the buttons: login alerts and break-in alerts are there already (the README shows this plan).
+    kept = snap(L, skip=skip)
+    r = lab.play(dict(v, detection_buttons=True, detection_buttons_users=[OWNER]), args=["-e", "autosec_plan_only=true"], env={"LAB_F2B": "on"})
+    lines = [
+        "08 detection: write: folders, root only (0700): %s" % dirs,
+        "write: %s/%s: the acting program of the buttons" % (L, ACT_BIN),
+        "replace: %s/etc/auto-sec/detect.conf (0600): " % L,
+        'break-in alerts: on; buttons: on; may press: the Telegram account %d; never stopped, next to the built-in list: none; never '
+        'locked, next to the quiet keys: none; "Not me" blocks the address: yes; TEST MODE' % OWNER,
+        "write: %s/%s: the acting program's unit (auto-sec-act.path starts it when a pressed button waits; this run does not start it)"
+        % (L, ACT_JOB_FILE),
+        "write: %s/%s" % (L, ACT_PATH_FILE),
+        "write: %s/%s" % (L, BTN_UNIT_FILE),
+        "restart: auto-sec-alert.service: the sender (restart)",
+        "restart: auto-sec-login-watch.service: the journal reader (restart)",
+        "start: %s: starts the acting program when a pressed button waits (start at boot) (start)" % ACT_PATH,
+        "start: %s: the listener of the buttons (start at boot) (start)" % BTN_UNIT,
+        BTN_NOW,
+        "server: 6 files, 0 packages, 4 services (re)started, 0 firewall rules, 1 outside service(s) called",
+    ]
+    eq(WHO, "a20 the buttons added to a server that has login alerts and break-in alerts: the four folders, the four new files, the "
+            "settings replaced, the two restarts, the two new units, what the server asks Telegram from now on",
+       ([ln for ln in lines if not r.has(ln)], r.rc), ([], 0))
+    check(WHO, "a20 ... and no PAM line, no daemon-reload (the unit files are new), no second 'a message at every login' line, nothing "
+               "of the break-in watcher, and nothing changed",
+          not r.has("pam-auth-update") and not r.has("daemon-reload: systemd") and not r.has("a message at every login that is not quiet")
+          and not r.has("restart: " + BK_UNIT) and not r.has("[N08-13]") and not r.has("[N08-14]") and r.has(N15)
+          and r.out["plan"]["btn_fresh"] is True and r.out["plan"]["btn_listen"] is True and r.out["plan"]["fresh"] is False
+          and r.out["btn_report"] == "not installed yet: this run installs them" and diff(kept, snap(L, skip=skip)) == []
+          and lab.calls() == [], (r.out and r.out["plan"], r.n[-900:]))
+    lab.stop()                  # this lab is done
+
+    # both removal switches in one run, on a server that has the buttons and no break-in alerts
+    lab = btn_installed(ctx, "btn_down", "btn-both")
+    if lab is None:
+        return
+    button_files(lab, order=False)
+    r = lab.play(btn(ctx, detection_buttons=False, detection_test_alert=False, detection_buttons_remove=True, detection_breakin_remove=True))
+    check(WHO, "a20 both removal switches in one run, on a server with the buttons and without break-in alerts: the buttons go, and "
+               "the run says that nothing of the break-in alerts is there",
+          r.rc == 0 and btn_things(lab) == [] and r.has("removal: nothing of auto_sec's break-in alerts is on this server")
+          and r.has("The buttons are out of localhost. Login alerts stay and keep working") and lab.listener_pid() == 0
+          and not r.has("WARNING: an order waited") and lab.status().get("verdict") == "on" and lab.status().get("problems") == [],
+          (r.rc, btn_things(lab), lab.status(), r.n[-900:]))
+    lab.stop()                  # this lab is done
+
+    # The removal of the break-in alerts leaves the buttons alone. Then everything at once: -e detection_remove=true.
+    lab = Lab(ctx, "btn-all")
+    L = lab.root
+    pristine = snap(L)
+    full = bk(ctx, detection_buttons=True, detection_buttons_users=[OWNER], detection_test_alert=False)
+    r = lab.play(full)
+    if not eq(WHO, "a20 (lab) an install with break-in alerts and the buttons", r.rc, 0):
+        info(WHO, "log: " + r.n[-1500:])
+        return
+    watcher_files(lab, every=True)
+    quiet_login(ctx, lab)
+    lab.calls()
+    old_pid = lab.listener_pid()
+    r = lab.play(dict(full, detection_breakin=False, detection_breakin_remove=True))
+    msgs = ctx.sink.new(wait=8)
+    things = btn_things(lab)
+    check(WHO, "a20 -e detection_breakin_remove=true takes the break-in alerts out and leaves the buttons alone: their program, units, "
+               "links and folders are all there",
+          r.rc == 0 and bk_things(lab) == [] and len(msgs) == 1 and msgs[0].startswith("auto_sec: break-in alerts are being taken out")
+          and all(rel in things for rel in BTN_FILES + BTN_DIRS + [BTN_LINK, ACT_LINK]) and not r.has("[N08-16]"),
+          (r.rc, msgs, things, r.n[-900:]))
+    st = lab.status()
+    eq(WHO, "a20 ... the listener was started again with the new settings and runs; the buttons are on, and from now on only 'Not me' "
+            "appears (N08-14)",
+       (lab.calls(), lab.listener_pid() not in (0, old_pid), st.get("buttons_verdict"), st.get("breakin_verdict"), st.get("problems"),
+        r.has(N14), lab.conf("detect.conf", "detect").get("buttons"), lab.conf("detect.conf", "detect").get("breakin")),
+       (["restart auto-sec-alert.service", "restart auto-sec-login-watch.service", "restart " + BTN_UNIT, "stop " + BK_UNIT,
+         "daemon-reload", "reset-failed " + BK_UNIT], True, "on", "off", [], True, "true", "false"))
+    made = button_files(lab, order=False)
+    r = lab.play(OFF_BK, args=["-e", "autosec_plan_only=true"])
+    units = UNITS + [ACT_PATH, BTN_UNIT]
+    lines = (["08 detection: network-call: one last message, from the server to api.telegram.org: login alerts are being taken out"]
+             + ["stop: " + u for u in units]
+             + ["stop: %s (the acting program: an order it is working on is finished first)" % ACT_JOB,
+                "remove: %s/%s (a link)" % (L, ACT_LINK), "remove: %s/%s (a link)" % (L, BTN_LINK)]
+             + ["remove: %s/%s" % (L, f) for f in BTN_FILES]
+             + ["remove: %s/usr/local/sbin/auto-sec-detect" % L,
+                "remove: auto_sec's own files in %s/var/spool/auto-sec/events, %s/var/lib/auto-sec/detect, %s/%s, %s/%s, %s/%s and %s/%s, "
+                "then the folders that are empty: %s/etc/auto-sec, %s/var/spool/auto-sec, %s/var/spool/auto-sec/events, "
+                "%s/var/lib/auto-sec/detect, %s/%s, %s/%s, %s/%s, %s/%s"
+                % (L, L, L, ORDERS, L, LISTEN, L, ACTIONS, L, ACT_DIR, L, L, L, L, L, ORDERS, L, LISTEN, L, ACTIONS, L, ACT_DIR),
+                "daemon-reload: systemd (the detection units are gone)",
+                "server: 0 files, 0 packages, 1 services (re)started, 0 firewall rules, 1 outside service(s) called, 22 removed, 8 unit(s) stopped"])
+    eq(WHO, "a20 the removal of everything, plan only: the units, links, files and folders of the buttons are listed with the rest, "
+            "and the note says that what a button did stays (N08-16)",
+       ([ln for ln in lines if not r.has(ln)], r.rc, r.has(N16), r.out and r.out["btn_report"]),
+       ([], 0, True, "being taken out by this run (-e detection_remove=true)"))
+    pid = r.plan_id()
+    lab.marks()
+    lab.calls()
+    # The acting program is in the middle of an order when the removal comes (the lab's systemd says so three times).
+    pam.write(os.path.join(lab.sd, "act.busy"), "3\n")
+    r = lab.play(dict(OFF_BK, autosec_require_approval=True), args=["-e", "autosec_approve=" + pid])
+    msgs = ctx.sink.new(wait=5)
+    check(WHO, "a20 the removal of everything passes with the id of that plan as your OK, with one last message (login alerts are "
+               "being taken out)",
+          r.rc == 0 and bool(pid) and r.plan_id() == pid and len(msgs) == 1
+          and msgs[0].startswith("auto_sec: login alerts are being taken out of localhost"), (r.rc, pid, r.plan_id(), msgs, r.n[-1200:]))
+    raw = [ln for ln in read(os.path.join(lab.sd, "calls")).split("\n") if ln]
+    asked = [i for i, ln in enumerate(raw) if ln == "is-active " + ACT_JOB]
+    ended = [i for i, ln in enumerate(raw) if ln in ("stop " + BTN_UNIT, "stop %s %s" % (ACT_PATH, ACT_JOB))]
+    check(WHO, "a20 ... the acting program was in the middle of an order: the run stopped the listener, asked until the acting "
+               "program was done (4 times), and only then stopped the unit that starts it and its own unit",
+          len(asked) == 4 and len(ended) == 2 and ended[0] < asked[0] and asked[-1] < ended[1]
+          and not os.path.exists(os.path.join(lab.sd, "act.busy")) and not r.has("WARNING: an order waited")
+          and not r.has("was still at work"), (asked, ended, raw))
+    eq(WHO, "a20 ... systemd: the listener is stopped first, then the unit that starts the acting program and the acting program's "
+            "own unit, then the others, then daemon-reload, then every stopped unit's failed mark is forgotten",
+       lab.calls(), ["stop " + BTN_UNIT, "stop %s %s" % (ACT_PATH, ACT_JOB),
+                     "stop " + " ".join(reversed(UNITS)) + " auto-sec-alive.service auto-sec-check.service", "daemon-reload",
+                     "reset-failed auto-sec-notify@*.service " + " ".join(reversed(units))
+                     + " auto-sec-alive.service auto-sec-check.service " + ACT_JOB])
+    stopped = lab.marks()
+    check(WHO, "a20 ... every unit was stopped while the mark of a running auto_sec run was fresh, and the listener is gone",
+          sorted(u for verb, u, _age in stopped if verb == "stop")
+          == sorted(units + [ACT_JOB, "auto-sec-alive.service", "auto-sec-check.service"])
+          and all(age is not None and age < 300 for _v, _u, age in stopped) and lab.listener_pid() == 0, (stopped, lab.listener_pid()))
+    eq(WHO, "a20 ... the lab tree is as it was before the install, but for two empty folders others may share (%d files of the "
+            "buttons' own went with it)" % len(made),
+       (diff(pristine, snap(L)), r.after["btn_report"], r.after["report"], r.after["btn_log"]),
+       (["etc/systemd/system/paths.target.wants", "var/lib/auto-sec"], "taken out by this run (-e detection_remove=true)",
+        "taken out by this run (-e detection_remove=true)", []))
+
+    # the secrets, once more over every run of the suite, with an install of the buttons at -vvv --diff
+    lab = Lab(ctx, "btn-vvv")
+    r = lab.play(btn(ctx), args=["-vvv", "--diff"])
+    eq(WHO, "a20 an install with the buttons at -vvv --diff passes", r.rc, 0)
+    ctx.sink.new(wait=3)
+    said = read(os.path.join(lab.sd, "listener.log")) if os.path.exists(os.path.join(lab.sd, "listener.log")) else ""
+    check(WHO, "a20 the Telegram token is in no output of any run of this suite (%d runs), and not in what the listener logs" % len(ctx.logs),
+          all(TOKEN not in log and TOKEN.split(":")[1] not in log for log in ctx.logs) and "listener started" in said
+          and TOKEN.split(":")[1] not in said, said[-300:])
+    check(WHO, "a20 it is in the sender's settings file, and in no file of the buttons",
           TOKEN in read(lab.path("etc/auto-sec/detect.conf"))
           and [rel for rel, (kind, _m, _h) in snap(lab.root).items() if kind == "file" and rel != "etc/auto-sec/detect.conf"
                and TOKEN.encode() in open(lab.path(rel), "rb").read()] == [])

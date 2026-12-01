@@ -1,9 +1,9 @@
 ---
 # roles/08-detection/tasks/read.yml - what is on the host now (read-only).
 #
-# Included by preflight.yml and again by main.yml, remove.yml and
-# breakin-remove.yml right before they change anything and after a
-# removal. One shell command prints one line per name:
+# Included by preflight.yml and again by main.yml, remove.yml,
+# breakin-remove.yml and buttons-remove.yml right before they change
+# anything and after a removal. One shell command prints one line per name:
 #   <name> absent
 #   <name> file <sha256> <1|0>    1: it carries auto_sec's header line
 #   <name> dir <mode> <owner>
@@ -18,7 +18,9 @@
 # The names: every file of _det_targets and the PAM profile, the folders
 # of _det_dirs and the sender's folder of login markers (which the sender
 # makes itself, with break-in alerts on), and the boot link of every unit
-# in _det_run.
+# in _det_run. The files, folders and units of the buttons (0.9) are in
+# those tables too. What the programs keep inside their folders is not
+# looked at here.
 #
 # Sets:
 #   _det_now        dict  name -> {type, sha, own, mode, owner}
@@ -82,7 +84,7 @@
       shift
       for d in "$@"; do
         for f in "$d"/auto-sec-alert.* "$d"/auto-sec-login-watch.* "$d"/auto-sec-alive.* "$d"/auto-sec-check.* "$d"/auto-sec-notify@* \
-                 "$d"/auto-sec-breakin-watch.*; do
+                 "$d"/auto-sec-breakin-watch.* "$d"/auto-sec-buttons.* "$d"/auto-sec-act.*; do
           if [ -e "$f" ] || [ -L "$f" ]; then echo "elsewhere $f"; fi
         done
       done

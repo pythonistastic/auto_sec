@@ -5,10 +5,10 @@
 # checks who pressed and writes a small order file, "this account pressed
 # button X". What X does was written down by the sender when the alert
 # went out, and the acting program (auto-sec-act.service) reads it there,
-# never from the order. This unit is the only one that reads data from the
-# internet, so it is kept small: it can write into its own two folders and
-# nowhere else, and it has no right beyond that. It restarts by itself.
-# When it stops or fails, a unit of its own says so
+# never from the order. This unit is the only one that takes in what
+# people send through Telegram, so it is kept small: it can write into its
+# own two folders and nowhere else, and it has no right beyond that. It
+# restarts by itself. When it stops or fails, a unit of its own says so
 # (auto-sec-notify@.service), and the checker says so again within 5
 # minutes (auto-sec-check.timer).
 [Unit]
@@ -20,7 +20,9 @@ Type=simple
 ExecStart=/usr/bin/python3 -I /usr/local/sbin/auto-sec-detect listen
 Restart=always
 RestartSec=5
-ExecStopPost=-/usr/bin/systemctl --no-block start auto-sec-notify@%n.service
+# ("+": systemd runs this one fixed line outside the limits below. The
+# listener itself cannot talk to systemd: see RestrictAddressFamilies.)
+ExecStopPost=-+/usr/bin/systemctl --no-block start auto-sec-notify@%n.service
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
@@ -44,23 +46,33 @@ SystemCallErrorNumber=EPERM
 UMask=0077
 # It runs as root, because the settings file with the bot's token is
 # root's. But it has none of root's special rights: it cannot read a file
-# that belongs to another account and is closed to others, and it sees no
-# process but its own.
+# that belongs to another account and is closed to others, and it cannot
+# look into the processes of other accounts or of the system's services.
 CapabilityBoundingSet=
 ProtectProc=invisible
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# The internet, and no local socket. Root is root for many services even
+# without its special rights: systemd, D-Bus, Docker or a database take a
+# request from root over their local sockets. This unit cannot open one.
+RestrictAddressFamilies=AF_INET AF_INET6
 MemoryMax=100M
 # Places it never needs, and that hold what root itself keeps closed:
 # passwords, sudo's rules, the keys of the SSH server, of web certificates
 # and of VPNs, what the hosting provider left behind, containers, backups,
-# logs, cron's tables, and the folders where web apps usually live. They
-# are not there for this unit. (A list like this is never complete: a
-# secret that root keeps somewhere else stays readable for it.)
+# logs, cron's tables, other services' secrets, and the folders where web
+# apps usually live. They are not there for this unit. (A list like this
+# is never complete: a secret that root keeps somewhere else stays
+# readable for it.)
 InaccessiblePaths=-/etc/shadow -/etc/shadow- -/etc/gshadow -/etc/gshadow- -/etc/sudoers -/etc/sudoers.d -/etc/ssh
 InaccessiblePaths=-/etc/ssl/private -/etc/letsencrypt -/etc/wireguard -/etc/openvpn -/etc/ipsec.secrets -/etc/ipsec.d
 InaccessiblePaths=-/etc/netplan -/etc/cloud -/var/lib/cloud -/var/lib/docker -/var/lib/containerd -/var/lib/private
 InaccessiblePaths=-/var/lib/snapd -/var/backups -/var/log -/var/mail -/var/spool/cron -/var/www
 InaccessiblePaths=-/boot -/opt -/srv -/mnt -/media
+InaccessiblePaths=-/etc/mysql -/etc/postfix -/etc/krb5.keytab -/etc/kubernetes -/etc/rancher -/etc/docker
+InaccessiblePaths=-/etc/credstore -/etc/credstore.encrypted -/run/credstore -/run/credentials -/run/cloud-init -/run/log
+InaccessiblePaths=-/var/lib/systemd -/var/lib/rancher -/var/lib/kubelet
+# Shared memory, message queues and the terminals of people who are
+# logged in: places in /dev that are shared with every other program.
+InaccessiblePaths=-/dev/shm -/dev/mqueue -/dev/hugepages -/dev/pts
 # The orders it writes, and its own state. Not the action records: it must
 # not be able to change what a button does.
 ReadWritePaths=/var/spool/auto-sec/orders /var/lib/auto-sec/detect/listen

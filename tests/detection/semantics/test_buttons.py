@@ -1719,6 +1719,7 @@ class TestListening(WithSink):
 
 DAMAGED = "A button was pressed, but its record on this server is damaged. Nothing was done."
 TOO_OLD = "A button was pressed, but it is older than 24 hours. Nothing was done."
+OFF = "A button was pressed, but the buttons are switched off on this server. Nothing was done."
 NEVER = ("ssh.service", "sshd.service", "ssh@0-203.0.113.9:22-203.0.113.5:4022.service", "sshd@3.service", "dropbear.service",
          "systemd-journald.service", "systemd-logind.service", "systemd-networkd.service", "dbus.service", "dbus-broker.service",
          "user@1000.service", "getty@tty1.service", "serial-getty@ttyS0.service", "console-getty.service",
@@ -2144,13 +2145,13 @@ class TestActor(WithActor):
             self.assertTrue(os.path.exists(self.own(code + ".done")))      # the button is used all the same
 
     def test_buttons_off_or_no_settings(self):
-        """buttons = false, or no settings file: an order that comes all the same is dropped"""
+        """buttons = false, or no settings file: an order that comes all the same is not acted on, and the owner is told so (the listener answered "Working on it" a moment before the buttons were switched off)"""
         code = self.lab.record("stop_unit")
         self.lab.write_conf(buttons="false")
-        self.assertEqual(self.go(code), (0, [], []))
+        self.assertEqual(self.go(code), (0, [[OFF]], []))
         os.unlink(self.lab.path("/etc/auto-sec/detect.conf"))
-        self.assertEqual(self.go(code), (0, [], []))
-        self.assertEqual([line.split("  ")[4] for line in self.lab.done_log()], ["dropped: buttons are off on this server"] * 2)
+        self.assertEqual(self.go(code), (0, [[OFF]], []))
+        self.assertEqual([line.split("  ")[4] for line in self.lab.done_log()], ["nothing done: buttons are off on this server"] * 2)
         self.assertEqual((self.lab.orders(), os.path.exists(self.own(code + ".done"))), ([], False))
 
     def test_the_folder_of_the_orders(self):
@@ -2851,18 +2852,22 @@ class TestStatic(unittest.TestCase):
             "auto-sec-buttons.service": [
                 "[Unit]", "Description=auto_sec buttons: the listener", "After=network.target", "[Service]", "Type=simple",
                 "ExecStart=/usr/bin/python3 -I /usr/local/sbin/auto-sec-detect listen", "Restart=always", "RestartSec=5",
-                "ExecStopPost=-/usr/bin/systemctl --no-block start auto-sec-notify@%n.service", "NoNewPrivileges=true",
+                "ExecStopPost=-+/usr/bin/systemctl --no-block start auto-sec-notify@%n.service", "NoNewPrivileges=true",
                 "ProtectSystem=strict", "ProtectHome=true", "PrivateTmp=true", "PrivateDevices=true",
                 "ProtectKernelTunables=true", "ProtectKernelModules=true", "ProtectKernelLogs=true", "ProtectControlGroups=true",
                 "ProtectClock=true", "ProtectHostname=true", "RestrictSUIDSGID=true", "RestrictRealtime=true",
                 "RestrictNamespaces=true", "LockPersonality=true", "MemoryDenyWriteExecute=true", "SystemCallArchitectures=native",
                 "SystemCallFilter=@system-service", "SystemCallErrorNumber=EPERM", "UMask=0077",
-                "CapabilityBoundingSet=", "ProtectProc=invisible", "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX", "MemoryMax=100M",
+                "CapabilityBoundingSet=", "ProtectProc=invisible", "RestrictAddressFamilies=AF_INET AF_INET6", "MemoryMax=100M",
                 "InaccessiblePaths=-/etc/shadow -/etc/shadow- -/etc/gshadow -/etc/gshadow- -/etc/sudoers -/etc/sudoers.d -/etc/ssh",
                 "InaccessiblePaths=-/etc/ssl/private -/etc/letsencrypt -/etc/wireguard -/etc/openvpn -/etc/ipsec.secrets -/etc/ipsec.d",
                 "InaccessiblePaths=-/etc/netplan -/etc/cloud -/var/lib/cloud -/var/lib/docker -/var/lib/containerd -/var/lib/private",
                 "InaccessiblePaths=-/var/lib/snapd -/var/backups -/var/log -/var/mail -/var/spool/cron -/var/www",
                 "InaccessiblePaths=-/boot -/opt -/srv -/mnt -/media",
+                "InaccessiblePaths=-/etc/mysql -/etc/postfix -/etc/krb5.keytab -/etc/kubernetes -/etc/rancher -/etc/docker",
+                "InaccessiblePaths=-/etc/credstore -/etc/credstore.encrypted -/run/credstore -/run/credentials -/run/cloud-init -/run/log",
+                "InaccessiblePaths=-/var/lib/systemd -/var/lib/rancher -/var/lib/kubelet",
+                "InaccessiblePaths=-/dev/shm -/dev/mqueue -/dev/hugepages -/dev/pts",
                 "ReadWritePaths=/var/spool/auto-sec/orders /var/lib/auto-sec/detect/listen", "[Install]", "WantedBy=multi-user.target"],
             "auto-sec-act.path": [
                 "[Unit]", "Description=auto_sec buttons: start the acting program when an order waits",

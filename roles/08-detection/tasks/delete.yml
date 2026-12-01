@@ -2,11 +2,14 @@
 # roles/08-detection/tasks/delete.yml - delete auto_sec's own links, files
 # and empty folders. One script on the host.
 #
-# Included by remove.yml (everything of detection) and by
-# breakin-remove.yml (the break-in part alone), with:
+# Included by remove.yml (everything of detection), by breakin-remove.yml
+# (the break-in part alone) and by buttons-remove.yml (the buttons alone),
+# with:
 #   _det_del_units  the units whose boot links go (names from _det_run)
 #   _det_del_files  the files that go, by short name (_det_targets)
 #   _det_del_dirs   the folders that go, innermost first
+#   _det_del_kept   (optional) more names the programs keep, in folders
+#                   that stay: [{dir, names}], like _det_kept
 # Not in --check: the callers do not get here then.
 #
 # The script trusts nothing it is not told to prove:
@@ -17,7 +20,8 @@
 #     (_det_kept), and only plain files;
 #   - a folder goes only when it is empty after that.
 # It prints "removed <path>" for what went and "left <path>" for what it
-# found and did not delete. Sets _det_rm_out.
+# found and did not delete (also for one of the programs' own files in a
+# folder that could not be deleted). Sets _det_rm_out.
 
 - name: "Detection: delete auto_sec's links, files and empty folders"
   ansible.builtin.command:
@@ -36,7 +40,7 @@
       {%- for n in _det_del_files -%}
       {%- set _ = out.append(_det_targets[n].header ~ '=' ~ _det_targets[n].dest) -%}
       {%- endfor -%}
-      {%- for k in _det_kept if k.dir in _det_del_dirs -%}
+      {%- for k in (_det_kept | selectattr('dir', 'in', _det_del_dirs) | list) + (_det_del_kept | default([])) -%}
       {%- for name in k.names -%}
       {%- set _ = out.append('k=' ~ k.dir ~ '=' ~ name) -%}
       {%- endfor -%}
@@ -62,7 +66,7 @@
             if [ -d "$d" ] && [ ! -L "$d" ]; then
               # $p is a name or a shell pattern, from role constants only
               for g in "$d"/$p; do
-                if [ -f "$g" ] && [ ! -L "$g" ]; then rm -f -- "$g"; fi
+                if [ -f "$g" ] && [ ! -L "$g" ]; then rm -f -- "$g" || echo "left $g"; fi
               done
             fi ;;
         esac

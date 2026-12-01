@@ -959,6 +959,15 @@ runs=$(grep -nE '(^|[^A-Za-z_])(subprocess\.[A-Za-z_]+|os\.(system|popen|exec[a-
   "$ROOT/$BKW" | sed -E 's/^[0-9]+:[[:space:]]*//' | paste -sd' ' -)
 expect static "the break-in watcher, which names such tools in its lists for hiding passwords, starts one program only" \
   "$runs" 'out = subprocess.run([tool("systemctl"), "is-active", unit], capture_output=True, text=True,'
+# The acting program of role 08's buttons (0.9) is the one program of auto_sec that acts on the server after a
+# press. It is searched for the password words above like every file of the roles. Here: it starts other
+# programs in one place only (run_tool: a list of words, no shell), and it sends no signal to a process itself.
+# test_buttons.py of tests/detection/semantics says the same for the parsed program.
+ACT=roles/08-detection/files/auto-sec-act
+runs=$(grep -nE '(^|[^A-Za-z_])(subprocess\.[A-Za-z_]+|os\.(system|popen|exec[a-z]*|spawn[a-z]*|posix_spawn[a-z]*|startfile|kill|killpg)|pty\.spawn|signal\.[a-z_]*kill[a-z_]*)\(' \
+  "$ROOT/$ACT" | sed -E 's/^[0-9]+:[[:space:]]*//' | paste -sd' ' -)
+expect static "the acting program of the buttons starts other programs in one place only, and sends no signal itself" \
+  "$runs" 'got = subprocess.run([path] + list(args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,'
 
 rp_new() { # name: an empty lab tree
   rm -rf "$W/rp/$1"

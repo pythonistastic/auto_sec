@@ -1,0 +1,28 @@
+#!/bin/sh
+# LAB stand-in for fail2ban-client (tests/detection/semantics/test_role.py
+# sets _det_f2b_client to this file).
+#
+# Role 08's preflight asks fail2ban one question, and only with the
+# buttons on: `status sshd`, is the jail sshd active? (N08-13). It must
+# take nothing but the exit code: the address below stands for fail2ban's
+# list of blocked addresses, and must be in no output of a run. Any other
+# call is a mistake of the role: the role never blocks an address itself.
+#   $LAB_F2B           on: the jail is active (a status like fail2ban's own,
+#                      exit 0). Anything else, or not set: fail2ban's answer
+#                      for a jail it does not have (exit 255)
+#   $LAB_SD/f2b.calls  one line per call
+echo "$*" >> "${LAB_SD:?}/f2b.calls"
+if [ "${1-}" != status ] || [ "${2-}" != sshd ] || [ $# -ne 2 ]; then
+  echo "lab: fail2ban-client was called with something else than 'status sshd'" >&2
+  exit 2
+fi
+if [ "${LAB_F2B:-off}" = on ]; then
+  printf 'Status for the jail: sshd\n'
+  # shellcheck disable=SC2016  # literal backticks, as fail2ban draws its tree
+  printf '|- Filter\n|  |- Currently failed:\t0\n|  `- Total failed:\t7\n'
+  # shellcheck disable=SC2016
+  printf '`- Actions\n   |- Currently banned:\t1\n   |- Total banned:\t3\n   `- Banned IP list:\t203.0.113.77\n'
+  exit 0
+fi
+echo "Sorry but the jail 'sshd' does not exist"
+exit 255

@@ -191,7 +191,23 @@ Anything else says "not checked by auto_sec".
     each one is filtered once more (printable ASCII, backtick -> ',
     braces -> ?), cut, and put inside a code block, so nothing in a name
     can become a link or a heading. A fact of another shape counts as
-    not there. -#}
+    not there.
+    Buttons (0.9): role 08's third line. With the buttons on it is the
+    program's own line from `auto-sec-detect status --json`: on or DEAD,
+    how many accounts may press (a count, never their numbers) and when
+    Telegram last answered. Under it the last 10 lines of what the acting
+    program wrote down on the server (/var/lib/auto-sec/act/done.log): a
+    time, the first 8 characters of a button's code, the kind, the number
+    of the account that pressed, and what happened. That is text from
+    the server too: filtered once more, cut to 300 characters a line, and
+    put inside a code block. -#}
+{% set _btn_raw = _det_btn_log | default([], true) %}
+{% set _btn_raw = _btn_raw if (_btn_raw is sequence and _btn_raw is not string and _btn_raw is not mapping) else [] %}
+{% set _btn_all = [] %}
+{% for _line in _btn_raw[-50:] if _line is string %}
+{% set _ = _btn_all.append((_line | regex_replace('[^ -~]', '?') | replace('`', "'") | regex_replace('[{}]', '?'))[:300]) %}
+{% endfor %}
+{% set _btn_log = _btn_all[-10:] %}
 {% set _bk_status = _det_bk_status | default({}, true) %}
 {% set _bk_status = _bk_status if _bk_status is mapping else {} %}
 {% set _bk_on = (_bk_status.verdict | default('')) == 'on' %}
@@ -227,6 +243,18 @@ Anything else says "not checked by auto_sec".
 
 ```
 {{ _bk_lists.quiet | join('\n') }}
+```
+
+{% endif %}
+- Buttons on the alerts (read during this run): {{ _det_btn_report | default('not checked in this run', true) }}
+{% if _btn_log | length > 0 %}
+- What the buttons did: the last {{ _btn_log | length }} {{ 'line' if (_btn_log | length) == 1 else 'lines' }} that the acting program wrote down on the
+  server (time, the first 8 characters of the button's code, the kind,
+  the Telegram account that pressed, what happened). If a line is not a
+  press of yours, look at the server and at your Telegram account.
+
+```
+{{ _btn_log | join('\n') }}
 ```
 
 {% endif %}

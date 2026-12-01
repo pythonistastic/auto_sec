@@ -185,13 +185,15 @@ jobs:
       # python3: Ubuntu 22.04 has Python 3.10, so newer syntax must not
       # creep in. (auto-sec-detect is role 08's login alerts, auto-sec-pam-check
       # its trial of the PAM change, auto-sec-breakin the watcher of its
-      # break-in alerts. The web app with a hole of the break-in live test
-      # runs on the runner's own python3, which is 3.10 on Ubuntu 22.04 too.)
+      # break-in alerts, auto-sec-act the acting program of its buttons.
+      # The web app with a hole of the break-in live test runs on the
+      # runner's own python3, which is 3.10 on Ubuntu 22.04 too.)
       - name: Compile-check the programs of roles 03 and 08 (Python 3.10 syntax)
         run: |
           for f in roles/03-firewall/files/auto-sec-f2b-check roles/03-firewall/files/auto-sec-ufw-turnon \
                    roles/08-detection/files/auto-sec-detect roles/08-detection/files/auto-sec-pam-check \
-                   roles/08-detection/files/auto-sec-breakin tests/detection/live/holed_webapp.py; do
+                   roles/08-detection/files/auto-sec-breakin roles/08-detection/files/auto-sec-act \
+                   tests/detection/live/holed_webapp.py; do
             python - "$f" <<'PY'
           import ast
           import sys
@@ -242,6 +244,7 @@ jobs:
           shopt -s globstar nullglob
           shellcheck -x scripts/*.sh tests/**/*.sh tests/guard/stubs/* tests/legacy/stubs/* \
             tests/detection/semantics/stubs/systemctl tests/detection/semantics/stubs/su \
+            tests/detection/semantics/stubs/fail2ban-client \
             roles/02-ssh-hardening/files/auto-sec-ssh-guard \
             roles/01-base/files/autosec-apt-sim roles/01-base/files/autosec-sudo-scan \
             roles/01-base/files/autosec-rootpw-scan
@@ -823,9 +826,20 @@ jobs:
   # (91 in 0.7): 29 to 35 minutes per version on a runner. Both versions
   # run in this one job, so the limit went from 60 to 90 minutes. The
   # whole job took 66 minutes on a runner (0.8).
+  # 0.9 adds the buttons, in the same run: the three programs with
+  # stand-ins for every tool that acts (part t), and four more groups of
+  # the role's task files (part a, groups a17 to a20: the new values, the
+  # plan, an install with a real listener against the fake Telegram and a
+  # press, false after true, the three removals). Part a now has 193
+  # ansible-playbook runs for each ansible-core version (147 in 0.8). On
+  # the machine it was built on, the two versions took 39 and 48 minutes,
+  # 26 and 34 of them for the groups of 0.8. So this job is expected to
+  # take about half as long again as in 0.8, and the limit went from 90
+  # to 150 minutes. It has not run on a runner yet with the buttons: put
+  # the measured time here when it has.
   detection-semantics:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

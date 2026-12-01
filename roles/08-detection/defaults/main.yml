@@ -4,7 +4,9 @@
 # Login alerts: a Telegram message for every login that is not on your
 # quiet list, through any door: the console, SSH, su, sudo and Webmin.
 # Break-in alerts (0.8, further down): a message when the server itself
-# does what it never does. The public settings are documented in
+# does what it never does. Buttons (0.9, below those): under some alerts,
+# so that you can end a login, stop a service or lock a key from the
+# message. The public settings are documented in
 # group_vars/all.yml, which site.yml reads and which beats these defaults.
 # The same values stay here so that the role behaves the same in a
 # playbook without group_vars (tests/detection). CI checks that both files
@@ -85,6 +87,48 @@ detection_breakin_ignore_units: []
 # leaves login alerts working. The plan lists each file first.
 detection_breakin_remove: false
 
+# Buttons on the alerts (0.9). Off on every server. true: some alerts get
+# buttons: "Not me" under a login alert, "Stop <service>" and "Lock this
+# key" under a break-in alert. You press one in Telegram, confirm with a
+# second tap, and the server does that one thing. One more service asks
+# Telegram whether a button was pressed (outgoing only, no port is
+# opened), and one more program acts. Needs detection_enabled: true
+# (R08-11). One Telegram bot can serve the buttons of one server only.
+detection_buttons: false
+
+# The Telegram accounts that may press, by their numbers. Empty: the chat
+# itself, when telegram_chat_id is a private chat with the bot. In a group
+# or a channel nobody can press until an account is named here (N08-12).
+# To learn your number, press a button once: Telegram then shows "Its
+# number is ...".
+#   - 111111111
+detection_buttons_users: []
+
+# More services that never get a "Stop" button, next to the built-in list
+# (SSH and the consoles, a VPN, systemd's own units, the network, the
+# firewall, the disks, auto_sec's own). Unit names, * and ? allowed (quote
+# those).
+#   - postgresql.service
+#   - "pm2-*.service"
+detection_buttons_never_stop: []
+
+# SSH keys that "Not me" never locks: fingerprints as `ssh-keygen -lf
+# key.pub` prints them. The keys in detection_quiet_ssh_keys are never
+# locked anyway.
+#   - "SHA256:kYCVg3P00Hi90avKsg7gku5eBXW1oNQSGxCAndEHFOQ"
+detection_buttons_never_lock: []
+
+# true: "Not me" also blocks the address of that login for a while,
+# through fail2ban's jail sshd, when that jail is active. false: the
+# address is left alone.
+detection_buttons_block: true
+
+# One-off switch: pass with -e on one run, never in host_vars, and only
+# with detection_buttons: false (and detection_enabled: true). Takes the
+# buttons out again and leaves login alerts and break-in alerts working.
+# The plan lists each file first.
+detection_buttons_remove: false
+
 # --- Role-internal constants. These are not settings: do not override. ---
 
 # Line 1 of every file role 08 writes (line 2 of the two scripts, after
@@ -114,6 +158,16 @@ _det_breakin_bin: /usr/local/sbin/auto-sec-breakin
 _det_breakin_conf: "{{ _det_conf_dir }}/breakin.conf"
 _det_breakin_state: /var/lib/auto-sec/breakin
 _det_logins: "{{ _det_state }}/logins"
+# The buttons (0.9): the program that acts, and four folders. The listener
+# writes an order ("this account pressed button X") into the first and
+# keeps its own state in the second: it can write nowhere else. The sender
+# writes into the third what each button would do. The fourth is the
+# acting program's own: what it did, and how to undo it.
+_det_act_bin: /usr/local/sbin/auto-sec-act
+_det_orders: "{{ _det_spool }}/orders"
+_det_listen: "{{ _det_state }}/listen"
+_det_actions: "{{ _det_state }}/actions"
+_det_act_state: /var/lib/auto-sec/act
 
 # The files, by a short name: where each one goes, where it comes from
 # (files/ or templates/), its mode, and which header line proves it is
@@ -122,6 +176,7 @@ _det_targets:
   detect: {dest: "{{ _det_bin }}", src: auto-sec-detect, mode: "0700", header: 2}
   hook: {dest: "{{ _det_hook }}", src: auto-sec-login-hook, mode: "0700", header: 2}
   breakin: {dest: "{{ _det_breakin_bin }}", src: auto-sec-breakin, mode: "0700", header: 2}
+  act: {dest: "{{ _det_act_bin }}", src: auto-sec-act, mode: "0700", header: 2}
   conf: {dest: "{{ _det_conf }}", template: detect.conf.j2, mode: "0600", header: 1}
   breakin_conf: {dest: "{{ _det_breakin_conf }}", template: breakin.conf.j2, mode: "0600", header: 1}
   watch: {dest: "{{ _det_unit_dir }}/auto-sec-login-watch.service", src: auto-sec-login-watch.service, mode: "0644", header: 1}
@@ -133,6 +188,9 @@ _det_targets:
   check: {dest: "{{ _det_unit_dir }}/auto-sec-check.service", src: auto-sec-check.service, mode: "0644", header: 1}
   notify: {dest: "{{ _det_unit_dir }}/auto-sec-notify@.service", src: auto-sec-notify@.service, mode: "0644", header: 1}
   breakin_watch: {dest: "{{ _det_unit_dir }}/auto-sec-breakin-watch.service", src: auto-sec-breakin-watch.service, mode: "0644", header: 1}
+  act_service: {dest: "{{ _det_unit_dir }}/auto-sec-act.service", src: auto-sec-act.service, mode: "0644", header: 1}
+  act_path: {dest: "{{ _det_unit_dir }}/auto-sec-act.path", src: auto-sec-act.path, mode: "0644", header: 1}
+  listener: {dest: "{{ _det_unit_dir }}/auto-sec-buttons.service", src: auto-sec-buttons.service, mode: "0644", header: 1}
 # In journal-reader-only mode the hook is not installed.
 _det_hook_only: [hook]
 # The break-in part: its three files, its folder and its unit. Installed
@@ -140,14 +198,26 @@ _det_hook_only: [hook]
 _det_breakin_only: [breakin, breakin_conf, breakin_watch]
 _det_breakin_dirs: ["{{ _det_breakin_state }}"]
 _det_breakin_units: [auto-sec-breakin-watch.service]
+# The buttons (0.9): the acting program and three unit files, four folders
+# and two units that stay up. Installed only with the buttons on. The
+# third unit (auto-sec-act.service) is a short job: auto-sec-act.path
+# starts it when an order waits. A run never starts it and no link starts
+# it at boot.
+_det_buttons_only: [act, act_service, act_path, listener]
+_det_buttons_dirs: ["{{ _det_orders }}", "{{ _det_listen }}", "{{ _det_actions }}", "{{ _det_act_state }}"]
+_det_buttons_units: [auto-sec-act.path, auto-sec-buttons.service]
+_det_buttons_job: auto-sec-act.service
 # Written in this order; the units come last.
-_det_order: [detect, hook, breakin, conf, breakin_conf, watch, sender, path, alive_timer, alive, check_timer, check, notify, breakin_watch]
-_det_unit_names: [watch, sender, path, alive_timer, alive, check_timer, check, notify, breakin_watch]
+_det_order: [detect, hook, breakin, act, conf, breakin_conf, watch, sender, path, alive_timer, alive, check_timer, check, notify, breakin_watch,
+             act_service, act_path, listener]
+_det_unit_names: [watch, sender, path, alive_timer, alive, check_timer, check, notify, breakin_watch, act_service, act_path, listener]
 # What is installed in this run: without the hook in journal-reader-only
-# mode, and without the break-in part unless break-in alerts are on.
+# mode, without the break-in part unless break-in alerts are on, and
+# without the buttons unless they are.
 _det_names: >-
   {{ _det_order | reject('in', ([] if (_det_hook_on | default(true) | bool) else _det_hook_only)
-                               + ([] if (_det_breakin_on | default(false) | bool) else _det_breakin_only)) | list }}
+                               + ([] if (_det_breakin_on | default(false) | bool) else _det_breakin_only)
+                               + ([] if (_det_buttons_inst | default(false) | bool) else _det_buttons_only)) | list }}
 
 # The folders role 08 makes (root only).
 _det_dirs:
@@ -156,9 +226,15 @@ _det_dirs:
   - {path: "{{ _det_queue }}", mode: "0700"}
   - {path: "{{ _det_state }}", mode: "0700"}
   - {path: "{{ _det_breakin_state }}", mode: "0700"}
-# The folders of this run: the break-in watcher's only with break-in alerts on.
+  - {path: "{{ _det_orders }}", mode: "0700"}
+  - {path: "{{ _det_listen }}", mode: "0700"}
+  - {path: "{{ _det_actions }}", mode: "0700"}
+  - {path: "{{ _det_act_state }}", mode: "0700"}
+# The folders of this run: the break-in watcher's only with break-in alerts
+# on, the four of the buttons only with the buttons.
 _det_dirs_now: >-
-  {{ _det_dirs | rejectattr('path', 'in', ([] if (_det_breakin_on | default(false) | bool) else _det_breakin_dirs)) | list }}
+  {{ _det_dirs | rejectattr('path', 'in', ([] if (_det_breakin_on | default(false) | bool) else _det_breakin_dirs)
+                                          + ([] if (_det_buttons_inst | default(false) | bool) else _det_buttons_dirs)) | list }}
 
 # The units that stay up, in the order they are started, and the link that
 # starts each one at boot (a link, not `systemctl enable`: that reloads
@@ -170,9 +246,13 @@ _det_run:
   - {unit: auto-sec-alive.timer, wants: timers.target.wants, what: "the daily message"}
   - {unit: auto-sec-check.timer, wants: timers.target.wants, what: "the checker, every 5 minutes"}
   - {unit: auto-sec-breakin-watch.service, wants: multi-user.target.wants, what: "the break-in watcher"}
-# The units of this run: the break-in watcher only with break-in alerts on.
+  - {unit: auto-sec-act.path, wants: paths.target.wants, what: "starts the acting program when a pressed button waits"}
+  - {unit: auto-sec-buttons.service, wants: multi-user.target.wants, what: "the listener of the buttons"}
+# The units of this run: the break-in watcher only with break-in alerts on,
+# the two of the buttons only with the buttons.
 _det_run_now: >-
-  {{ _det_run | rejectattr('unit', 'in', ([] if (_det_breakin_on | default(false) | bool) else _det_breakin_units)) | list }}
+  {{ _det_run | rejectattr('unit', 'in', ([] if (_det_breakin_on | default(false) | bool) else _det_breakin_units)
+                                         + ([] if (_det_buttons_inst | default(false) | bool) else _det_buttons_units)) | list }}
 # The unit file of each of those units (by short name of the file).
 _det_unit_file:
   auto-sec-alert.service: sender
@@ -181,10 +261,15 @@ _det_unit_file:
   auto-sec-alive.timer: alive_timer
   auto-sec-check.timer: check_timer
   auto-sec-breakin-watch.service: breakin_watch
-# Which units to start again when a file changed (by short name of the file).
+  auto-sec-act.path: act_path
+  auto-sec-buttons.service: listener
+# Which units to start again when a file changed (by short name of the
+# file). The listener reads its settings only when it starts. The acting
+# program reads them at every run and is never started from here: a change
+# of its program or of its unit file needs no restart.
 _det_restart_for:
-  detect: [auto-sec-alert.service, auto-sec-login-watch.service]
-  conf: [auto-sec-alert.service, auto-sec-login-watch.service]
+  detect: [auto-sec-alert.service, auto-sec-login-watch.service, auto-sec-buttons.service]
+  conf: [auto-sec-alert.service, auto-sec-login-watch.service, auto-sec-buttons.service]
   watch: [auto-sec-login-watch.service]
   sender: [auto-sec-alert.service]
   path: [auto-sec-alert.path]
@@ -193,6 +278,8 @@ _det_restart_for:
   breakin: [auto-sec-breakin-watch.service]
   breakin_conf: [auto-sec-breakin-watch.service]
   breakin_watch: [auto-sec-breakin-watch.service]
+  act_path: [auto-sec-act.path]
+  listener: [auto-sec-buttons.service]
 
 # What the programs keep in their folders. A removal deletes exactly these
 # names there (shell patterns) and nothing else, and a folder only when it
@@ -214,6 +301,8 @@ _det_kept:
       - watch.alive
       - pam-before.json
       - pam-before.json.new
+      - logins.json
+      - logins.json.new
   - dir: "{{ _det_logins }}"
     names:
       - "0.new"
@@ -237,12 +326,39 @@ _det_kept:
       - watch.alive
       - arm.request
       - arm.request.new
+  # The buttons (0.9). An order and a record are named after a code of 32
+  # hex digits.
+  - dir: "{{ _det_orders }}"
+    names: ["o.*.ord", ".tmp.*"]
+  - dir: "{{ _det_listen }}"
+    names: [state.json, state.json.new, alive]
+  - dir: "{{ _det_actions }}"
+    names: ["{{ _det_code_glob }}.json", "{{ _det_code_glob }}.json.new"]
+  - dir: "{{ _det_act_state }}"
+    names:
+      - "{{ _det_code_glob }}.done"
+      - "{{ _det_code_glob }}.undo.json"
+      - "{{ _det_code_glob }}.undo.json.new"
+      - done.log
+      - done.log.new
+      - changed
+      - changed.new
+      - lock
+_det_code_glob: "{{ '[0-9a-f]' * 32 }}"
+# What the buttons keep in a folder that stays when they alone are taken
+# out (-e detection_buttons_remove=true): the sender's list of the last
+# logins, in its own folder. (The same two names are in _det_kept above,
+# for the removal of everything.)
+_det_buttons_kept:
+  - dir: "{{ _det_state }}"
+    names: [logins.json, logins.json.new]
 # The folders a removal takes out, innermost first.
 _det_rm_dirs: "{{ [_det_logins] + (_det_dirs | map(attribute='path') | reverse | list) }}"
 # The sender makes its folder of login markers at the first login after
 # break-in alerts are on, which can be in the middle of a run: M08-1 does
-# not count it.
-_det_volatile: ["{{ _det_logins }}"]
+# not count it. With the buttons on it makes the folder of its records too,
+# when that one is missing.
+_det_volatile: ["{{ _det_logins }}", "{{ _det_actions }}"]
 
 # The one line the PAM profile adds to /etc/pam.d/common-session, exactly
 # as pam-auth-update writes it (type, tab, control, tab, module, options).
@@ -289,6 +405,10 @@ _det_label_re: '^[A-Za-z0-9][A-Za-z0-9 ._@()-]{0,39}$'
 _det_time_re: '^([01][0-9]|2[0-3]):[0-5][0-9]$'
 # A unit name, or a pattern for unit names with * and ?.
 _det_unit_glob_re: '^[A-Za-z0-9@._:*?-]{1,128}$'
+# The number of a Telegram account, as auto-sec-detect takes it: a
+# positive whole number below 2^62.
+_det_tg_id_re: '^[1-9][0-9]{0,18}$'
+_det_tg_id_max: 4611686018427387904
 _det_bool_words: ["true", "false", "yes", "no", "1", "0", "on", "off"]
 _det_yes_words: ["true", "yes", "1", "on"]
 
@@ -306,6 +426,9 @@ _det_pam_real_args: []
 _det_pam_real_env: {}
 _det_pam_root: ""
 _det_systemctl: systemctl
+# The preflight asks fail2ban one question with it, only with the buttons
+# on: is the jail sshd active? (N08-13)
+_det_f2b_client: fail2ban-client
 _det_webmin_conf: /etc/webmin/miniserv.conf
 _det_elsewhere_dirs: [/lib/systemd/system, /usr/lib/systemd/system, /run/systemd/system]
 # The login test on the server after the PAM change: su without a login
