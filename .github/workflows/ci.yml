@@ -836,8 +836,8 @@ jobs:
   # the machine it was built on, the two versions took 39 and 48 minutes,
   # 26 and 34 of them for the groups of 0.8. So this job is expected to
   # take about half as long again as in 0.8, and the limit went from 90
-  # to 150 minutes. It has not run on a runner yet with the buttons: put
-  # the measured time here when it has.
+  # to 150 minutes. The first run on a runner with the buttons took 66
+  # minutes (1570 checks).
   detection-semantics:
     runs-on: ubuntu-24.04
     timeout-minutes: 150
@@ -989,11 +989,13 @@ jobs:
   # out, and then everything taken out.
   # It cannot show name resolution and TLS to the real Telegram, and
   # nothing on Debian. Part u needs the tag v0.8.1 (fetch-depth: 0).
-  # This job has NOT run on a runner yet: put the number of checks and
-  # the measured time here when it has. The limit of 75 minutes is a
-  # guess. The test has eleven ansible-playbook runs, and it waits
-  # several times for the watcher, which looks at the watched places once
-  # a minute.
+  # About 295 checks in about 20 minutes on a runner (the limit of 75
+  # minutes leaves room). The test has eleven ansible-playbook runs, and
+  # it waits several times for the watcher, which looks at the watched
+  # places once a minute. Its first runs found two gaps in the listener's
+  # unit that no lab test could see (/proc showed every process; /run,
+  # and on systemd 255 /sys, could be written): the probe's list of
+  # mounts is what the check "only these are not read-only" reads.
   buttons-live:
     name: buttons-live (${{ matrix.os }})
     strategy:

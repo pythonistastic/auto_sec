@@ -9,7 +9,7 @@
 # people send through Telegram, so it is kept small: it can write into its
 # own two folders and nowhere else, and it has no right beyond that. When
 # it ends or is killed it is started again after 5 seconds. When it is
-# stopped, or fails for good, systemd itself starts the unit that says so
+# stopped, killed or fails, systemd itself starts the unit that says so
 # (auto-sec-notify@.service): no line of this unit runs outside the limits
 # below, and nothing inside them can talk to systemd. The checker says it
 # again within 5 minutes (auto-sec-check.timer).

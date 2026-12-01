@@ -1721,9 +1721,8 @@ detection_buttons_never_stop: ["postgresql.service", "pm2-*.service"]
 - On the server: `sudo auto-sec-detect status`.
 - The daily message says how many buttons were pressed, and how many
   presses were refused.
-- The listener restarts by itself: when it ends or is killed, it is
-  back after 5 seconds, without a message. When it is stopped, or
-  fails for good, the message "the watcher was stopped" names its unit. The checker says so again
+- The listener restarts by itself. When it is stopped, killed or
+  fails, the message "the watcher was stopped" names its unit. The checker says so again
   within 5 minutes, and it also tells you when a pressed button waits
   and is not acted on, when another program uses the bot, and when the
   listener gets no answer from Telegram for 10 minutes.
@@ -2171,9 +2170,14 @@ tests/                   lab tests (no root) and live tests (CI runners only)
   (`systemctl`, `loginctl`, `fail2ban-client`) on key files of many
   shapes; and the role's task files against lab trees on ansible-core
   2.16 and the current one, with a real listener. In that lab nothing
-  is really stopped, ended or blocked. On a real system (real systemd,
-  a real SSH login, a real fail2ban) the buttons were not tried when
-  this was written.
+  is really stopped, ended or blocked. A live test does it for real on
+  GitHub's runners (Ubuntu 22.04 and 24.04, the CI job `buttons-live`):
+  a real SSH login is ended, its key locked and its address blocked by
+  the real fail2ban, a real service is stopped, and a probe runs inside
+  the listener's limits and says what it can do there. Telegram itself
+  is a stand-in on the runner in every test: name resolution and TLS to
+  the real Telegram are not tested, and nothing was tried on Debian or
+  on a server that has run for months.
 - A button acts after you saw the message and pressed. It ends what is
   still running and undoes nothing. A wrong press on your own login
   locks your own key. The other limits are listed under

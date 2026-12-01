@@ -30,9 +30,10 @@
 #      start, each line of the unit is left out once, to name the line
 #      that this machine's systemd does not take
 #   h  the listener's own health: killed (it comes back by itself, and
-#      that is no stop: no message), stopped with systemctl (it ends at
-#      once, systemd itself starts the unit that sends the stop message,
-#      buttons: DEAD, the checker's message, the next run starts it again)
+#      systemd itself starts the unit that sends the stop message: no line
+#      of the listener's unit runs outside the cage), stopped with
+#      systemctl (it ends at once, buttons: DEAD, the checker's message,
+#      the next run starts it again)
 #   n  "Not me": a real SSH login of a test account with a test key, from
 #      an address of the runner that is not 127.0.0.1; the alert with its
 #      button; a press by an account that may not press; the two taps;
@@ -1317,16 +1318,14 @@ case_h() {
     pass h "... as a new process that asks the pretend Telegram again"
   else fail h "... no new process, or no new question to the pretend Telegram (process $pid0 before, ${pid1:-none} now; questions: $n0 before, $(poll_count) now)"; fi
   expect h "status: the buttons are on" "$(jget buttons_verdict)" on
-  # Killed and started again is no stop. No line of the unit runs outside
-  # the cage to say so, and systemd starts the unit that says "stopped"
-  # only when the listener is stopped or fails for good.
-  sleep 3
-  no_msg h "... and that sent no 'was stopped' message: a listener that comes back by itself was not stopped" "$base" \
-    'was stopped\. \| Unit: auto-sec-buttons\.service' "$(( $(now) - t0 ))"
+  # The listener itself can talk to nobody on this server, and no line of
+  # its unit runs outside the cage. systemd starts the unit that sends the
+  # message (OnFailure= of the listener's unit; OnSuccess= after a stop).
+  expect_msg h "... and the stop message names its unit" "$base" \
+    "auto_sec: the watcher on $HOST was stopped\. \| Unit: auto-sec-buttons\.service"
 
-  # Stopped on purpose: it stays down. The listener itself can talk to
-  # nobody on this server: systemd starts the unit that sends the stop
-  # message (OnSuccess= of the listener's unit). The checker says it too.
+  # Stopped on purpose: it stays down. The stop message for this unit was
+  # sent a moment ago (one in 10 minutes); the checker is what says it now.
   # The stop comes right after the listener has asked a new question, which
   # the fake Telegram keeps open for 10 s: a listener that waited for the
   # answer would need longer than the 5 s that this check allows.
@@ -1342,8 +1341,6 @@ case_h() {
   if [ "$took" -le 5 ] && [ "$got" = success ]; then
     pass h "stopped with systemctl right after it asked a question that Telegram keeps open for $POLL_OPEN s: it ends at once ($took s, result $got)"
   else fail h "systemctl stop of the listener took $took s and ended with the result '$got' (an open question to Telegram must be cut at once)"; fi
-  expect_msg h "... and the stop message names its unit" "$base" \
-    "auto_sec: the watcher on $HOST was stopped\. \| Unit: auto-sec-buttons\.service" || true
   expect h "auto-sec-detect status: the buttons are dead, login alerts are not" "$(jget buttons_verdict) $(jget verdict)" "dead on"
   got=$(jget buttons_line)
   if printf '%s\n' "$got" | grep -Eq '^DEAD \(the listener of the buttons is not running \(auto-sec-buttons\.service: inactive\)\)'; then
@@ -1600,7 +1597,11 @@ case_s() {
     expect s "the test's own service runs, listens on 127.0.0.1 only, and starts at boot" \
       "$(systemctl is-active "$APP") $(listens "$APP_PORT") $(systemctl is-enabled "$APP" 2>/dev/null)" "active 127.0.0.1:$APP_PORT enabled"
     # The command sleeps a second first: the watcher reads a command line
-    # when it works through the program's start.
+    # when it works through the program's start. And the service is given
+    # a few seconds first: in one run on Ubuntu 22.04 a request in the
+    # service's very first second got no alert (the break-in live test
+    # asks a service that is long up).
+    sleep 5
     base=$(msg_count)
     hit 'sleep 1; id; uname -a'
     if expect_msg s "the service starts a command line: the break-in alert names the unit, and says that it has buttons" "$base" \

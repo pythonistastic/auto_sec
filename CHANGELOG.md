@@ -180,8 +180,11 @@ itself, and nothing acts before you have seen the message.
 - The other limits (a password login, two keys in one alert, an order
   that waited more than 10 minutes, 4 buttons under a message) are in
   the README under "Buttons (0.9)".
-- So far the buttons are tested in a lab only, with stand-ins for every
-  tool that acts.
+- The buttons are tested in a lab, and for real on GitHub's runners
+  (Ubuntu 22.04 and 24.04: a real login ended, a real key locked, a
+  real fail2ban, a real service stopped, a probe inside the listener's
+  limits). Telegram is a stand-in in every test, and no server has run
+  them yet.
 
 ## [0.8.1] - 2026-11-30
 

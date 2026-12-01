@@ -726,9 +726,8 @@ They are kept apart on purpose: do not merge them.
   and 100 MB of memory. Why no local socket: root is root for systemd, D-Bus, Docker or
   a database even without capabilities, and they all take requests over local sockets.
   The listener cannot make a socket that reaches one. No line of its unit runs outside
-  these limits: when the listener is stopped, or fails for good, systemd itself starts
-  the unit that sends "the watcher was stopped". (A listener that is killed is started
-  again after 5 seconds, without a message.) `/sys` is closed to it. It can read the
+  these limits: when the listener is stopped, killed or fails, systemd itself starts
+  the unit that sends "the watcher was stopped". `/sys` is closed to it. It can read the
   records, to show a button's label, and it cannot change one. It must read
   `/etc/auto-sec/detect.conf`, so it holds the bot's token.
 - **The acting program** has no network. It takes three things from an order and nothing
