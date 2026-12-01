@@ -202,7 +202,9 @@ NEVER_STOP = ("ssh.service", "sshd.service", "ssh@*.service", "sshd@*.service", 
               "wg-quick@*.service", "tailscaled.service", "openvpn*.service", "cloud-init*.service", "ufw.service",
               "nftables.service", "netfilter-persistent.service", "firewalld.service", "iptables.service",
               "ip6tables.service", "fail2ban.service", "auditd.service", "multipathd.service", "iscsid.service",
-              "open-iscsi.service", "lvm2-*", "zfs-*", "auto-sec-*", "auto_sec-*", "init.scope")
+              "open-iscsi.service", "lvm2-*", "zfs-*", "auto-sec-*", "auto_sec-*", "init.scope",
+              "autovt@*.service", "csf.service", "lfd.service", "sshguard.service", "crowdsec-firewall-bouncer*.service",
+              "shorewall*.service", "ferm.service", "strongswan*.service", "ipsec.service", "zerotier-one.service")
 
 # The programs whose lines sensor B reads, by the path the journal
 # recorded for the process (_EXE: set by journald, not by the client).

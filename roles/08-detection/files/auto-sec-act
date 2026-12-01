@@ -132,7 +132,9 @@ NEVER_STOP = ("ssh.service", "sshd.service", "ssh@*.service", "sshd@*.service", 
               "wg-quick@*.service", "tailscaled.service", "openvpn*.service", "cloud-init*.service", "ufw.service",
               "nftables.service", "netfilter-persistent.service", "firewalld.service", "iptables.service",
               "ip6tables.service", "fail2ban.service", "auditd.service", "multipathd.service", "iscsid.service",
-              "open-iscsi.service", "lvm2-*", "zfs-*", "auto-sec-*", "auto_sec-*", "init.scope")
+              "open-iscsi.service", "lvm2-*", "zfs-*", "auto-sec-*", "auto_sec-*", "init.scope",
+              "autovt@*.service", "csf.service", "lfd.service", "sshguard.service", "crowdsec-firewall-bouncer*.service",
+              "shorewall*.service", "ferm.service", "strongswan*.service", "ipsec.service", "zerotier-one.service")
 # The key types of OpenSSH that can stand in a key file.
 KEY_TYPES = (b"ssh-ed25519", b"ssh-rsa", b"ecdsa-sha2-nistp256", b"ecdsa-sha2-nistp384", b"ecdsa-sha2-nistp521",
              b"sk-ssh-ed25519@openssh.com", b"sk-ecdsa-sha2-nistp256@openssh.com", b"ssh-dss")
@@ -525,6 +527,35 @@ def after_options(text):
     return text[i:]
 
 
+def canonical(blob):
+    """The bytes of a key as OpenSSH itself writes them. Its reader takes the numbers of an RSA
+    or DSA key with zero bytes in front, and makes the fingerprint from the key written anew,
+    without them. So one key can stand in a file in many forms, and all of them must give the
+    one fingerprint the SSH server logs: a line that still lets that key in must not be left
+    unlocked. (Every other kind of key has one form only. A number that would be negative is no
+    key for OpenSSH: such bytes are left as they are.)"""
+    def field(at):
+        size = int.from_bytes(blob[at:at + 4], "big")
+        if at + 4 > len(blob) or at + 4 + size > len(blob):
+            raise ValueError("cut short")
+        return blob[at + 4:at + 4 + size], at + 4 + size
+    try:
+        kind, at = field(0)
+        numbers = {b"ssh-rsa": 2, b"ssh-dss": 4}.get(kind, 0)
+        out = blob[:at]
+        for _ in range(numbers):
+            raw, at = field(at)
+            if raw[:1] >= b"\x80":
+                return blob
+            num = raw.lstrip(b"\0")
+            if num[:1] >= b"\x80":
+                num = b"\0" + num
+            out += len(num).to_bytes(4, "big") + num
+    except ValueError:
+        return blob
+    return out if numbers and at == len(blob) else blob
+
+
 def keys_on(line):
     """The keys one line of a key file can stand for: [(fingerprint, is it a whole key line)].
 
@@ -551,7 +582,7 @@ def keys_on(line):
             continue
         if blob:
             whole = words[0] in KEY_TYPES and blob[:4] == len(words[0]).to_bytes(4, "big") and blob[4:4 + len(words[0])] == words[0]
-            out.append(("SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii").rstrip("="), whole))
+            out.append(("SHA256:" + base64.b64encode(hashlib.sha256(canonical(blob)).digest()).decode("ascii").rstrip("="), whole))
     return out
 
 

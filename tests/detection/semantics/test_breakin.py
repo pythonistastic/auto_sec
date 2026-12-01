@@ -1764,16 +1764,31 @@ class TestSignB(WithWatcher):
         self.assertIn("The service named.service started a command line:", self.lab.texts()[0])
 
     def test_the_answer_is_kept_for_ten_seconds_and_512_processes_are_looked_at(self):
-        """does this unit answer the network: asked when needed, kept for 10 s, at most 512 of its processes looked at"""
+        """does this unit answer the network: asked when needed; a yes is kept for 10 s, a no for 2 s only, and a new answer reads the listening sockets anew (a service that has just begun to listen is one); at most 512 of its processes looked at"""
         late = "/system.slice/late.service"
         self.lab.proc(4000, cgroup=late, exe="/usr/local/bin/late", ppid=1)
         self.assertFalse(self.w.net.answers(late))
         self.lab.listen(9300)
         self.lab.proc(4000, fds=["socket:[9300]"])         # it begins to listen
-        self.tick(9)
+        self.tick(1)
         self.assertFalse(self.w.net.answers(late + "/sub/group"))      # (the answer is the unit's, whatever group asks)
         self.tick(1)
-        self.assertTrue(self.w.net.answers(late))
+        self.assertTrue(self.w.net.answers(late))          # a no is asked again after 2 s
+        self.assertEqual(self.w.net.units[late][1], True)
+        self.tick(9)
+        seen = self.w.net.units[late][0]
+        self.assertTrue(self.w.net.answers(late))          # a yes is kept for 10 s: not asked again
+        self.assertEqual(self.w.net.units[late][0], seen)
+        # The list of listening sockets itself: another unit was asked a second before this
+        # one began to listen. The list of a second ago does not have its socket.
+        other, new = "/system.slice/other.service", "/system.slice/new.service"
+        self.lab.proc(4100, cgroup=other, exe="/usr/local/bin/other", ppid=1)
+        self.assertFalse(self.w.net.answers(other))
+        self.lab.proc(4200, cgroup=new, exe="/usr/local/bin/new", ppid=1)
+        self.lab.listen(9400)
+        self.lab.proc(4200, fds=["socket:[9400]"])
+        self.tick(1)
+        self.assertTrue(self.w.net.answers(new))
         big = "/system.slice/big.service"
         self.lab.write("/sys/fs/cgroup" + big + "/cgroup.procs", "".join("%d\n" % n for n in range(5000, 5600)))
         self.lab.proc(5599, cgroup=big, exe="/usr/sbin/nginx", ppid=1)
@@ -3174,7 +3189,7 @@ def blob(*parts):
 def made_key(kind, seed, comment=""):
     """A made-up public key line of a type, and the fingerprint ssh-keygen would print (worked out here by hand)."""
     if kind == "ssh-rsa":
-        raw = blob(b"ssh-rsa", b"\x01\x00\x01", b"\x00" + bytes([seed]) * 256)
+        raw = blob(b"ssh-rsa", b"\x01\x00\x01", b"\x00" + bytes([seed | 0x80]) * 256)     # (as OpenSSH writes it: no zero byte too many)
     elif kind.startswith("ecdsa-"):
         raw = blob(kind.encode(), b"nistp256", b"\x04" + bytes([seed]) * 64)
     elif kind.startswith("sk-"):
@@ -3355,6 +3370,17 @@ class TestPlaces(WithPlaces):
         ec, ec_fp = made_key("ecdsa-sha2-nistp256", 23)
         typ, b64 = ed.split()[:2]
         one = [("ED25519", ed_fp, "", "one")]
+        # An RSA key whose numbers have zero bytes in front is the same key for the SSH server:
+        # it has the fingerprint of the plain form here too (the one a login alert shows).
+
+        def rsa_line(e, n):
+            return b"ssh-rsa " + base64.b64encode(b"".join(len(x).to_bytes(4, "big") + x for x in (b"ssh-rsa", e, n)))
+        big = bytes(range(200, 256)) * 4
+        plain = rsa_line(b"\x01\x00\x01", b"\x00" + big)
+        plain_fp = base64.b64encode(hashlib.sha256(base64.b64decode(plain.split()[1])).digest()).decode().rstrip("=")
+        for form in (plain, rsa_line(b"\x00\x00\x01\x00\x01", b"\x00\x00\x00" + big)):
+            self.assertEqual([(k[0], k[1]) for k in mod.parse_keys(form + b" c\n")], [("RSA", plain_fp)])
+        self.assertNotEqual(mod.parse_keys(rsa_line(b"\x01\x00\x01", big) + b"\n")[0][1], plain_fp)       # (negative: no key for sshd)
         self.assertEqual(mod.parse_keys(ed), one)
         self.assertEqual(mod.parse_keys(ed.encode()), one)                 # (bytes or text)
         # the line ends at a NUL byte

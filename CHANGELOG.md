@@ -143,6 +143,24 @@ itself, and nothing acts before you have seen the message.
   a server whose key file holds more than 200 keys, the first change of
   that file after the update lists the keys that were never looked at
   as new.
+- **One RSA key, two fingerprints.** OpenSSH takes an RSA or DSA key
+  whose numbers are written with zero bytes in front, and gives it the
+  fingerprint of the plain form. The break-in watcher made the
+  fingerprint from the bytes as they stand in the file, so such a line
+  was told under a fingerprint that no login alert ever shows. It now
+  writes the key the way OpenSSH does first. (The new acting program
+  of the buttons does the same: "Lock this key" and "Not me" lock
+  every written form of the key.) Checked against `ssh-keygen -lf` of
+  OpenSSH 9.6 on made-up RSA and DSA keys in three forms each.
+- **A service that had just begun to listen could pass for one that
+  does not answer the network.** The break-in watcher kept its answer
+  to "does this service answer the network?" for 10 seconds, and its
+  list of listening sockets for 5. A command line that such a service
+  started in those first seconds was then not a dangerous sign: in the
+  learning time it was learned without a word. Now a "no" is kept for 2
+  seconds only, and every new answer reads the listening sockets anew.
+  Found by the new live test: in one of its runs a request in a
+  service's first second got no alert.
 
 ### Upgrading
 

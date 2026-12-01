@@ -3168,9 +3168,10 @@ class Net:
         self.left = FD_BUDGET               # descriptor links that the question that is asked now may still read
         self.spent = 0                      # questions that used all of them up
 
-    def listening(self):
+    def listening(self, fresh=5):
+        """The inode numbers of the listening TCP sockets, as read less than `fresh` seconds ago."""
         t = self.now()
-        if 0 <= t - self.inodes[0] < 5:
+        if 0 <= t - self.inodes[0] < fresh:
             return self.inodes[1]
         found = set()
         for name in ("/proc/net/tcp", "/proc/net/tcp6"):
@@ -3233,12 +3234,17 @@ class Net:
         return pids[:UNIT_PROCS]
 
     def answers(self, cgroup):
-        """Does the unit of this cgroup answer the network? Kept for 10 seconds."""
+        """Does the unit of this cgroup answer the network? A yes is kept for 10 seconds, a no
+        for 2 only, and a new answer reads the list of listening sockets anew when that list is
+        older than a second. A service that has just begun to listen must not pass for one that
+        does not: its first command line would be learned without a word. (Seen in a live test:
+        a request in a service's first second, a list that was read 3 seconds before.)"""
         unit, t = unit_path(cgroup), self.now()
         have = self.units.get(unit)
-        if have and 0 <= t - have[0] < 10:
+        if have and 0 <= t - have[0] < (10 if have[1] else 2):
             return have[1]
         pids = self.members(unit) if unit else []
+        self.listening(1)
         # a server program by its name first: that costs one link to read for each process
         self.left = FD_BUDGET
         yes = any(name in SERVERS or name.startswith(SERVER_STARTS) for pid in pids for name in self.tracker.names_of(pid)) \
@@ -4115,6 +4121,35 @@ KEYS_MOST = 2000               # ... and keys of it that are kept
 KEYS_MORE = "!more"            # in a key file's list of keys: the file holds more than this program reads
 
 
+def canonical(blob):
+    """The bytes of a key as OpenSSH itself writes them. Its reader takes the numbers of an RSA
+    or DSA key with zero bytes in front, and makes the fingerprint from the key written anew,
+    without them. So one key can stand in a file in many forms, and all of them must give the
+    one fingerprint the SSH server logs and ssh-keygen prints. (Every other kind of key has one
+    form only. A number that would be negative is no key for OpenSSH: such bytes are left as
+    they are.)"""
+    def field(at):
+        size = int.from_bytes(blob[at:at + 4], "big")
+        if at + 4 > len(blob) or at + 4 + size > len(blob):
+            raise ValueError("cut short")
+        return blob[at + 4:at + 4 + size], at + 4 + size
+    try:
+        kind, at = field(0)
+        numbers = {b"ssh-rsa": 2, b"ssh-dss": 4}.get(kind, 0)
+        out = blob[:at]
+        for _ in range(numbers):
+            raw, at = field(at)
+            if raw[:1] >= b"\x80":
+                return blob
+            num = raw.lstrip(b"\0")
+            if num[:1] >= b"\x80":
+                num = b"\0" + num
+            out += len(num).to_bytes(4, "big") + num
+    except ValueError:
+        return blob
+    return out if numbers and at == len(blob) else blob
+
+
 def key_at(text):
     """The key at the start of these bytes, read the way the SSH server reads one: the type, blanks
     or tabs, then the key in base64 up to the next blank or tab (other white space inside it is
@@ -4162,7 +4197,7 @@ def parse_keys(data, most=KEYS_MOST):
         shown = {"ssh-rsa": "RSA", "ssh-dss": "DSA", "ssh-ed25519": "ED25519"}.get(
             short, "ECDSA" if short.startswith("ecdsa-") else safe(short, 20).upper())
         out.append((shown + ("-SK" if name.startswith("sk-") else ""),
-                    base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("="),
+                    base64.b64encode(hashlib.sha256(canonical(blob)).digest()).decode().rstrip("="),
                     options.decode("utf-8", "replace"),
                     safe(rest.strip(b" \t\r\v\f").decode("utf-8", "replace"), 60)))
         if len(out) >= most:

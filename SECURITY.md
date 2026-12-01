@@ -746,7 +746,11 @@ They are kept apart on purpose: do not merge them.
   `set sshd banip`, and `unbanip` for an undo). **No text from Telegram, from an event or
   from a record is ever run.** It never sends a signal to a process itself, and it never
   deletes a file of yours. Locking a key turns its line into a comment; no line is
-  removed, and no link on the way to a key file is followed. It is not shut into folders
+  removed. On the way to a key file no link is followed below the account's home (the
+  home's own path is taken as the system names it; a key file that is itself a link to a
+  name in the same folder is followed that one step). One key can stand in a file in
+  more than one written form (an RSA key with zero bytes in front of its numbers is the
+  same key for OpenSSH): every form is locked. It is not shut into folders
   of its own like the other units, because it must edit key files in the homes and talk
   to systemd, logind and fail2ban. What it did, and how to undo it, is kept in
   `/var/lib/auto-sec/act` (0700 root).
@@ -818,8 +822,9 @@ and was not done. Every value is cut to printable ASCII and a fixed length first
   listener a press: a press reaches it only in Telegram's answer to its own question.
 - **An account on the server that is not root** cannot write an order, a record or the
   acting program's folder (all 0700 root). What it can do is cause an alert: log in, or
-  make a service it controls start a command line. The button under that alert is about
-  that login or that service, and you decide whether to press it. The values in the
+  make a service start a command line: one it controls, or a shared one that runs its
+  jobs (its cron jobs run inside `cron.service`). The button under that alert is about
+  that login or that whole service, and you decide whether to press it. The values in the
   record come from the journal, from systemd and from logind, not from the text of a
   message, and each is checked for its shape.
 - **Somebody who took over the listener** (through a flaw in how it reads Telegram's
@@ -841,7 +846,15 @@ and was not done. Every value is cut to printable ASCII and a fixed length first
   programs, undo a lock. The buttons are no defence against root, and they do nothing
   until you have seen the message and pressed.
 - A button ends what is still running. It does not undo what was already done on the
-  server.
+  server. "Not me" ends the login's session (`loginctl terminate-session`): what the
+  account started outside that session (a cron or `at` job, a service of its own under
+  `user@<number>.service`) is not ended.
+- A wrong answer from Telegram can make the listener deaf. It believes the number of the
+  last update Telegram names and asks only for later ones: one answer with a number far
+  too high, and no real press is ever asked for again, while the listener still looks
+  healthy to the checker. Only who can answer in Telegram's place can do that. To get
+  it back: stop the listener, remove `/var/lib/auto-sec/detect/listen/state.json`,
+  start it.
 - The tests never call the real Telegram, and in the lab nothing is really stopped,
   ended or blocked: every tool that acts is a stand-in there.
 

@@ -1691,10 +1691,12 @@ Some services never get a "Stop" button, and the acting program refuses
 to stop them, whatever an order says:
 
 - SSH and the consoles (`ssh.service`, `getty@...`), and a VPN
-  (WireGuard, OpenVPN, Tailscale): your own way in;
+  (WireGuard, OpenVPN, Tailscale, strongSwan, ZeroTier): your own way
+  in;
 - systemd's own units, D-Bus and cloud-init;
 - the network;
-- the firewall (ufw, nftables and others) and fail2ban: stopping a
+- the firewall (ufw, nftables, firewalld, csf, Shorewall, ferm and
+  others), fail2ban, sshguard and CrowdSec's firewall part: stopping a
   firewall takes its rules away;
 - the disks (multipath, iSCSI, LVM, ZFS);
 - auto_sec's own units and `auditd`;
@@ -1761,7 +1763,12 @@ only `auto-sec-act.path` starts it, when an order waits.
    already done.** A file that was changed stays changed, and data that
    was read is gone. And a service that "Stop" stopped can be started
    again by something else: a timer, a socket, another service that
-   needs it, or the next boot.
+   needs it, or the next boot. "Not me" ends the login's session. What
+   that account started outside its session goes on: a cron job, an
+   `at` job, a service of its own (`systemd-run --user`, or a user
+   manager that stays after logout). And "Stop" names a whole service:
+   "Stop cron.service" stops every cron job on the server, also when
+   one account's job caused the alert.
 3. **A wrong press on your own login locks your own key**, and can
    block your own address. Your provider's console is then the way in.
    The quiet keys are never locked, and
@@ -1775,7 +1782,9 @@ only `auto-sec-act.path` starts it, when an order waits.
    The plan tells you when the jail is not active (N08-13).
 6. **A login that was made with a password:** its session is ended and
    its address blocked. No key is locked, because none was used.
-   Change that password.
+   Change that password. (A server that asks for a key AND a password
+   logs such a login as a password login: the key is not locked there
+   either. Lock it by hand.)
 7. **Two new keys in one alert get no "Lock this key" button.** Nobody
    could tell which key "this" is. Look at the file.
 8. **A press that could only be worked on more than 10 minutes later is

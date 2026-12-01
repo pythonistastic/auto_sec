@@ -85,7 +85,7 @@ def blob(*parts):
 def made_key(kind, seed, comment=""):
     """A made-up public key line of a type, and the fingerprint ssh-keygen would print for it."""
     if kind == "ssh-rsa":
-        raw = blob(b"ssh-rsa", b"\x01\x00\x01", b"\x00" + bytes([seed]) * 256)
+        raw = blob(b"ssh-rsa", b"\x01\x00\x01", b"\x00" + bytes([seed | 0x80]) * 256)     # (as OpenSSH writes it: no zero byte too many)
     elif kind.startswith("ecdsa-"):
         raw = blob(kind.encode(), b"nistp256", b"\x04" + bytes([seed]) * 64)
     else:
@@ -1720,7 +1720,10 @@ class TestListening(WithSink):
 DAMAGED = "A button was pressed, but its record on this server is damaged. Nothing was done."
 TOO_OLD = "A button was pressed, but it is older than 24 hours. Nothing was done."
 OFF = "A button was pressed, but the buttons are switched off on this server. Nothing was done."
-NEVER = ("ssh.service", "sshd.service", "ssh@0-203.0.113.9:22-203.0.113.5:4022.service", "sshd@3.service", "dropbear.service",
+NEVER = ("autovt@tty2.service", "csf.service", "lfd.service", "sshguard.service", "crowdsec-firewall-bouncer.service",
+         "shorewall.service", "shorewall6.service", "ferm.service", "strongswan.service", "strongswan-starter.service",
+         "ipsec.service", "zerotier-one.service",
+         "ssh.service", "sshd.service", "ssh@0-203.0.113.9:22-203.0.113.5:4022.service", "sshd@3.service", "dropbear.service",
          "systemd-journald.service", "systemd-logind.service", "systemd-networkd.service", "dbus.service", "dbus-broker.service",
          "user@1000.service", "getty@tty1.service", "serial-getty@ttyS0.service", "console-getty.service",
          "container-getty@1.service", "networking.service", "NetworkManager.service", "network-manager.service",
@@ -2427,6 +2430,25 @@ class TestKeys(Base):
         for kind in act.KEY_TYPES:
             line, fp = made_key(kind.decode(), 40)
             self.assertEqual(act.keys_on(line.encode()), [(fp, True)], kind)
+        # An RSA key whose numbers have zero bytes in front is the same key for the SSH server
+        # (it strips them, and its fingerprint is that of the plain form). Every such line is
+        # that key here too: a copy written like this must not stay open when the key is locked.
+
+        def rsa(e, n):
+            return b"ssh-rsa " + base64.b64encode(b"".join(len(x).to_bytes(4, "big") + x for x in (b"ssh-rsa", e, n)))
+        big = bytes(range(200, 256)) * 4
+        plain = rsa(b"\x01\x00\x01", b"\x00" + big)
+        fp = "SHA256:" + base64.b64encode(hashlib.sha256(base64.b64decode(plain.split()[1])).digest()).decode().rstrip("=")
+        forms = (plain, rsa(b"\x00\x00\x01\x00\x01", b"\x00\x00\x00" + big), rsa(b"\x00\x01\x00\x01", b"\x00" + big))
+        for form in forms:
+            self.assertEqual(act.keys_on(form + b" a comment"), [(fp, True)])
+        new, changed, left = act.lock_in(b"\n".join(forms) + b"\n" + KEY_A.encode() + b"\n", fp, b"# locked: ")
+        self.assertEqual((len(changed), left, new.count(b"# locked: ssh-rsa ")), (3, 1, 3))
+        # (a number that would be negative is no key for the SSH server: such a line is not that key)
+        self.assertNotEqual(act.keys_on(rsa(b"\x01\x00\x01", big))[0][0], fp)
+        # the other kinds of key have one form only: their bytes are taken as they are
+        self.assertEqual(act.canonical(base64.b64decode(blob_a)), base64.b64decode(blob_a))
+        self.assertEqual(act.canonical(b"\x00\x00\x00\x07ssh-rsa\x00\x00"), b"\x00\x00\x00\x07ssh-rsa\x00\x00")
         # A line that holds the key but would not let anybody in (the type in front is wrong, or
         # no name OpenSSH takes) is locked all the same, and does not count as a key that is left.
         for line in ("ssh-rsa " + blob_a, "ed25519 " + blob_a, "ED25519 " + blob_a, "x " + blob_a):
@@ -2874,7 +2896,7 @@ class TestStatic(unittest.TestCase):
             "auto-sec-act.path": [
                 "[Unit]", "Description=auto_sec buttons: start the acting program when an order waits",
                 "OnSuccess=auto-sec-notify@%n.service", "OnFailure=auto-sec-notify@%n.service", "[Path]",
-                "DirectoryNotEmpty=/var/spool/auto-sec/orders", "Unit=auto-sec-act.service", "[Install]", "WantedBy=paths.target"],
+                "PathExistsGlob=/var/spool/auto-sec/orders/o.*.ord", "Unit=auto-sec-act.service", "[Install]", "WantedBy=paths.target"],
             "auto-sec-act.service": [
                 "[Unit]", "Description=auto_sec buttons: the acting program", "OnFailure=auto-sec-notify@%n.service", "[Service]",
                 "Type=oneshot", "ExecStart=/usr/bin/python3 -I /usr/local/sbin/auto-sec-act run", "TimeoutStartSec=300",

@@ -8,7 +8,11 @@ OnSuccess=auto-sec-notify@%n.service
 OnFailure=auto-sec-notify@%n.service
 
 [Path]
-DirectoryNotEmpty=/var/spool/auto-sec/orders
+# Only a finished order starts the acting program. (Not "the folder is not
+# empty": a half-written order that the listener left behind when it died
+# would start the program again and again, until systemd gives up on both
+# units.)
+PathExistsGlob=/var/spool/auto-sec/orders/o.*.ord
 Unit=auto-sec-act.service
 
 [Install]
