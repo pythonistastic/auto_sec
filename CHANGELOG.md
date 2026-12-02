@@ -202,8 +202,11 @@ itself, and nothing acts before you have seen the message.
 - The buttons are tested in a lab, and for real on GitHub's runners
   (Ubuntu 22.04 and 24.04: a real login ended, a real key locked, a
   real fail2ban, a real service stopped, a probe inside the listener's
-  limits). Telegram is a stand-in in every test, and no server has run
-  them yet.
+  limits). Telegram is a stand-in in every test. One real Ubuntu 24.04
+  server already in use runs them: the listener talks to the real
+  Telegram there, and one button was pressed for real ("Lock this
+  key", for a key made for the test). "Not me" and "Stop" were not
+  pressed on a real server, and Debian was not tried.
 
 ## [0.8.1] - 2026-11-30
 

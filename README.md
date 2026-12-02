@@ -2184,9 +2184,18 @@ tests/                   lab tests (no root) and live tests (CI runners only)
   a real SSH login is ended, its key locked and its address blocked by
   the real fail2ban, a real service is stopped, and a probe runs inside
   the listener's limits and says what it can do there. Telegram itself
-  is a stand-in on the runner in every test: name resolution and TLS to
-  the real Telegram are not tested, and nothing was tried on Debian or
-  on a server that has run for months.
+  is a stand-in on the runner in every test. On one real Ubuntu 24.04
+  server already in use (systemd 255, with 0.8's alerts on it) the
+  plan, a check run and the real install ran, and the listener talks
+  to the real Telegram there. That first run showed what no test
+  machine had: a folder of the kernel that a server which has run for
+  a while has mounted under `/proc`. The listener's limits were changed
+  for it (SECURITY.md has the story), and the live test mounts that
+  folder first now. One button was pressed there for real, "Lock this
+  key" with its second tap, under the alert for a key made for the
+  test: the key's line became a comment, and root's own key file was
+  left as it was. "Not me" and "Stop" were not pressed on a real
+  server, and nothing was tried on Debian.
 - A button acts after you saw the message and pressed. It ends what is
   still running and undoes nothing. A wrong press on your own login
   locks your own key. The other limits are listed under
