@@ -949,6 +949,17 @@ EOF
   write_inv "$HOST" "$WORK/vars-081.yml"
   cp "$INV" "$WORK/inventory-081.yml"
   write_inv "$HOST" "$WORK/vars.yml"
+  # A server that has run for a while has the kernel's "binfmt_misc" mounted
+  # at /proc/sys/fs/binfmt_misc (systemd mounts it at its first use; on
+  # Ubuntu that is at boot). A runner that was made a minute ago may not.
+  # A newer systemd copies what is mounted under /proc into the fresh /proc
+  # of a unit with limits like the listener's. So this runner gets that
+  # mount now, before any unit of auto_sec is started: the listener and the
+  # probe are then looked at the way they are on a server (part c).
+  ls /proc/sys/fs/binfmt_misc/ >/dev/null 2>&1 || true
+  grep -q ' /proc/sys/fs/binfmt_misc .* - binfmt_misc ' /proc/self/mountinfo ||
+    sudo -n mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc >/dev/null 2>&1 || true
+  info setup "binfmt_misc under /proc on this runner: mounted $(grep -c ' - binfmt_misc ' /proc/self/mountinfo || true) time(s) (what is mounted at /proc/sys/fs/binfmt_misc: $(awk '$5 == "/proc/sys/fs/binfmt_misc" { for (i = 7; i <= NF; i++) if ($i == "-") { printf "%s%s", sep, $(i + 1); sep = ", "; break } } END { if (!sep) printf "nothing" }' /proc/self/mountinfo))"
   info setup "$(lsb_release -ds 2>/dev/null), $(systemctl --version | head -n 1), kernel $(uname -r), $(/usr/bin/python3 --version 2>&1), $(ssh -V 2>&1 | cut -d, -f1)"
 }
 
@@ -1068,7 +1079,7 @@ case_a() {
     [ "$v" = yes ] || bad="$bad $p=$v"
   done
   # (lists are compared word by word, in sorted order: systemd prints them in an order of its own)
-  for kv in "ProtectSystem=strict" "ProtectProc=ptraceable" "SystemCallArchitectures=native" "MemoryMax=104857600" "Restart=always" \
+  for kv in "ProtectSystem=strict" "ProtectProc=ptraceable" "ProcSubset=pid" "SystemCallArchitectures=native" "MemoryMax=104857600" "Restart=always" \
             "UMask=0077" "CapabilityBoundingSet=" "RestrictAddressFamilies=AF_INET AF_INET6" "ReadWritePaths=$LISTEN $ORDERS"; do
     p=${kv%%=*}
     w=${kv#*=}
@@ -1078,7 +1089,7 @@ case_a() {
   v=$(systemctl show -p InaccessiblePaths --value "$BTN" 2>/dev/null | tr -s ' ' '\n' | sed 's/^[-+]*//' | grep . | sort | paste -sd' ' -)
   w=$(sed -n 's/^InaccessiblePaths=//p' "$FILES/$BTN" | tr -s ' ' '\n' | sed 's/^[-+]*//' | grep . | sort | paste -sd' ' -)
   [ "$v" = "$w" ] || bad="$bad InaccessiblePaths=$v"
-  if [ -z "$bad" ]; then pass a "the listener's unit runs with the protections of its unit file (24 settings and the $(printf '%s\n' "$w" | wc -w | tr -d ' ') closed places, systemctl show)"
+  if [ -z "$bad" ]; then pass a "the listener's unit runs with the protections of its unit file (25 settings and the $(printf '%s\n' "$w" | wc -w | tr -d ' ') closed places, systemctl show)"
   else fail a "the listener's unit: systemd shows these settings otherwise than its unit file:$(printf '%s' "$bad" | cut -c1-900)"; fi
   # A line that this machine's systemd does not know is left out without an
   # error: the unit starts, and a protection is missing. systemd-analyze
@@ -1143,8 +1154,11 @@ case_a() {
 }
 
 case_c() {
-  local rc=0 t0 res n=0 total=0 bad="" gone="" path out got
+  local rc=0 t0 res n=0 total=0 bad="" gone="" path out got bm pid
   echo "== c: the cage, for real"
+  # (binfmt_misc was mounted on this runner in the setup, before the
+  # listener was first started: see there.)
+  bm=$(grep -c ' - binfmt_misc ' /proc/self/mountinfo || true)
   # The probe gets the lines of the INSTALLED unit of the listener. Only what
   # makes it a job that runs once differs: ExecStart (the probe), Type, and
   # no Restart, RestartSec, OnSuccess and OnFailure (the probe's end is no
@@ -1254,12 +1268,22 @@ case_c() {
     else fail c "the real /run shows in the cage and is not read-only everywhere ($n mounts at or under /run):${bad:- no mount at /run}"; fi
   fi
   # Every mount the cage sees, from its own /proc/self/mountinfo: the ones
-  # that are not read-only. (Where two are stacked on one place, the last
-  # one counts.) This is the check for the place that nobody thought of.
-  got=$(awk '$1 == "CAGE" && $2 == "mount" && $3 != "count" { state[$3] = $5 } END { for (p in state) if (state[p] != "ro") print p }' "$LOGS/cage-inside.log" | LC_ALL=C sort | paste -sd' ' -)
+  # that are not read-only. A place counts when ANY mount there is not
+  # read-only: one that lies hidden under another is in that list too.
+  # This is the check for the place that nobody thought of.
+  got=$(awk '$1 == "CAGE" && $2 == "mount" && $3 != "count" && $5 != "ro" { print $3 }' "$LOGS/cage-inside.log" | LC_ALL=C sort -u | paste -sd' ' -)
   expect c "of the $(cage_get cage-inside mount count | awk '{print $2}') mounts the cage sees, only these are not read-only: /proc, its own /tmp and /var/tmp, and its two folders" \
     "$got" "/proc /tmp $LISTEN $ORDERS /var/tmp"
   cage_no c read /sys "/sys, the kernel's switches, cannot be read or listed in the cage"
+  # /proc/sys and binfmt_misc. Of /proc the cage has the processes only.
+  cage_no c read /proc/sys "... and the kernel's settings under /proc/sys are not in the cage's view either (ProcSubset=pid)"
+  got=$(awk '$1 == "CAGE" && $2 == "mount" && $6 == "binfmt_misc" { printf "%s%s(%s)", sep, $3, $5; sep = " " }' "$LOGS/cage-inside.log")
+  if [ "$(int_of "${bm:-0}")" -ge 1 ]; then
+    expect c "binfmt_misc is mounted on this runner, and no mount of that kind is in the cage's list: not read-only, and not hidden under another either" "${got:-none}" none
+    cage_no c read /proc/sys/fs/binfmt_misc "... and its folder cannot be read or listed in the cage"
+  else
+    info c "binfmt_misc could not be mounted on this runner: whether the cage keeps it out was not looked at (in the cage's list: ${got:-none})"
+  fi
   cage_can c read /etc/resolv.conf "the name resolver's settings can be read in the cage (/etc/resolv.conf, also when it is a link into /run)"
   case "$(cage_get cage-outside resolve "$LOOKUP")" in
     "yes "*) cage_can c resolve "$LOOKUP" "... and a name can be looked up in the cage, as outside it ($LOOKUP)" ;;
@@ -1290,6 +1314,49 @@ case_c() {
   # Not a check, a fact for the reader: a program that runs as root may
   # send a signal to root's other programs also without any capability.
   info c "NOT A CHECK: a signal from the cage to process 1: $(cage_get cage-inside signal process-1)"
+
+  # The running listener itself, looked at from outside the way one looks
+  # at a server: the list of mounts of its own process.
+  pid=$(systemctl show -p MainPID --value "$BTN" 2>/dev/null)
+  if [ "$(int_of "${pid:-0}")" -gt 0 ]; then
+    # shellcheck disable=SC2016  # $ signs are for awk
+    got=$(sudo -n awk '{ n = split($6, o, ","); ro = 0; for (i = 1; i <= n; i++) if (o[i] == "ro") ro = 1; if (!ro) print $5 }' "/proc/$pid/mountinfo" 2>/dev/null | LC_ALL=C sort -u | paste -sd' ' -)
+    expect c "the running listener itself (its own list of mounts, read from outside): the same five places and no other are not read-only" \
+      "$got" "/proc /tmp $LISTEN $ORDERS /var/tmp"
+    expect c "... and no mount of the kind binfmt_misc is in that list" "$(sudo -n grep -c ' - binfmt_misc ' "/proc/$pid/mountinfo" 2>/dev/null || true)" 0
+  else
+    fail c "the listener has no process: its own list of mounts could not be read"
+  fi
+
+  # The same cage once more, without ProcSubset=pid: what a kernel that does
+  # not know that setting gives the listener. /proc/sys shows then, and the
+  # unit's second line (InaccessiblePaths=-/proc/sys/fs/binfmt_misc) is what
+  # closes the one folder that matters.
+  grep -v -x 'ProcSubset=pid' "$WORK/cage.unit" | root_file "$UD/$CAGE"
+  sudo -n systemctl daemon-reload
+  sudo -n systemctl reset-failed "$CAGE" >/dev/null 2>&1 || true
+  sleep 2
+  t0=$(now)
+  rc=0
+  # shellcheck disable=SC2024
+  sudo -n systemctl start "$CAGE" >"$LOGS/cage2-start.log" 2>&1 || rc=$?
+  sudo -n journalctl --sync >/dev/null 2>&1 || true
+  # shellcheck disable=SC2024
+  sudo -n journalctl -u "$CAGE" --since "@$t0" --no-pager -o cat >"$LOGS/cage2-inside.log" 2>&1 || true
+  if [ "$rc" = 0 ] && grep -q '^CAGE done all is ' "$LOGS/cage2-inside.log"; then
+    case "$(cage_get cage2-inside read /proc/sys)" in
+      "yes "*) pass c "without ProcSubset=pid the same cage has /proc/sys in its view: that line is what takes it out ($(cage_get cage2-inside read /proc/sys | cut -d' ' -f2-))" ;;
+      *) fail c "without ProcSubset=pid the same cage should have /proc/sys in its view (the probe says: $(cage_get cage2-inside read /proc/sys))" ;;
+    esac
+    got=$(cage_get cage2-inside read /proc/sys/fs/binfmt_misc)
+    case $got in
+      "no "*) pass c "... and binfmt_misc's folder is still closed there, by the unit's second line (${got#no })" ;;
+      *) fail c "... without ProcSubset=pid, binfmt_misc's folder is open in the cage (the probe says: ${got:-nothing})" ;;
+    esac
+    info c "the mounts of the kind binfmt_misc that this systemd ($(systemctl --version | awk 'NR == 1 { print $2 }')) gives that cage: $(awk '$1 == "CAGE" && $2 == "mount" && $6 == "binfmt_misc" { printf "%s%s(%s)", sep, $3, $5; sep = " " } END { if (!sep) printf "none" }' "$LOGS/cage2-inside.log")"
+  else
+    fail c "the probe did not run to its end in the cage without ProcSubset=pid (systemctl start: rc $rc): $(grep -v '^CAGE ' "$LOGS/cage2-inside.log" | tail -n 3 | cut -c1-300 | paste -sd'#' -)"
+  fi
 
   sudo -n rm -f "$UD/$CAGE" /tmp/ci-buttons-cage.marker /var/tmp/ci-buttons-cage.marker
   sudo -n systemctl daemon-reload

@@ -57,7 +57,8 @@ itself, and nothing acts before you have seen the message.
   the listener (`auto-sec-buttons.service`), asks Telegram for presses:
   outgoing only, no port is opened, one question at a time. It has
   none of root's special rights, can write into its own two folders
-  only, has an empty `/run` of its own, and cannot reach a local socket
+  only, has an empty `/run` of its own, sees of `/proc` the processes
+  only (no kernel settings), and cannot reach a local socket
   (so it cannot ask systemd or another service on the server for
   anything). A new program without network, `/usr/local/sbin/auto-sec-act`,
   reads what to do from the sender's record, never from the press, and

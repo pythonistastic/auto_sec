@@ -57,6 +57,20 @@ UMask=0077
 # a program in root's group, and this one is in it.)
 CapabilityBoundingSet=
 ProtectProc=ptraceable
+# Of /proc it sees the processes and nothing else: the kernel's settings
+# (/proc/sys) and the kernel's other files there are not in its view. One
+# place under them is the reason. A normal server has "binfmt_misc"
+# mounted at /proc/sys/fs/binfmt_misc: the kernel's list of which program
+# opens which kind of file. Whoever may write there can make the server
+# start a program of their choice in place of any other, and root may
+# write there without any special right. A newer systemd (255) copies
+# what is mounted under /proc into the fresh /proc of a unit like this
+# one. Read-only here, because of ProtectKernelTunables=, but still tied
+# to the server's own mount: what the server mounts there later would
+# show up in this unit, writable. With ProcSubset=pid there is no such
+# place for this unit. (Seen on a real server, not on a test machine:
+# those have nothing mounted there.)
+ProcSubset=pid
 # The internet, and no way to a local socket. Root is root for many
 # services even without its special rights: systemd, D-Bus, Docker or a
 # database take a request from root over their local sockets. This unit
@@ -99,6 +113,10 @@ TemporaryFileSystem=/run:ro
 BindReadOnlyPaths=-/run/systemd/resolve -/run/resolvconf
 # /sys: the kernel's switches. This unit needs none of it.
 InaccessiblePaths=-/sys
+# binfmt_misc once more (see ProcSubset= above), for a kernel that does not
+# know ProcSubset= (before 5.8): /proc/sys shows there, and this line
+# closes that one folder.
+InaccessiblePaths=-/proc/sys/fs/binfmt_misc
 # The orders it writes, and its own state. Not the action records: it must
 # not be able to change what a button does.
 ReadWritePaths=/var/spool/auto-sec/orders /var/lib/auto-sec/detect/listen

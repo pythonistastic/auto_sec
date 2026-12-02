@@ -2881,7 +2881,8 @@ class TestStatic(unittest.TestCase):
                 "ProtectClock=true", "ProtectHostname=true", "RestrictSUIDSGID=true", "RestrictRealtime=true",
                 "RestrictNamespaces=true", "LockPersonality=true", "MemoryDenyWriteExecute=true", "SystemCallArchitectures=native",
                 "SystemCallFilter=@system-service", "SystemCallErrorNumber=EPERM", "UMask=0077",
-                "CapabilityBoundingSet=", "ProtectProc=ptraceable", "RestrictAddressFamilies=AF_INET AF_INET6", "MemoryMax=100M",
+                "CapabilityBoundingSet=", "ProtectProc=ptraceable", "ProcSubset=pid",
+                "RestrictAddressFamilies=AF_INET AF_INET6", "MemoryMax=100M",
                 "InaccessiblePaths=-/etc/shadow -/etc/shadow- -/etc/gshadow -/etc/gshadow- -/etc/sudoers -/etc/sudoers.d -/etc/ssh",
                 "InaccessiblePaths=-/etc/ssl/private -/etc/letsencrypt -/etc/wireguard -/etc/openvpn -/etc/ipsec.secrets -/etc/ipsec.d",
                 "InaccessiblePaths=-/etc/netplan -/etc/cloud -/var/lib/cloud -/var/lib/docker -/var/lib/containerd -/var/lib/private",
@@ -2892,6 +2893,7 @@ class TestStatic(unittest.TestCase):
                 "InaccessiblePaths=-/var/lib/systemd -/var/lib/rancher -/var/lib/kubelet",
                 "InaccessiblePaths=-/dev/shm -/dev/mqueue -/dev/hugepages -/dev/pts",
                 "TemporaryFileSystem=/run:ro", "BindReadOnlyPaths=-/run/systemd/resolve -/run/resolvconf", "InaccessiblePaths=-/sys",
+                "InaccessiblePaths=-/proc/sys/fs/binfmt_misc",
                 "ReadWritePaths=/var/spool/auto-sec/orders /var/lib/auto-sec/detect/listen", "[Install]", "WantedBy=multi-user.target"],
             "auto-sec-act.path": [
                 "[Unit]", "Description=auto_sec buttons: start the acting program when an order waits",

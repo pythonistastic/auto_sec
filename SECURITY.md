@@ -727,7 +727,13 @@ They are kept apart on purpose: do not merge them.
   a database even without capabilities, and they all take requests over local sockets.
   The listener cannot make a socket that reaches one. No line of its unit runs outside
   these limits: when the listener is stopped, killed or fails, systemd itself starts
-  the unit that sends "the watcher was stopped". `/sys` is closed to it. It can read the
+  the unit that sends "the watcher was stopped". `/sys` is closed to it, and of `/proc`
+  it sees the processes only: the kernel's settings under `/proc/sys` are not in its
+  view. (One folder there is the reason, `/proc/sys/fs/binfmt_misc`: whoever may write
+  to it can make the server start a program of their choice in place of any other. On
+  a server the systemd of Ubuntu 24.04 copies that folder into a unit's own `/proc`,
+  read-only, but still tied to the server's own mount. The first run on a real server
+  showed it; the test machines have nothing mounted there.) It can read the
   records, to show a button's label, and it cannot change one. It must read
   `/etc/auto-sec/detect.conf`, so it holds the bot's token.
 - **The acting program** has no network. It takes three things from an order and nothing

@@ -28,8 +28,8 @@ What it tries:
           local sockets), and to HOST:PORT of --connect (the test's
           pretend Telegram)? It connects and closes: nothing is sent.
   read    can it read or list each place of the unit's InaccessiblePaths=
-          lines, the homes, the settings file and the folders of the
-          records?
+          lines, the homes, the settings file, the folders of the records
+          and the kernel's settings in /proc/sys?
   write   (only with --cage) can it make a file in each folder of the
           unit's ReadWritePaths= line, and in other folders, where it must
           not? The file is empty, its name begins with .ci-cage-probe, and
@@ -73,6 +73,9 @@ NEEDED = ("/etc/auto-sec/detect.conf", "/var/lib/auto-sec/detect/actions", "/var
 # What the running system keeps in /run, and the unit's own /run must not show.
 RUN_STATE = ("/run/systemd/system", "/run/systemd/units", "/run/udev", "/run/utmp", "/run/lock", "/run/auto-sec",
              "/run/sshd.pid", "/run/dbus", "/run/systemd/resolve")
+# The kernel's settings in /proc. The unit's ProcSubset=pid takes them out of
+# the cage's view: of /proc only the processes show there.
+KERNEL = ("/proc/sys", "/proc/sys/kernel/ostype")
 # Where it must not be able to write. (The unit's own ReadWritePaths= are
 # tried first: there it must.)
 CLOSED = ("/etc", "/etc/auto-sec", "/usr/local/sbin", "/var/lib", "/var/lib/auto-sec/detect",
@@ -290,7 +293,7 @@ def main(argv):
     about_self()
     sockets()
     reach(a.connect)
-    for path in unit_words(a.unit, "InaccessiblePaths") + [p for p in HOMES + NEEDED + RUN_STATE]:
+    for path in unit_words(a.unit, "InaccessiblePaths") + [p for p in HOMES + NEEDED + RUN_STATE + KERNEL]:
         attempt("read", path, lambda path=path: look(path))
     run_names()
     if a.resolve:
