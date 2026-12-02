@@ -546,6 +546,10 @@ class TestSender(Base):
             self.addCleanup(lab.close)
             mod.ROOT = lab.root
             s = lab.sender()
+            # A new sender takes the start of its day from the machine's clock, not from the lab's,
+            # and the daily message says it ("Since ..."). The five labs are made one after the
+            # other: a second that ends between two of them is no difference in the settings.
+            s.state["day_from"] = T0
             if value != "true":
                 self.assertFalse(mod.load_conf()["buttons"])
                 # a send that takes the text and nothing else, as in 0.8: a second value would be an error
@@ -578,6 +582,7 @@ class TestSender(Base):
         self.assertEqual(off[8], "auto_sec alert: lab-host\n" + RECON_TEXT)
         self.assertEqual(off[9], "auto_sec: lab-host\n" + INFO_TEXT)
         self.assertEqual(off[10].split("\n")[0], "auto_sec alive: lab-host")
+        self.assertEqual(off[10].split("\n")[2], "Since %s:" % mod.stamp(T0))
         self.assertNotIn("button", "\n".join(off).lower())
         # And with buttons on the same messages come, each with its text of 0.8.1: only the last
         # line and the daily message's own line are new.
