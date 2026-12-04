@@ -148,7 +148,9 @@
         done
         if [ "$ok" = yes ]; then echo "up"; exit 0; fi
         echo "down"
-        journalctl -u "$u" -n 8 --no-pager -o cat 2>/dev/null
+        j=$(journalctl -u "$u" -n 40 --no-pager -o cat 2>/dev/null)
+        printf '%s\n' "$j" | grep -E 'Error|E[A-Z]{4,}' | tail -n 3
+        printf '%s\n' "$j" | tail -n 4
         systemctl stop -- "$u" 2>/dev/null
         exit 0
       - sh
