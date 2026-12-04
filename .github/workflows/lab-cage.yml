@@ -1,0 +1,34 @@
+---
+# LAB ONLY (branch lab/**, never merged): measurements for a cage around a
+# web app, on GitHub's throwaway runners. See lab/cage/run.sh.
+name: lab-cage
+"on":
+  push:
+    branches: ["lab/**"]
+permissions:
+  contents: read
+jobs:
+  cage:
+    name: cage (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Measure
+        run: |
+          node="$(readlink -f "$(command -v node)")"
+          sudo -n --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash lab/cage/run.sh "$node"
+      - name: Keep the raw results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lab-cage-${{ matrix.os }}
+          path: /tmp/lab-cage/out
+          if-no-files-found: ignore

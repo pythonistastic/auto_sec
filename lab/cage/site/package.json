@@ -1,0 +1,14 @@
+{
+  "name": "lab-site",
+  "private": true,
+  "description": "LAB ONLY: a test website with a hole on purpose. Never put it on a real server.",
+  "scripts": {
+    "build": "next build",
+    "start": "next start"
+  },
+  "dependencies": {
+    "next": "^16.0.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  }
+}
