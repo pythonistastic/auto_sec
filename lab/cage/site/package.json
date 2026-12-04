@@ -4,7 +4,8 @@
   "description": "LAB ONLY: a test website with a hole on purpose. Never put it on a real server.",
   "scripts": {
     "build": "next build",
-    "start": "next start"
+    "start": "next start",
+    "lab-umask": "umask"
   },
   "dependencies": {
     "next": "^16.0.0",
