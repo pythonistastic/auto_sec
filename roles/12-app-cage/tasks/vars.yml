@@ -1,0 +1,106 @@
+---
+# roles/12-app-cage/tasks/vars.yml - role 12 variable checks. No host access.
+# Included by plan.yml (layer 12 on); site.yml also imports it in pre_tasks,
+# so a wrong value is told before anything is read.
+
+- name: "Cage: cage_enabled and cage_sites have a safe shape"
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - (cage_enabled | string | lower) in _cage_bool_words
+      - cage_sites is sequence
+      - cage_sites is not string
+      - cage_sites is not mapping
+      - cage_sites | length <= 20
+    fail_msg: >-
+      cage_enabled is true or false, and cage_sites is a list with one entry per web app (20 at
+      most). Nothing has been changed.
+
+- name: "Cage: every web app in cage_sites has a safe shape"
+  when: (cage_enabled | string | lower) in _cage_yes_words
+  ansible.builtin.assert:
+    quiet: true
+    that: _cage_bad | length == 0
+    fail_msg: >-
+      cage_sites has {{ _cage_bad | length }} wrong value(s): {{ _cage_bad | join('; ') }}.
+      See group_vars/all.yml for the fields. Nothing has been changed.
+  vars:
+    _cage_bad: >-
+      {%- set bad = [] -%}
+      {%- set seen = namespace(names=[], accounts=[], dirs=[]) -%}
+      {%- if cage_sites | length == 0 -%}{%- set _ = bad.append('cage_enabled is true and cage_sites is empty') -%}{%- endif -%}
+      {%- for s in cage_sites -%}
+      {%- set n = loop.index -%}
+      {%- if s is not mapping -%}
+      {%- set _ = bad.append('entry ' ~ n ~ ' is not a set of fields') -%}
+      {%- else -%}
+      {%- set label = 'entry ' ~ n ~ ((' (' ~ s.name ~ ')') if (s.name | default('') | string) is match(_cage_name_re) else '') -%}
+      {%- for k in s.keys() | map('string') | reject('in', ['name', 'dir', 'node', 'start', 'writable', 'mode', 'account', 'active']) -%}
+      {%- set _ = bad.append(label ~ ': a field of that name is not known (' ~ (k | regex_replace('[^A-Za-z0-9_-]', '?') | truncate(24, true, '')) ~ ')') -%}
+      {%- endfor -%}
+      {%- if (s.name | default('') | string) is not match(_cage_name_re) -%}
+      {%- set _ = bad.append(label ~ ': name is 1 to 20 small letters, digits or -, a letter first') -%}
+      {%- elif s.name in seen.names -%}
+      {%- set _ = bad.append(label ~ ': the name is used twice') -%}
+      {%- endif -%}
+      {%- set _ = seen.names.append(s.name | default('') | string) -%}
+      {%- set acct = (s.account | default('site-' ~ (s.name | default('')))) | string -%}
+      {%- if acct is not match(_cage_account_re) or acct == 'root' -%}
+      {%- set _ = bad.append(label ~ ': account is a plain account name, not root') -%}
+      {%- elif acct in seen.accounts -%}
+      {%- set _ = bad.append(label ~ ': two web apps cannot share one account') -%}
+      {%- endif -%}
+      {%- set _ = seen.accounts.append(acct) -%}
+      {%- set dir = s.dir | default('') | string -%}
+      {%- if dir is not match(_cage_dir_re) -%}
+      {%- set _ = bad.append(label ~ ': dir is the full path of the app, two folders deep at least, of letters, digits, . _ and - only') -%}
+      {%- elif dir is match(_cage_dir_bad_re) -%}
+      {%- set _ = bad.append(label ~ ': dir cannot be in a home folder, in /tmp or in a folder of the system (use /srv, /opt or /var/www)') -%}
+      {%- else -%}
+      {%- for other in seen.dirs if other | length > 0 and ((dir ~ '/').startswith(other ~ '/') or (other ~ '/').startswith(dir ~ '/')) -%}
+      {%- if loop.first -%}{%- set _ = bad.append(label ~ ': dir is the folder of another web app, or inside it') -%}{%- endif -%}
+      {%- endfor -%}
+      {%- endif -%}
+      {%- set _ = seen.dirs.append(dir) -%}
+      {%- if (s.node | default('') | string) is not match(_cage_node_re) -%}
+      {%- set _ = bad.append(label ~ ': node is the full path of the node program') -%}
+      {%- endif -%}
+      {%- set start = s.start | default([]) -%}
+      {%- if start is string or start is mapping or start is not sequence or start | length < 1 or start | length > 20 -%}
+      {%- set _ = bad.append(label ~ ': start is a list: the program node starts (a path inside dir), then its arguments') -%}
+      {%- else -%}
+      {%- if (start[0] | string) is not match(_cage_rel_re) or (start[0] | string) is search(_cage_dots_re) -%}
+      {%- set _ = bad.append(label ~ ': the first value of start is a path inside dir (for Next.js: node_modules/next/dist/bin/next)') -%}
+      {%- endif -%}
+      {%- for a in start[1:] if (a | string) is not match(_cage_arg_re) -%}
+      {%- if loop.first -%}{%- set _ = bad.append(label ~ ': an argument in start has a space or a sign that is not allowed (letters, digits and @ + = : . _ / - are)') -%}{%- endif -%}
+      {%- endfor -%}
+      {%- endif -%}
+      {%- set wr = s.writable | default([]) -%}
+      {%- if wr is string or wr is mapping or wr is not sequence or wr | length > 12 -%}
+      {%- set _ = bad.append(label ~ ': writable is a list of folders inside dir (12 at most)') -%}
+      {%- else -%}
+      {%- for w in wr | map('string') -%}
+      {%- if w is not match(_cage_rel_re) or w is search(_cage_dots_re) -%}
+      {%- set _ = bad.append(label ~ ': writable holds paths inside dir, like .next/cache') -%}
+      {%- elif w == 'node_modules' or w.startswith('node_modules/') -%}
+      {%- set _ = bad.append(label ~ ': node_modules cannot be writable (the app may run what is in it)') -%}
+      {%- else -%}
+      {%- for x in wr | map('string') if x != w and (w ~ '/').startswith(x ~ '/') -%}
+      {%- if loop.first -%}{%- set _ = bad.append(label ~ ': a writable folder is inside another one (' ~ w ~ ')') -%}{%- endif -%}
+      {%- endfor -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- if (wr | map('string') | list | unique | length) != (wr | length) -%}
+      {%- set _ = bad.append(label ~ ': a writable folder is named twice') -%}
+      {%- endif -%}
+      {%- endif -%}
+      {%- if (s.mode | default('report') | string) not in _cage_modes -%}
+      {%- set _ = bad.append(label ~ ': mode is report (try-out: nothing is refused) or refuse') -%}
+      {%- endif -%}
+      {%- if (s.active | default(true) | string | lower) not in _cage_bool_words -%}
+      {%- set _ = bad.append(label ~ ': active is true or false') -%}
+      {%- endif -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ bad }}

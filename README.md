@@ -204,6 +204,7 @@ auto_sec 0.6.0 plan for canary (autosec_server: existing)
   09 watcher:   not managed (no change)
   10 report:    writes reports/security-report-canary.md on this computer; nothing on the server
   11 cve:       skipped (cve_watch_enabled: false)
+  12 cage:      skipped (cage_enabled: false)
   packages:     nothing to install
   server: 0 files, 0 packages, 0 services (re)started, 0 firewall rules
   Plan id: 1a2b3c4d5e6f  (no server change: approval not needed)

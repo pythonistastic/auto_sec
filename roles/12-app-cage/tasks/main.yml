@@ -1,0 +1,178 @@
+---
+# The cage for a web app (opt-in: cage_enabled: true). Each web app in
+# cage_sites runs as a service of auto_sec's own: an account of its own,
+# systemd's limits, and a short list (an AppArmor profile) of what it may
+# run and write. With mode: report nothing is refused and the list only
+# reports; with mode: refuse it refuses.
+#
+# It follows plan.yml (site.yml pre_tasks): it writes only what the plan
+# listed and checks first that the host is still as the plan saw it
+# (M12-1). It never builds the app, never changes its code, and never stops
+# or restarts an app that runs. A unit is enabled with a link in
+# multi-user.target.wants and started; no `systemctl enable` (it reloads
+# systemd like a daemon-reload). A daemon-reload runs only when a unit that
+# systemd has loaded changed. In --check nothing is written or started.
+
+- name: "Cage: the plan must have run in this play"
+  ansible.builtin.assert:
+    quiet: true
+    that: _cage_plan is defined and _cage_plan | length > 0
+    fail_msg: >-
+      Role 12 needs its plan (site.yml includes roles/12-app-cage/tasks/plan.yml in
+      pre_tasks). Nothing has been changed.
+
+- name: "Cage: what is there now"
+  ansible.builtin.include_tasks:
+    file: read.yml
+
+- name: "Cage M12-1: the host must be as the plan saw it"
+  ansible.builtin.assert:
+    quiet: true
+    that: _cage_now == _cage_plan.now
+    fail_msg: >-
+      An account, a file or a unit of the cage on {{ inventory_hostname }} changed during this
+      run. Nothing was written by layer 12. Run again.
+
+- name: "Cage: the helper that makes an app's writable folders before it starts"
+  when: _cage_plan.prepare | length > 0
+  ansible.builtin.copy:
+    src: auto-sec-cage-prepare
+    dest: "{{ _cage_prepare }}"
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: "Cage: an account of its own for each web app (system account, no login)"
+  when: item.mk_user | bool
+  ansible.builtin.user:
+    name: "{{ item.account }}"
+    system: true
+    shell: /usr/sbin/nologin
+    home: /nonexistent
+    create_home: false
+  loop: "{{ _cage_plan.sites }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: "Cage: the short list of each web app"
+  when: item.profile_write | length > 0
+  ansible.builtin.copy:
+    content: "{{ item.profile_text }}"
+    dest: "{{ item.profile_file }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ _cage_plan.sites }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+# -r replaces the list in the kernel: for an app that runs, the new list
+# counts from this moment, without a restart.
+- name: "Cage: load each list that changed"
+  when: item.profile_load | bool
+  ansible.builtin.command:
+    argv: [apparmor_parser, -r, "{{ item.profile_file }}"]
+  loop: "{{ _cage_plan.sites }}"
+  loop_control:
+    label: "{{ item.name }}"
+  changed_when: true
+
+- name: "Cage: the unit file of each web app"
+  when: item.unit_write | length > 0
+  ansible.builtin.copy:
+    content: "{{ item.unit_text }}"
+    dest: "{{ item.unit_file }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ _cage_plan.sites }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: "Cage: systemd reads a changed unit that it had loaded"
+  when: _cage_plan.reload | bool
+  ansible.builtin.command:
+    argv: [systemctl, daemon-reload]
+  changed_when: true
+
+# Once: what the app wrote as root so far goes to its own account. The
+# folder above is root's (R12-5), so nothing in here can lead chown out.
+- name: "Cage: give each writable folder to the app's account"
+  ansible.builtin.command:
+    argv: [chown, -R, -h, --, "{{ item.0.account }}:{{ item.0.account }}", "{{ item.1 }}"]
+  loop: "{{ _cage_plan.sites | subelements('give') }}"
+  loop_control:
+    label: "{{ item.1 }}"
+  changed_when: true
+
+- name: "Cage: start at boot (a link, no systemctl enable)"
+  when: item.enable | bool
+  ansible.builtin.file:
+    src: "{{ item.unit_file }}"
+    dest: "{{ item.link }}"
+    state: link
+    force: "{{ ansible_check_mode }}"
+    follow: false
+  loop: "{{ _cage_plan.sites }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: "Cage: start each web app that does not run"
+  when: item.start | bool
+  ansible.builtin.command:
+    argv: [systemctl, start, "{{ item.unit }}"]
+  loop: "{{ _cage_plan.sites }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: _cage_started
+  changed_when: true
+  failed_when: false
+
+# An app whose port is still taken, or whose start fails, comes up and
+# goes down again and again. Ten seconds tell: it must be active and
+# systemd must not have started it a second time. One that does not stay
+# up is stopped again, so nothing is left going round.
+- name: "Cage: each started web app stays up"
+  when: (item.start | bool) and not ansible_check_mode
+  ansible.builtin.command:
+    argv:
+      - sh
+      - -c
+      - |
+        u=$1; i=0; ok=yes
+        while [ "$i" -lt 10 ]; do
+          a=$(systemctl show -p ActiveState --value -- "$u")
+          r=$(systemctl show -p NRestarts --value -- "$u")
+          if [ "$a" != active ] || [ "${r:-0}" != 0 ]; then ok=no; break; fi
+          sleep 1; i=$((i + 1))
+        done
+        if [ "$ok" = yes ]; then echo "up"; exit 0; fi
+        echo "down"
+        journalctl -u "$u" -n 8 --no-pager -o cat 2>/dev/null
+        systemctl stop -- "$u" 2>/dev/null
+        exit 0
+      - sh
+      - "{{ item.unit }}"
+  loop: "{{ _cage_plan.sites }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: _cage_up
+  changed_when: false
+
+- name: "Cage M12-2: every started web app must stay up"
+  when: not ansible_check_mode
+  ansible.builtin.assert:
+    quiet: true
+    that: _cage_down | length == 0
+    fail_msg: >-
+      [M12-2] {{ _cage_down | map(attribute='item') | map(attribute='unit') | join(', ') }} on
+      {{ inventory_hostname }} did not stay up, and auto_sec stopped it again. Whatever started
+      the app before is untouched. The last lines of its log:
+      {{ _cage_down_lines | map('regex_replace', '[^A-Za-z0-9 ._:/()=,@-]', '?') | map('truncate', 160, true, '...') | join(' | ') }}
+      (Is the port still taken by the old start? sudo journalctl -u with the unit's name shows
+      more.)
+  vars:
+    _cage_down: >-
+      {{ _cage_up.results | default([]) | rejectattr('skipped', 'defined')
+         | rejectattr('stdout', 'match', '^up') | list }}
+    _cage_down_lines: "{{ (_cage_down[0].stdout_lines[1:9]) if _cage_down | length > 0 else [] }}"

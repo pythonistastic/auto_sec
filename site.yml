@@ -37,6 +37,7 @@
     _layer_07: "{{ b2_bucket is defined }}"
     _layer_10: true
     _layer_11: "{{ (cve_watch_enabled | default(false) | string | lower) in ['true', 'yes', '1', 'on'] }}"
+    _layer_12: "{{ (cage_enabled | default(false) | string | lower) in ['true', 'yes', '1', 'on'] }}"
     # Whether --tags/--skip-tags select a layer. The plan includes run with
     # tags always, so they check it here: a layer the tags leave out plans
     # nothing and installs nothing.
@@ -48,6 +49,7 @@
     _sel_07: "{{ not (_autosec_skip_all | bool) and 'backups' not in ansible_skip_tags and ((_autosec_run_all | bool) or 'backups' in ansible_run_tags) }}"
     _sel_10: "{{ not (_autosec_skip_all | bool) and 'report' not in ansible_skip_tags and ((_autosec_run_all | bool) or 'report' in ansible_run_tags) }}"
     _sel_11: "{{ not (_autosec_skip_all | bool) and 'cve' not in ansible_skip_tags and ((_autosec_run_all | bool) or 'cve' in ansible_run_tags) }}"
+    _sel_12: "{{ not (_autosec_skip_all | bool) and 'cage' not in ansible_skip_tags and ((_autosec_run_all | bool) or 'cage' in ansible_run_tags) }}"
 
   # --- Preflight: every check BEFORE any change, so a refusal never leaves
   #     a server half-done. All of it is tagged always and also runs in
@@ -58,7 +60,7 @@
   #       4  fact gathering
   #       5  checks that need facts
   #       6  role preflights 02 -> 01 -> 03 -> 08 -> 09, then the plans of
-  #          roles 02, 04-07, 10 and 11
+  #          roles 02, 04-07, 10, 11 and 12
   #       7  one package check for the whole run
   #       8  the plan, plan-only stop and approval
   pre_tasks:
@@ -307,6 +309,15 @@
         tasks_from: vars
       tags: [always]
 
+    # The cage for a web app (role 12): cage_enabled, and with it the shape
+    # of every entry in cage_sites (names and paths go into a unit file and
+    # into an AppArmor profile).
+    - name: "Preflight: cage variable checks"
+      ansible.builtin.import_role:
+        name: 12-app-cage
+        tasks_from: vars
+      tags: [always]
+
     # Login alerts, break-in alerts and the buttons (role 08): the
     # detection_* values; R08-1: with detection_enabled: true the Telegram
     # token and chat id must be set; R08-9 and R08-10: break-in alerts need
@@ -468,6 +479,14 @@
         apply: { tags: [always] }
       tags: [always]
 
+    - name: "Plan: layer 12 (the cage for a web app)"
+      when: (_layer_12 | bool) and (_sel_12 | bool)
+      ansible.builtin.include_role:
+        name: 12-app-cage
+        tasks_from: plan
+        apply: { tags: [always] }
+      tags: [always]
+
     # CVE watch off: say so when a 0.2-0.5 cve-watch timer is still there.
     - name: "Preflight: a CVE watch timer from 0.2-0.5 (read-only)"
       when: not (_layer_11 | bool) and (_sel_11 | bool)
@@ -565,3 +584,13 @@
         apply: { tags: ["cve"] }
       tags: ["cve"]
       when: _layer_11 | bool
+
+    # Role 12: each web app in cage_sites as a service of auto_sec's own,
+    # with an account of its own, systemd's limits and a short list of what
+    # it may run and write. It does only what its plan listed.
+    - name: "Layer 12: the cage for a web app (off unless cage_enabled: true)"
+      ansible.builtin.include_role:
+        name: 12-app-cage
+        apply: { tags: ["cage"] }
+      tags: ["cage"]
+      when: _layer_12 | bool

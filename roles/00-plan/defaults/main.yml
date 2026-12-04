@@ -64,6 +64,7 @@ _plan_roles:
   - {id: "09", name: watcher, sel: [_l09_role_runs], managed: false}
   - {id: "10", name: report, sel: [_sel_10], cfg: _layer_10}
   - {id: "11", name: cve, sel: [_sel_11], cfg: _layer_11, off_text: "skipped (cve_watch_enabled: false)"}
+  - {id: "12", name: cage, sel: [_sel_12], cfg: _layer_12, off_text: "skipped (cage_enabled: false)"}
 
 _plan_yes_words: ["true", "yes", "1", "on"]
 _plan_bool_words: ["true", "false", "yes", "no", "1", "0", "on", "off"]

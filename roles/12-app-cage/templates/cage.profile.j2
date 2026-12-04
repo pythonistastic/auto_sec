@@ -1,0 +1,29 @@
+{{ _cage_header }}
+#
+# The short list for the web app "{{ c.name }}" (an AppArmor profile; the unit
+# {{ c.unit }} names it). The app may read, use the network, run node and
+# node's own libraries, and write in the folders named below. Everything
+# else, every other program first of all, is
+# {{ 'refused' if c.mode == 'refuse' else 'only reported (try-out): nothing is refused yet' }}.
+# Change cage_sites in your variables and run auto_sec again.
+abi <abi/3.0>,
+include <tunables/global>
+
+profile {{ c.profile }} flags=(attach_disconnected{{ '' if c.mode == 'refuse' else ',complain' }}) {
+  include <abstractions/base>
+
+  network,
+  unix,
+  signal (send, receive) peer={{ c.profile }},
+
+  / r,
+  /** r,
+  /usr/lib/** mr,
+  {{ c.dir }}/node_modules/** mr,
+  {{ c.node }} mrix,
+
+{% for w in c.writable + ['/tmp'] %}
+  owner {{ w }}/ rw,
+  owner {{ w }}/** rwkl,
+{% endfor %}
+}

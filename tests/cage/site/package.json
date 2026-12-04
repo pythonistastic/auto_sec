@@ -1,0 +1,14 @@
+{
+  "name": "cage-test-site",
+  "private": true,
+  "description": "TEST ONLY: a small website with a hole on purpose, for tests/cage/live/run.sh. Never put it on a real server.",
+  "scripts": {
+    "build": "next build",
+    "start": "next start"
+  },
+  "dependencies": {
+    "next": "^16.0.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  }
+}

@@ -1,0 +1,73 @@
+#!/bin/sh
+# Written by auto_sec (role 12). auto_sec changes this file only while this line is second.
+#
+# auto-sec-cage-prepare <account> <the app's folder> <folder>...
+#
+# Root runs this right before a caged web app starts (ExecStartPre=+ in its
+# unit). A new build removes some of the folders the app writes while it
+# runs; this makes each of them again and gives it to the app's account.
+#
+# It works only below folders that nobody but root can change, and it never
+# follows a link: otherwise the app could point root at another place. When
+# a folder on the way is not like that, it stops, and the app does not
+# start.
+set -eu
+LC_ALL=C
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL PATH
+
+die() {
+  echo "auto-sec-cage-prepare: $*" >&2
+  exit 1
+}
+
+[ "$#" -ge 2 ] || die "usage: auto-sec-cage-prepare <account> <the app's folder> [<folder>...]"
+acct=$1
+site=$2
+shift 2
+uid=$(id -u -- "$acct" 2>/dev/null) || die "there is no account $acct"
+gid=$(id -g -- "$acct")
+[ "$uid" != 0 ] || die "the account must not be root"
+
+safe() { # a real folder that nobody but root can change
+  [ ! -L "$1" ] && [ -d "$1" ] || return 1
+  st=$(stat -c '%u %g %a' -- "$1") || return 1
+  # shellcheck disable=SC2086
+  set -- $st
+  [ "$1" = 0 ] || return 1
+  o=$(($3 % 10))
+  g=$((($3 / 10) % 10))
+  [ $((o & 2)) -eq 0 ] || return 1
+  [ $((g & 2)) -eq 0 ] || [ "$2" = 0 ] || return 1
+  return 0
+}
+
+walk() { # from / down to the folder: prints the first one that is not safe
+  q=
+  rest=${1#/}
+  safe / || { echo /; return 0; }
+  while [ -n "$rest" ]; do
+    q=$q/${rest%%/*}
+    case $rest in */*) rest=${rest#*/} ;; *) rest= ;; esac
+    safe "$q" || { echo "$q"; return 0; }
+  done
+}
+
+for w in "$@"; do
+  case $w in "$site"/*) ;; *) die "$w is not inside $site" ;; esac
+  case $w in *//* | */./* | */../* | */. | */.. | */) die "$w is not a plain path" ;; esac
+  bad=$(walk "${w%/*}")
+  [ -z "$bad" ] || die "$bad can be changed by somebody else than root, or is not a real folder: $w was not touched"
+  if [ -L "$w" ]; then
+    die "$w is a link"
+  elif [ -d "$w" ]; then
+    :
+  elif [ -e "$w" ]; then
+    die "$w is not a folder"
+  else
+    mkdir -m 0700 -- "$w"
+  fi
+  chown -h -- "$uid:$gid" "$w"
+  chmod 0700 -- "$w"
+done
+exit 0

@@ -1,0 +1,332 @@
+#!/usr/bin/env bash
+# cage-live: role 12 (the cage for a web app) for real, on a GitHub runner,
+# as root@127.0.0.1 over SSH with autosec_ci: true, site.yml --tags cage.
+# The web app is tests/cage/site: a small Next.js site with a hole on
+# purpose (127.0.0.1 only, GitHub runners only), installed and built by
+# root under /srv. node is a copy of the runner's node in a folder of
+# root's, as on a server.
+#   p  the plan and --check: every change is listed, and nothing changes
+#   r  mode report: the app runs as its own account, under its list in
+#      try-out; its pages work, also the one that remakes itself and the
+#      image optimizer; the hole still runs a command, but as the account,
+#      and cannot read /etc/shadow or change the app's code; a second run
+#      changes nothing
+#   f  mode refuse: the plan names what changes and that the app is not
+#      restarted; the list refuses from the moment it is loaded (the same
+#      process); a command line, a program and a program the app brings
+#      along are refused; the app still writes its own two folders; after
+#      a restart its code is read-only for it; a second run changes nothing
+#   b  root builds the app again while it runs (a build removes one of the
+#      two folders) and restarts it: it starts, and the folder is back
+#   g  what role 12 refuses: a folder above a writable folder that others
+#      can change (R12-5), a unit file that is not auto_sec's (R12-4), the
+#      helper on a link, and an app whose port is taken (M12-2: stopped
+#      again); then that second app on a free port
+set -u -o pipefail
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+ROOT=$(cd "$HERE/../../.." && pwd)
+NAME=cage-live
+WORK=${RUNNER_TEMP:-/tmp}/cage-live
+# shellcheck source-path=SCRIPTDIR/../..
+# shellcheck source=full-live/lib.sh
+. "$ROOT/tests/full-live/lib.sh"
+command -v curl >/dev/null 2>&1 || die "missing tool: curl"
+command -v node >/dev/null 2>&1 || die "missing tool: node (actions/setup-node)"
+NODE_SRC=$(readlink -f "$(command -v node)")
+NODEDIR=$(dirname "$NODE_SRC")
+
+HOST=caged
+BASE=/srv/ci-cage
+SITE=$BASE/shop
+TWIN=$BASE/twin
+NODE=/usr/local/lib/ci-cage/node
+PORT=3311
+TWIN_PORT=3312
+ACCT=site-shop
+UNIT=auto-sec-cage-shop.service
+UNIT_FILE=/etc/systemd/system/$UNIT
+PROFILE=auto-sec-cage-shop
+PROFILE_FILE=/etc/apparmor.d/$PROFILE
+LINK=/etc/systemd/system/multi-user.target.wants/$UNIT
+HELPER=/usr/local/sbin/auto-sec-cage-prepare
+TWIN_UNIT=auto-sec-cage-twin.service
+ARMED=/etc/ci-cage-test-hole     # the hole of the test site answers only while this file is there
+BUILD_ENV=(env "PATH=$NODEDIR:/usr/sbin:/usr/bin:/sbin:/bin" HOME=/root NEXT_TELEMETRY_DISABLED=1)
+
+dplay() { play "$@" --tags cage; }
+code() { curl -s -o /dev/null -m 15 -w '%{http_code}' "$1"; }
+short() { # the hole's JSON answer on stdin -> one short word
+  python3 -I -c '
+import json, re, sys
+raw = sys.stdin.read()
+try:
+    d = json.loads(raw)
+except ValueError:
+    print("no-json" if raw else "no-answer")
+    sys.exit()
+err, out = str(d.get("err") or ""), str(d.get("out") or "").strip()
+m = re.search(r"uid=\d+\(([^)]+)\)", out)
+if m:
+    print("as " + m.group(1))
+elif err:
+    print(err)
+elif out:
+    print("ok:" + out[:20])
+else:
+    print("empty")'
+}
+hole() { # mode arg
+  curl -s -m 15 -G "http://127.0.0.1:$PORT/api/hole" --data-urlencode "mode=$1" --data-urlencode "arg=$2" | short
+}
+stamp() { curl -s -m 15 "$1" | grep -o -E '20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z' | head -n 1; }
+answers() { # port: the front page answers within 40 s
+  local _
+  for _ in $(seq 40); do
+    [ "$(code "http://127.0.0.1:$1/")" = 200 ] && return 0
+    sleep 1
+  done
+  return 1
+}
+main_pid() { sudo -n systemctl show -p MainPID --value "$1"; }
+label() { sudo -n cat "/proc/$(main_pid "$1")/attr/current" 2>/dev/null || echo none; }
+owner_of() { sudo -n stat -c '%U %a' -- "$1" 2>/dev/null || echo absent; }
+pages() { # case: the app's normal work
+  local c=$1 b="http://127.0.0.1:$PORT" t1 t2
+  expect "$c" "the front page" "$(code "$b/")" 200
+  expect "$c" "a page made on every request" "$(code "$b/api/hello")" 200
+  expect "$c" "the image optimizer (it writes its cache)" "$(code "$b/_next/image?url=%2Fpic.png&w=64&q=75")" 200
+  t1=$(stamp "$b/time")
+  sleep 3
+  stamp "$b/time" >/dev/null
+  sleep 2
+  t2=$(stamp "$b/time")
+  if [ -n "$t1" ] && [ -n "$t2" ] && [ "$t1" != "$t2" ]; then
+    pass "$c" "the page that remakes itself was remade"
+  else
+    fail "$c" "the page that remakes itself was remade (got '$t1', then '$t2')"
+  fi
+}
+complaints() { # since-epoch: lines of the app's log that look like an error
+  sudo -n journalctl -u "$UNIT" --since "@$1" -o cat --no-pager 2>/dev/null | grep -c -i -E 'error|failed|EACCES|EROFS|EPERM' || true
+}
+write_vars() { # mode [a file with more entries for cage_sites]
+  cat >"$WORK/vars.yml" <<EOF
+      autosec_server: existing
+      autosec_ci: true
+      deploy_user_account: keep
+      unattended_upgrades_enabled: keep
+      fail2ban_hardening_enabled: keep
+      firewall_state: keep
+      cve_watch_enabled: false
+      ssh_admin_user: root
+      ssh_admin_public_keys:
+        - "$ADMIN_PUB"
+      ssh_permit_root_login: keep
+      ssh_password_authentication: keep
+      office_static_ip: ""
+      paranoia_level: standard
+      cage_enabled: true
+      cage_sites:
+        - name: shop
+          dir: $SITE
+          node: $NODE
+          start: [node_modules/next/dist/bin/next, start, -H, 127.0.0.1, -p, "$PORT"]
+          writable: [.next/cache, .next/server/route-cache]
+          mode: $1
+EOF
+  if [ -n "${2:-}" ]; then cat "$2" >>"$WORK/vars.yml"; fi
+  write_inv "$HOST" "$WORK/vars.yml"
+}
+twin_entry() { # port
+  cat >"$WORK/twin.yml" <<EOF
+        - name: twin
+          dir: $TWIN
+          node: $NODE
+          start: [server.js, "$1"]
+EOF
+}
+nothing_there() { # case
+  expect "$1" "no account for the app yet" "$(getent passwd "$ACCT" >/dev/null && echo there || echo none)" none
+  expect "$1" "no file of the cage yet" "$(sudo -n ls "$UNIT_FILE" "$PROFILE_FILE" "$HELPER" "$LINK" 2>/dev/null | wc -l | tr -d ' ')" 0
+}
+build() { # log-name
+  (cd "$SITE" && sudo -n "${BUILD_ENV[@]}" "$NODE" node_modules/next/dist/bin/next build) >"$LOGS/$1.log" 2>&1
+}
+
+# --- setup ---------------------------------------------------------------------------
+echo "== setup"
+[ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)" = Y ] || die "AppArmor is not on on this runner"
+ssh_setup
+sudo_ready
+sudo -n install -d -m 0755 -o root -g root /usr/local/lib/ci-cage "$BASE" "$TWIN" || die "cannot create $BASE"
+sudo -n install -m 0755 -o root -g root "$NODE_SRC" "$NODE" || die "cannot copy node"
+sudo -n cp -r "$ROOT/tests/cage/site" "$SITE" || die "cannot copy the test site"
+sudo -n install -d -m 0755 "$SITE/public"
+python3 -I -c '
+import struct, sys, zlib
+def chunk(kind, data):
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff)
+rows = b"".join(b"\x00" + b"\x20\x80\xc0" * 64 for _ in range(64))
+sys.stdout.buffer.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 64, 64, 8, 2, 0, 0, 0))
+                        + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))' | sudo -n tee "$SITE/public/pic.png" >/dev/null
+printf '%s\n' "// TEST ONLY: a second, tiny web app for tests/cage/live/run.sh." \
+  "const http = require('node:http');" \
+  "http.createServer((req, res) => { res.end('twin\\n'); }).listen(Number(process.argv[2]), '127.0.0.1');" \
+  | sudo -n tee "$TWIN/server.js" >/dev/null
+sudo -n chown -R root:root "$BASE"
+sudo -n chmod -R go-w "$BASE"
+(cd "$SITE" && sudo -n "${BUILD_ENV[@]}" npm install --no-audit --no-fund) >"$LOGS/npm-install.log" 2>&1 || { tail -n 20 "$LOGS/npm-install.log"; die "npm install failed"; }
+build build || { tail -n 30 "$LOGS/build.log"; die "next build failed"; }
+sudo -n touch "$ARMED"
+sudo -n systemctl daemon-reload
+info setup "node $("$NODE" --version), next $(sudo -n "$NODE" -p "require('$SITE/node_modules/next/package.json').version" 2>/dev/null), systemd $(systemctl --version | awk 'NR == 1 { print $2 }')"
+info setup "what everybody may write in the app's folder: $(sudo -n find "$SITE" -xdev ! -type l -perm -0002 2>/dev/null | wc -l | tr -d ' ') (0 on a server; role 12's plan notes any)"
+
+# --- p: the plan and --check -----------------------------------------------------------
+echo "== p: the plan and --check"
+write_vars report
+rc=0
+dplay p-plan -e autosec_plan_only=true || rc=$?
+expect p "plan only: ansible-playbook rc" "$rc" 0
+for s in "user: create system user $ACCT (no login shell) for the web app shop" \
+  "write: $HELPER (root runs it before a caged app starts" \
+  "write: $PROFILE_FILE: the short list of the web app shop (try-out: it only reports, nothing is refused)" \
+  "reload: AppArmor: the list $PROFILE is loaded" \
+  "write: $UNIT_FILE: the web app shop as $ACCT" \
+  "write: $SITE/.next/cache and what is in it: given to $ACCT (chown -R)" \
+  "enable: $UNIT: the web app shop starts at boot" \
+  "start: $UNIT: the web app shop (start)"; do
+  log_has p p-plan "$s" "the plan lists '${s:0:60}...'"
+done
+nothing_there p
+rc=0
+dplay p-check --check || rc=$?
+expect p "--check: ansible-playbook rc" "$rc" 0
+nothing_there p
+
+# --- r: mode report --------------------------------------------------------------------
+echo "== r: mode report (try-out)"
+t0=$(date +%s)
+rc=0
+dplay r-run || rc=$?
+expect r "the run: ansible-playbook rc" "$rc" 0
+expect r "the unit is active" "$(sudo -n systemctl is-active "$UNIT")" active
+expect r "it starts at boot (the link)" "$(sudo -n readlink "$LINK" 2>/dev/null)" "$UNIT_FILE"
+expect r "the app runs as its own account" "$(ps -o user= -p "$(main_pid "$UNIT")" 2>/dev/null | tr -d ' ')" "$ACCT"
+expect r "the account has no login shell" "$(getent passwd "$ACCT" | cut -d: -f7)" /usr/sbin/nologin
+expect r "the list is loaded in try-out" "$(label "$UNIT")" "$PROFILE (complain)"
+expect r "the helper is root's" "$(owner_of "$HELPER")" "root 755"
+expect r "the app's cache folder is its own" "$(owner_of "$SITE/.next/cache")" "$ACCT 700"
+expect r "the folder a build removes was made" "$(owner_of "$SITE/.next/server/route-cache")" "$ACCT 700"
+if answers "$PORT"; then pass r "the app answers"; else fail r "the app answers on port $PORT"; sudo -n journalctl -u "$UNIT" -n 20 --no-pager -o cat | cut -c1-200; fi
+pages r
+expect r "try-out: the hole still runs a command, as the account" "$(hole sh id)" "as $ACCT"
+expect r "it cannot read /etc/shadow" "$(hole read /etc/shadow)" EACCES
+expect r "it cannot change the app's code (root's files)" "$(hole write "$SITE/.next/server/ci-probe.js")" EACCES
+expect r "no complaint in the app's log" "$(complaints "$t0")" 0
+rc=0
+dplay r-again || rc=$?
+expect r "a second run: ansible-playbook rc" "$rc" 0
+log_has r r-again "12 cage:      no change" "a second run plans no change"
+expect r "a second run changes nothing" "$(changed_tasks r-again | tr '\n' ';')" ""
+
+# --- f: mode refuse --------------------------------------------------------------------
+echo "== f: mode refuse"
+write_vars refuse
+pid0=$(main_pid "$UNIT")
+rc=0
+dplay f-plan -e autosec_plan_only=true || rc=$?
+expect f "plan only: ansible-playbook rc" "$rc" 0
+for s in "replace: $PROFILE_FILE: the short list of the web app shop (it refuses)" \
+  "reload: AppArmor: the list $PROFILE is loaded (it refuses; for an app that runs: from this moment)" \
+  "replace: $UNIT_FILE: the web app shop as $ACCT" \
+  "daemon-reload: systemd (the loaded unit $UNIT changes)" \
+  "the app runs: the new unit file counts from its next restart (sudo systemctl restart $UNIT); auto_sec does not restart it"; do
+  log_has f f-plan "$s" "the plan says '${s:0:60}...'"
+done
+log_lacks f f-plan "start: $UNIT" "the plan starts nothing"
+expect f "plan only changed nothing: the list is still in try-out" "$(label "$UNIT")" "$PROFILE (complain)"
+t0=$(date +%s)
+rc=0
+dplay f-run || rc=$?
+expect f "the run: ansible-playbook rc" "$rc" 0
+expect f "the app was not restarted" "$(main_pid "$UNIT")" "$pid0"
+expect f "the list refuses, for the process that ran before" "$(label "$UNIT")" "$PROFILE (enforce)"
+expect f "a command line is refused (no shell)" "$(hole sh id)" EACCES
+expect f "a program is refused" "$(hole run /usr/bin/id)" EACCES
+expect f "a program the app brings along is refused" "$(hole drop "$SITE/.next/cache/ci-drop")" EACCES
+expect f "a write outside its folders is refused" "$(hole write /dev/shm/ci-probe)" EACCES
+expect f "the app still writes its own folder" "$(hole write "$SITE/.next/cache/ci-probe")" "ok:written"
+pages f
+sudo -n systemctl restart "$UNIT"
+if answers "$PORT"; then pass f "the app answers after a restart"; else fail f "the app answers after a restart"; sudo -n journalctl -u "$UNIT" -n 20 --no-pager -o cat | cut -c1-200; fi
+expect f "after the restart the list refuses" "$(label "$UNIT")" "$PROFILE (enforce)"
+expect f "after the restart the app's code is read-only for it" "$(hole write "$SITE/.next/server/ci-probe.js")" EROFS
+expect f "a command line is refused" "$(hole sh id)" EACCES
+pages f
+expect f "no complaint in the app's log but the refused requests" "$(sudo -n journalctl -u "$UNIT" --since "@$t0" -o cat --no-pager 2>/dev/null | grep -c -i 'prerender cache' || true)" 0
+rc=0
+dplay f-again || rc=$?
+expect f "a second run: ansible-playbook rc" "$rc" 0
+log_has f f-again "12 cage:      no change" "a second run plans no change"
+expect f "a second run changes nothing" "$(changed_tasks f-again | tr '\n' ';')" ""
+
+# --- b: a new build -------------------------------------------------------------------
+echo "== b: root builds the app again"
+if build build2; then pass b "root builds the app again while it runs"; else fail b "root builds the app again while it runs"; tail -n 20 "$LOGS/build2.log"; fi
+expect b "the app answers during and after the build" "$(code "http://127.0.0.1:$PORT/")" 200
+expect b "the build removed one of the two folders" "$(owner_of "$SITE/.next/server/route-cache")" absent
+sudo -n systemctl restart "$UNIT"
+if answers "$PORT"; then pass b "the app starts with the new build"; else fail b "the app starts with the new build"; sudo -n journalctl -u "$UNIT" -n 20 --no-pager -o cat | cut -c1-200; fi
+expect b "the folder is back, the app's own" "$(owner_of "$SITE/.next/server/route-cache")" "$ACCT 700"
+pages b
+expect b "a command line is still refused" "$(hole sh id)" EACCES
+
+# --- g: what role 12 refuses -------------------------------------------------------------
+echo "== g: what role 12 refuses"
+sudo -n chmod o+w "$SITE/.next"
+rc=0
+dplay g-loose -e autosec_plan_only=true || rc=$?
+if [ "$rc" != 0 ]; then pass g "a folder above a writable folder that others can change: the plan refuses"; else fail g "a folder above a writable folder that others can change: the plan refuses (rc 0)"; fi
+log_has g g-loose "[R12-5] The web app shop: $SITE/.next can be changed by somebody else than root" "R12-5 names the folder"
+sudo -n chmod o-w "$SITE/.next"
+
+sudo -n mkdir "$SITE/.next/ci-t"
+sudo -n ln -s /etc/cron.d "$SITE/.next/ci-t/x"
+out=$(sudo -n "$HELPER" "$ACCT" "$SITE" "$SITE/.next/ci-t/x" 2>&1)
+expect g "the helper refuses a link: rc" "$?" 1
+case $out in *"is a link"*) pass g "the helper says why" ;; *) fail g "the helper says why (got '$out')" ;; esac
+expect g "the place the link names is untouched" "$(owner_of /etc/cron.d)" "root 755"
+sudo -n rm -rf "$SITE/.next/ci-t"
+
+twin_entry "$PORT"
+write_vars refuse "$WORK/twin.yml"
+echo "[Unit]" | sudo -n tee "/etc/systemd/system/$TWIN_UNIT" >/dev/null
+rc=0
+dplay g-foreign -e autosec_plan_only=true || rc=$?
+if [ "$rc" != 0 ]; then pass g "a unit file that is not auto_sec's: the plan refuses"; else fail g "a unit file that is not auto_sec's: the plan refuses (rc 0)"; fi
+log_has g g-foreign "[R12-4] The web app twin: /etc/systemd/system/$TWIN_UNIT is not auto_sec's" "R12-4 names the file"
+sudo -n rm -f "/etc/systemd/system/$TWIN_UNIT"
+
+rc=0
+dplay g-busy || rc=$?
+if [ "$rc" != 0 ]; then pass g "an app whose port is taken: the run fails"; else fail g "an app whose port is taken: the run fails (rc 0)"; fi
+log_has g g-busy "[M12-2] $TWIN_UNIT" "M12-2 names the unit"
+log_has g g-busy "EADDRINUSE" "M12-2 shows the app's own words"
+case $(sudo -n systemctl is-active "$TWIN_UNIT") in
+  inactive | failed) pass g "the app that did not stay up was stopped again" ;;
+  *) fail g "the app that did not stay up was stopped again (it is $(sudo -n systemctl is-active "$TWIN_UNIT"))" ;;
+esac
+expect g "the first app is untouched" "$(code "http://127.0.0.1:$PORT/")" 200
+
+twin_entry "$TWIN_PORT"
+write_vars refuse "$WORK/twin.yml"
+rc=0
+dplay g-twin || rc=$?
+expect g "the second app on a free port: ansible-playbook rc" "$rc" 0
+sleep 2
+expect g "the second app answers" "$(code "http://127.0.0.1:$TWIN_PORT/")" 200
+expect g "the second app has a list of its own, in try-out" "$(label "$TWIN_UNIT")" "auto-sec-cage-twin (complain)"
+expect g "the first app's list still refuses" "$(label "$UNIT")" "$PROFILE (enforce)"
+
+finish

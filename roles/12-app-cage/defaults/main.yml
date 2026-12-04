@@ -1,0 +1,160 @@
+---
+# Role 12 (the cage for a web app) defaults.
+#
+# The public settings are documented in group_vars/all.yml, which site.yml
+# reads and which beats these defaults. The same values stay here for
+# playbooks without group_vars (tests).
+
+# true: every web app in cage_sites runs as a service of auto_sec's own, with
+# an account of its own, systemd's limits and a short list of what it may
+# start and write. Off by default.
+cage_enabled: false
+
+# One entry per web app (see group_vars/all.yml for the fields).
+cage_sites: []
+
+# --- Role-internal constants. These are not settings: do not override. ---
+
+# First line of the unit file and of the list (the AppArmor profile); second
+# line of the helper script. auto_sec replaces a file of that name only
+# while it carries this line there.
+_cage_header: "# Written by auto_sec (role 12). auto_sec changes this file only while this line is first."
+_cage_header2: "# Written by auto_sec (role 12). auto_sec changes this file only while this line is second."
+
+_cage_yes_words: ["true", "yes", "1", "on"]
+_cage_bool_words: ["true", "false", "yes", "no", "1", "0", "on", "off"]
+# report: nothing is refused; what the list would refuse is only reported.
+# refuse: the list refuses, and the app's folder is read-only for it.
+_cage_modes: [report, refuse]
+
+# The shapes of a site's values. Paths go into a unit file and into an
+# AppArmor profile, so they hold no space and none of the characters that
+# mean something there (% $ * ? [ ] { } , " and so on).
+_cage_name_re: '^[a-z][a-z0-9-]{0,19}$'
+_cage_account_re: '^[a-z][a-z0-9_-]{0,30}$'
+_cage_dir_re: '^(/[A-Za-z0-9][A-Za-z0-9._-]{0,63}){2,8}$'
+_cage_node_re: '^(/[A-Za-z0-9][A-Za-z0-9._-]{0,63}){2,10}$'
+_cage_rel_re: '^[A-Za-z0-9._][A-Za-z0-9._-]{0,63}(/[A-Za-z0-9._][A-Za-z0-9._-]{0,63}){0,7}$'
+_cage_dots_re: '(^|/)\.\.?(/|$)'
+_cage_arg_re: '^[A-Za-z0-9@+=:._/-]{1,200}$'
+# A path read from the host that may be shown in a message.
+_cage_show_path_re: '^(/|(/[A-Za-z0-9._-]{1,64}){1,14})$'
+# Where a caged app cannot live: the unit hides the home folders and gives
+# the app a /tmp of its own, and the rest are the system's own places.
+_cage_dir_bad_re: '^/(root|home|run|proc|sys|dev|tmp|etc|boot|bin|sbin|lib|lib32|lib64|usr/bin|usr/sbin|usr/lib|var/tmp|var/lib/auto-sec|var/run)(/|$)'
+
+_cage_unit_dir: /etc/systemd/system
+_cage_wants_dir: /etc/systemd/system/multi-user.target.wants
+_cage_profile_dir: /etc/apparmor.d
+_cage_prepare: /usr/local/sbin/auto-sec-cage-prepare
+_cage_sim_dir: /run/auto-sec/cage-sim
+# An existing account the role accepts for a site: a system account
+# (uid below 1000) with one of these shells. It never changes an account.
+_cage_acct_re: '^[0-9]{1,10} /[A-Za-z0-9/._-]{1,64}$'
+_cage_nologin_shells: [/usr/sbin/nologin, /sbin/nologin, /bin/false, /usr/bin/false]
+
+# What plan.yml (and main.yml, right before the change) reads for one site,
+# one "<key> <value>" line each. Read-only. $1 header, $2 header of the
+# helper, $3 account, $4 the app's folder, $5 node, $6 the script node
+# starts, $7 unit, $8 unit file, $9 profile, $10 profile file, $11 the boot
+# link, $12 the helper; then the folders the app may write (full paths).
+_cage_read_sh: |
+  H=$1; H2=$2; a=$3; d=$4; n=$5; s=$6; u=$7; uf=$8; p=$9; pf=${10}; wl=${11}; hp=${12}
+  shift 12
+  kind() {
+    if [ -L "$1" ]; then echo link
+    elif [ -d "$1" ]; then echo dir
+    elif [ -f "$1" ]; then echo file
+    elif [ -e "$1" ]; then echo other
+    else echo absent
+    fi
+  }
+  ours() { # file, header, the line the header is on
+    k=$(kind "$1")
+    if [ "$k" = absent ]; then echo absent
+    elif [ "$k" != file ]; then echo other
+    elif [ "$(sed -n "${3}p;${3}q" -- "$1")" = "$2" ]; then echo "ours $(sha256sum -- "$1" | cut -d' ' -f1)"
+    else echo foreign
+    fi
+  }
+  safe() { # a real folder that nobody but root can change
+    [ ! -L "$1" ] && [ -d "$1" ] || return 1
+    st=$(stat -c '%u %g %a' -- "$1") || return 1
+    set -- $st
+    [ "$1" = 0 ] || return 1
+    o=$(($3 % 10)); g=$((($3 / 10) % 10))
+    [ $((o & 2)) -eq 0 ] || return 1
+    [ $((g & 2)) -eq 0 ] || [ "$2" = 0 ] || return 1
+    return 0
+  }
+  safe_file() { # a file that nobody but root can change
+    st=$(stat -c '%u %g %a' -- "$1") || return 1
+    set -- $st
+    [ "$1" = 0 ] || return 1
+    o=$(($3 % 10)); g=$((($3 / 10) % 10))
+    [ $((o & 2)) -eq 0 ] || return 1
+    [ $((g & 2)) -eq 0 ] || [ "$2" = 0 ] || return 1
+    return 0
+  }
+  walk() { # from / down to the folder: the first one that is not safe
+    q=; rest=${1#/}
+    safe / || { echo /; return 0; }
+    while [ -n "$rest" ]; do
+      q=$q/${rest%%/*}
+      case $rest in */*) rest=${rest#*/} ;; *) rest= ;; esac
+      safe "$q" || { echo "$q"; return 0; }
+    done
+  }
+  echo "aa $(cat /sys/module/apparmor/parameters/enabled 2>/dev/null || echo absent)"
+  if [ -x /usr/sbin/apparmor_parser ] || [ -x /sbin/apparmor_parser ]; then echo "parser present"; else echo "parser absent"; fi
+  echo "systemd $(systemctl --version 2>/dev/null | awk 'NR == 1 { print $2 }')"
+  if g=$(getent passwd -- "$a" 2>/dev/null); then
+    echo "acct $(printf '%s\n' "$g" | cut -d: -f3) $(printf '%s\n' "$g" | cut -d: -f7)"
+  else
+    echo "acct absent"
+  fi
+  echo "dir $(kind "$d")"
+  echo "node $(kind "$n")$( [ ! -L "$n" ] && [ -f "$n" ] && stat -c ' %a' -- "$n")"
+  # node and every folder above it must be root's: the app runs as whatever
+  # is at that path.
+  nb=
+  if [ ! -L "$n" ] && [ -f "$n" ]; then
+    nb=$(walk "${n%/*}")
+    if [ -z "$nb" ] && ! safe_file "$n"; then nb=$n; fi
+  fi
+  echo "nodesafe ${nb:-ok}"
+  echo "script $(kind "$s")"
+  echo "unit $(ours "$uf" "$H" 1)"
+  echo "profile $(ours "$pf" "$H" 1)"
+  echo "prepare $(ours "$hp" "$H2" 2)"
+  if [ -L "$wl" ]; then echo "link $(readlink -- "$wl")"; else echo "link $(kind "$wl")"; fi
+  systemctl show -p LoadState -p ActiveState -p NeedDaemonReload -- "$u" 2>/dev/null \
+    | awk -F= '$1 == "LoadState" { l = $2 } $1 == "ActiveState" { s = $2 } $1 == "NeedDaemonReload" { r = $2 }
+               END { print "state " (l == "" ? "?" : l) " " (s == "" ? "?" : s) " " (r == "" ? "?" : r) }'
+  m=$(awk -v p="$p" '$1 == p { gsub(/[()]/, "", $2); print $2; exit }' /sys/kernel/security/apparmor/profiles 2>/dev/null)
+  echo "loaded ${m:-absent}"
+  bad=
+  if [ "$(kind "$d")" = dir ]; then
+    bad=$(walk "$d")
+    for w in "$@"; do
+      [ -z "$bad" ] || break
+      bad=$(walk "${w%/*}")
+    done
+  fi
+  echo "chain ${bad:-ok}"
+  for w in "$@"; do
+    k=$(kind "$w")
+    if [ "$k" = dir ]; then echo "w $k $(stat -c '%u' -- "$w")"; else echo "w $k -"; fi
+  done
+  # What everybody may write in the app's folder, outside the folders the
+  # app may write anyway (counted up to 1000).
+  if [ "$(kind "$d")" = dir ]; then
+    W=$(printf '%s\n' "$@")
+    find "$d" -xdev ! -type l -perm -0002 2>/dev/null | head -n 5000 \
+      | awk -v W="$W" 'BEGIN { n = split(W, w, "\n") }
+                       { for (i = 1; i <= n; i++) if (w[i] != "" && ($0 == w[i] || index($0, w[i] "/") == 1)) next
+                         if (c < 1000) c++ }
+                       END { print "loose " (c + 0) }'
+  else
+    echo "loose 0"
+  fi

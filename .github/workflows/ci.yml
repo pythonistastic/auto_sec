@@ -103,19 +103,19 @@ jobs:
           fi
           exit "$bad"
 
-      # The public role 00, 01, 03, 08 and 11 variables are documented in
+      # The public role 00, 01, 03, 08, 11 and 12 variables are documented in
       # group_vars/all.yml, which site.yml reads and which wins. The role
       # defaults keep the same values for the tests that run the roles
       # without group_vars. They must never drift apart (0.4's
       # `timezone: "UTC"` in group_vars silently beat the role's keep).
-      - name: "group_vars/all.yml and the role 00/01/03/08/11 defaults hold the same values"
+      - name: "group_vars/all.yml and the role 00/01/03/08/11/12 defaults hold the same values"
         shell: python
         run: |
           import sys
           import yaml
           g = yaml.safe_load(open("group_vars/all.yml"))
           bad = 0
-          for role in ("00-plan", "01-base", "03-firewall", "08-detection", "11-cve-watch"):
+          for role in ("00-plan", "01-base", "03-firewall", "08-detection", "11-cve-watch", "12-app-cage"):
               path = "roles/%s/defaults/main.yml" % role
               d = yaml.safe_load(open(path))
               for k, v in d.items():
@@ -249,7 +249,7 @@ jobs:
             roles/02-ssh-hardening/files/auto-sec-ssh-guard \
             roles/01-base/files/autosec-apt-sim roles/01-base/files/autosec-sudo-scan \
             roles/01-base/files/autosec-rootpw-scan
-          shellcheck -s sh roles/08-detection/files/auto-sec-login-hook
+          shellcheck -s sh roles/08-detection/files/auto-sec-login-hook roles/12-app-cage/files/auto-sec-cage-prepare
           bash -n roles/02-ssh-hardening/files/auto-sec-ssh-guard
           sh -n roles/01-base/files/autosec-apt-sim
           sh -n roles/01-base/files/autosec-sudo-scan
@@ -1024,4 +1024,50 @@ jobs:
         with:
           name: buttons-live-${{ matrix.os }}
           path: ${{ runner.temp }}/buttons-live/logs
+          if-no-files-found: ignore
+
+  # --- 0.10.0 ------------------------------------------------------------------
+
+  # Role 12 (the cage for a web app) for real on the runner itself
+  # (root@127.0.0.1, site.yml --tags cage). The web app is tests/cage/site: a
+  # small Next.js site with a hole on purpose (127.0.0.1 only, and only
+  # while the test's own file is there), installed and built by root under
+  # /srv; node is a copy of the runner's node in a folder of root's. The
+  # plan and --check change nothing; mode report: the app runs as its own
+  # account under its list in try-out, and its pages work; mode refuse: the
+  # list refuses from the moment it is loaded, without a restart (a command
+  # line, a program, a program the app brings along), and after a restart
+  # the app's code is read-only for it; root builds the app again and
+  # restarts it; what the role refuses (R12-4, R12-5, the helper on a link,
+  # M12-2 for an app whose port is taken). It cannot show a real server's
+  # app, pm2, or the messages (those come with the watcher's part).
+  cage-live:
+    name: cage-live (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install ansible-core and the pinned collections
+        run: |
+          pip install ansible-core
+          ansible --version
+          for i in 1 2 3; do ansible-galaxy collection install -r requirements.yml && break; [ "$i" = 3 ] && exit 1; sleep 15; done
+      - name: Live tests of the cage against this runner
+        run: bash tests/cage/live/run.sh
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cage-live-${{ matrix.os }}
+          path: ${{ runner.temp }}/cage-live/logs
           if-no-files-found: ignore

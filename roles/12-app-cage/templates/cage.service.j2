@@ -1,0 +1,70 @@
+{{ _cage_header }}
+#
+# The web app "{{ c.name }}" in its cage: an account of its own
+# ({{ c.account }}), systemd's limits, and the short list {{ c.profile }}
+# ({{ 'it refuses' if c.mode == 'refuse' else 'it only reports: nothing is refused yet' }}).
+# Change cage_sites in your variables and run auto_sec again.
+[Unit]
+Description=auto_sec cage: the web app {{ c.name }}
+After=network.target apparmor.service
+
+[Service]
+Type=simple
+User={{ c.account }}
+Group={{ c.account }}
+WorkingDirectory={{ c.dir }}
+Environment=NODE_ENV=production
+{% if c.writable | length > 0 %}
+# As root, outside the cage: makes the folders the app writes (a build
+# removes some of them) and gives them to the app's account.
+ExecStartPre=+{{ _cage_prepare }} {{ c.account }} {{ c.dir }} {{ c.writable | join(' ') }}
+{% endif %}
+# node starts the app's own program: no npm and no shell in between.
+ExecStart={{ c.node }} {{ c.script }}{{ (' ' ~ (c.args | join(' '))) if c.args | length > 0 else '' }}
+Restart=on-failure
+RestartSec=3
+# node ends with 143 when systemd stops it: that is not a failure.
+SuccessExitStatus=143
+
+# The short list (AppArmor). The app does not start without it.
+AppArmorProfile={{ c.profile }}
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
+InaccessiblePaths=-/etc/auto-sec
+{% if c.mode == 'refuse' %}
+# The whole file system is read-only for the app, but for the folders
+# below. A "-" in front: a folder that is missing does not stop the start.
+ProtectSystem=strict
+{% for w in c.writable %}
+ReadWritePaths=-{{ w }}
+{% endfor %}
+{% else %}
+# Try-out: the app's own folder is not read-only yet, so the list can report
+# every place the app writes.
+ProtectSystem=full
+{% endif %}
+
+[Install]
+WantedBy=multi-user.target

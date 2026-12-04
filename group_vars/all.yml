@@ -532,6 +532,39 @@ cve_watch_scan_on_deploy: true   # one scan right after setup
 cve_watch_max_alert_items: 10    # per alert; full list always on disk
 cve_watch_hour: 6                # daily, local time, +random <1h
 
+# --- The cage for a web app (role 12) ------------------------------------
+# Off by default. When on, each web app in cage_sites runs as a service of
+# auto_sec's own (auto-sec-cage-<name>.service): with an account of its own
+# instead of root, with systemd's limits, and with a short list (an
+# AppArmor profile) of what it may run and write: node, and the folders you
+# name. A hole in the app can then no longer start a shell or another
+# program, or write outside those folders. What it does not stop: code that
+# runs inside the app can still use what the app itself uses (its secrets,
+# its database).
+#
+# Role 12 never builds the app, never changes its code, and never stops or
+# restarts an app that runs. You stop the old start of the app (pm2, your
+# own unit) yourself; two copies cannot share one port. The app's code, node
+# and the folders above them must belong to root.
+cage_enabled: false
+# One entry per web app:
+#   name      a short name: small letters, digits and -
+#   dir       the app's folder, as it is built (full path)
+#   node      the node program (the real file: readlink -f "$(command -v node)")
+#   start     what node starts, as a list: a path inside dir, then its
+#             arguments. No npm and no shell: for Next.js this is
+#             [node_modules/next/dist/bin/next, start, -H, 127.0.0.1, -p, "3000"]
+#   writable  the folders inside dir that the app writes while it runs
+#             (for Next.js: .next/cache and .next/server/route-cache)
+#   mode      report: nothing is refused; what the list would refuse is only
+#             reported (the try-out). refuse: the list refuses, and the
+#             app's folder is read-only for it. Default: report
+#   account   the account the app runs as. Default: site-<name> (role 12
+#             creates it: a system account without login)
+#   active    false: the files are written, the app is not started.
+#             Default: true
+cage_sites: []
+
 # Let's Encrypt registration email for certbot
 letsencrypt_email: "CHANGE_ME@example.com"
 

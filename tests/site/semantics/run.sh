@@ -222,6 +222,7 @@ for PB in "${ANSIBLES[@]}"; do
   09 watcher:   not managed (no change)
   10 report:    writes reports/security-report-canary.md on this computer; nothing on the server
   11 cve:       skipped (cve_watch_enabled: false)
+  12 cage:      skipped (cage_enabled: false)
   packages:     nothing to install
   server: 0 files, 0 packages, 0 services (re)started, 0 firewall rules
 EOF

@@ -1,0 +1,339 @@
+---
+# roles/12-app-cage/tasks/plan.yml - role 12's read-only plan (opt-in).
+#
+# site.yml includes this in pre_tasks (tags always) when cage_enabled is
+# true (_layer_12). Read-only; also runs in --check. It writes only scratch
+# copies of the lists under /run/auto-sec/cage-sim (tmpfs, root only,
+# removed), so that apparmor_parser can read them without loading them.
+#
+#   R12-1  AppArmor is on, apparmor_parser is there, systemd is 249 or newer
+#   R12-2  the app's folder, node and the program node starts are there as
+#          named: real paths, no links; node and the folders above it are
+#          root's
+#   R12-3  an existing account for the app is a system account without
+#          login (role 12 never changes an existing account)
+#   R12-4  the unit file, the list, the boot link and the helper are absent
+#          or auto_sec's
+#   R12-5  nobody but root can change the app's folder, the folders above
+#          it and the folders above each writable folder; a writable folder
+#          is a real folder or not there yet
+#   R12-6  apparmor_parser accepts the list
+#   R12-7  a daemon-reload must not load unit edits of yours
+#
+# Role 12 never builds the app, never changes its code, and never stops or
+# restarts an app that runs: a changed unit file counts from the app's next
+# restart, a changed list from the moment it is loaded.
+#
+# Sets _plan_12 (list of {role, part, do, what, note}; [] = no change),
+# _plan_12_notes and _cage_plan (what main does).
+
+- name: "Cage plan: variable checks"
+  ansible.builtin.include_tasks:
+    file: vars.yml
+
+- name: "Cage plan: start from a safe value"
+  ansible.builtin.set_fact:
+    _plan_12: []
+    _plan_12_notes: []
+    _cage_plan: {}
+    _cage_want: []
+
+# One entry per web app, with the two files as text: main writes exactly
+# the text the plan compared.
+- name: "Cage plan: the unit file and the list of each web app"
+  ansible.builtin.set_fact:
+    _cage_want: >-
+      {%- set c = {'name': _cs.name | string,
+                   'account': (_cs.account | default('site-' ~ _cs.name)) | string,
+                   'dir': _cs.dir | string,
+                   'node': _cs.node | string,
+                   'script': (_cs.dir | string) ~ '/' ~ (_cs.start[0] | string),
+                   'args': _cs.start[1:] | map('string') | list,
+                   'writable': (_cs.writable | default([])) | map('string') | map('regex_replace', '^', (_cs.dir | string) ~ '/') | list,
+                   'mode': _cs.mode | default('report') | string,
+                   'active': (_cs.active | default(true) | string | lower) in _cage_yes_words,
+                   'unit': 'auto-sec-cage-' ~ _cs.name ~ '.service',
+                   'unit_file': _cage_unit_dir ~ '/auto-sec-cage-' ~ _cs.name ~ '.service',
+                   'profile': 'auto-sec-cage-' ~ _cs.name,
+                   'profile_file': _cage_profile_dir ~ '/auto-sec-cage-' ~ _cs.name,
+                   'link': _cage_wants_dir ~ '/auto-sec-cage-' ~ _cs.name ~ '.service'} -%}
+      {%- set texts = {'unit_text': (lookup('ansible.builtin.template', 'cage.service.j2', template_vars={'c': c}) | trim) ~ '\n',
+                       'profile_text': (lookup('ansible.builtin.template', 'cage.profile.j2', template_vars={'c': c}) | trim) ~ '\n'} -%}
+      {{ _cage_want + [c | combine(texts)] }}
+  loop: "{{ cage_sites }}"
+  loop_control:
+    loop_var: _cs
+    label: "{{ _cs.name }}"
+
+- name: "Cage plan: what is there now"
+  ansible.builtin.include_tasks:
+    file: read.yml
+
+- name: "Cage plan R12-1 to R12-5: the host, the app and auto_sec's files"
+  ansible.builtin.assert:
+    quiet: true
+    that: _cage_refusals | length == 0
+    fail_msg: >-
+      The cage cannot be set up on {{ inventory_hostname }}: {{ _cage_refusals | join(' ') }}
+      Set cage_enabled: false to skip layer 12. Nothing has been changed.
+  vars:
+    _cage_refusals: >-
+      {%- set out = [] -%}
+      {%- for c in _cage_want -%}
+      {%- set now = _cage_now[c.name] | default({}) -%}
+      {%- set who = 'The web app ' ~ c.name ~ ': ' -%}
+      {%- set first_site = loop.first -%}
+      {%- if first_site -%}
+      {%- if (now.aa | default('absent')) != 'Y' or (now.parser | default('absent')) != 'present' -%}
+      {%- set _ = out.append('[R12-1] AppArmor is not on, or apparmor_parser is missing (the short list is an AppArmor profile; Ubuntu has both from the start).') -%}
+      {%- endif -%}
+      {%- if (now.systemd | default('')) is not match('^[0-9]{3}$') or (now.systemd | int) < 249 -%}
+      {%- set _ = out.append('[R12-1] The cage needs systemd 249 or newer (Ubuntu 22.04 and later).') -%}
+      {%- endif -%}
+      {%- endif -%}
+      {%- if (now.dir | default('absent')) != 'dir' -%}
+      {%- set _ = out.append('[R12-2] ' ~ who ~ c.dir ~ (' is a link: name the real folder.' if now.dir | default('') == 'link' else ' is not a folder on the server.')) -%}
+      {%- endif -%}
+      {%- if (now.node | default('absent')) == 'link' -%}
+      {%- set _ = out.append('[R12-2] ' ~ who ~ c.node ~ ' is a link: name the real file (readlink -f ' ~ c.node ~ ' on the server shows it).') -%}
+      {%- elif (now.node | default('')) is not match('^file [0-7]{3,4}$') -%}
+      {%- set _ = out.append('[R12-2] ' ~ who ~ c.node ~ ' is not a file on the server.') -%}
+      {%- elif (now.node[-1:]) not in ['5', '7'] -%}
+      {%- set _ = out.append('[R12-2] ' ~ who ~ c.node ~ ' cannot be read and run by every account, so the app\'s account cannot start it.') -%}
+      {%- elif (now.nodesafe | default('?')) != 'ok' -%}
+      {%- set _ = out.append('[R12-2] ' ~ who ~ ((now.nodesafe ~ ' can be changed by somebody else than root.') if now.nodesafe | default('') is match(_cage_show_path_re)
+                                                    else 'node, or a folder above it, can be changed by somebody else than root.')
+                             ~ ' The app runs as whatever is at that path: node must be root\'s (as in /usr/bin or /usr/local/bin).') -%}
+      {%- endif -%}
+      {%- if (now.dir | default('absent')) == 'dir' and (now.script | default('absent')) != 'file' -%}
+      {%- set _ = out.append('[R12-2] ' ~ who ~ c.script ~ ' is not a file (is the app installed and built? is the first value of start right?).') -%}
+      {%- endif -%}
+      {%- set acct = now.acct | default('absent') -%}
+      {%- if acct != 'absent' and not (acct is match(_cage_acct_re) and (acct.split(' ')[0] | int) < 1000 and (acct.split(' ')[0] | int) > 0
+                                       and acct.split(' ')[1] in _cage_nologin_shells) -%}
+      {%- set _ = out.append('[R12-3] ' ~ who ~ 'the account ' ~ c.account ~ ' exists and is not a system account without login. Role 12 never changes an account: name another one with the field account.') -%}
+      {%- endif -%}
+      {%- for f in [['unit', c.unit_file, true], ['profile', c.profile_file, true], ['prepare', _cage_prepare, first_site]] -%}
+      {%- set v = now[f[0]] | default('absent') -%}
+      {%- if f[2] and v != 'absent' and v is not match('^ours [0-9a-f]{64}$') -%}
+      {%- set _ = out.append('[R12-4] ' ~ (who if f[0] != 'prepare' else '') ~ f[1] ~ ' is not auto_sec\'s (no auto_sec header, or not a plain file): auto_sec never replaces it.') -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- if (now.link | default('absent')) not in ['absent', c.unit_file] -%}
+      {%- set _ = out.append('[R12-4] ' ~ who ~ c.link ~ ' is not a link to ' ~ c.unit_file ~ ': auto_sec never replaces it.') -%}
+      {%- endif -%}
+      {%- if (now.dir | default('absent')) == 'dir' -%}
+      {%- set chain = now.chain | default('?') -%}
+      {%- if chain != 'ok' -%}
+      {%- set _ = out.append('[R12-5] ' ~ who ~ ((chain ~ ' can be changed by somebody else than root (or it is a link).') if chain is match(_cage_show_path_re)
+                                                    else 'a folder on the way to the app can be changed by somebody else than root.')
+                             ~ ' The app\'s code must belong to root (chown root: and no write right for others), or the app could change what root later runs or reads.') -%}
+      {%- endif -%}
+      {%- for w in c.writable -%}
+      {%- set k = (now.w[loop.index0] | default('? -')).split(' ')[0] -%}
+      {%- if k not in ['dir', 'absent'] -%}
+      {%- set _ = out.append('[R12-5] ' ~ who ~ w ~ ' is not a real folder (a link or a file).') -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ out }}
+
+- name: "Cage plan: decide"
+  ansible.builtin.set_fact:
+    _cage_plan:
+      now: "{{ _cage_now }}"
+      prepare: "{{ _cage_prep }}"
+      sites: "{{ _cage_sites_plan }}"
+      reload: "{{ _cage_sites_plan | selectattr('reload') | list | length > 0 }}"
+  vars:
+    _cage_prep_sha: "{{ lookup('ansible.builtin.file', 'auto-sec-cage-prepare', rstrip=false) | hash('sha256') }}"
+    _cage_prep_now: "{{ (_cage_now[_cage_want[0].name].prepare | default('absent')) if _cage_want | length > 0 else 'absent' }}"
+    _cage_prep: "{{ '' if _cage_prep_now == ('ours ' ~ _cage_prep_sha) else ('write' if _cage_prep_now == 'absent' else 'replace') }}"
+    _cage_sites_plan: >-
+      {%- set out = [] -%}
+      {%- for c in _cage_want -%}
+      {%- set now = _cage_now[c.name] -%}
+      {%- set acct_uid = (now.acct.split(' ')[0]) if now.acct != 'absent' else '' -%}
+      {%- set st = (now.state | default('? ? ?')).split(' ') -%}
+      {%- set unit_same = now.unit == ('ours ' ~ (c.unit_text | hash('sha256'))) -%}
+      {%- set profile_same = now.profile == ('ours ' ~ (c.profile_text | hash('sha256'))) -%}
+      {%- set want_loaded = 'enforce' if c.mode == 'refuse' else 'complain' -%}
+      {%- set give = [] -%}
+      {%- for w in c.writable -%}
+      {%- set f = (now.w[loop.index0] | default('absent -')).split(' ') -%}
+      {%- if f[0] == 'dir' and (acct_uid == '' or f[1] != acct_uid) -%}{%- set _ = give.append(w) -%}{%- endif -%}
+      {%- endfor -%}
+      {%- set active = c.active | bool -%}
+      {%- set _ = out.append({
+            'name': c.name, 'account': c.account, 'unit': c.unit, 'unit_file': c.unit_file, 'profile': c.profile,
+            'profile_file': c.profile_file, 'link': c.link, 'mode': c.mode, 'active': active,
+            'unit_text': c.unit_text, 'profile_text': c.profile_text,
+            'mk_user': now.acct == 'absent',
+            'profile_write': '' if profile_same else ('write' if now.profile == 'absent' else 'replace'),
+            'profile_load': (not profile_same) or (now.loaded | default('absent')) != want_loaded,
+            'unit_write': '' if unit_same else ('write' if now.unit == 'absent' else 'replace'),
+            'reload': (not unit_same) and st[0] == 'loaded',
+            'running': st[1] in ['active', 'activating', 'reloading'],
+            'give': give,
+            'enable': active and now.link != c.unit_file,
+            'start': active and st[1] not in ['active', 'activating', 'reloading'],
+            'loose': now.loose | default('0')}) -%}
+      {%- endfor -%}
+      {{ out }}
+
+# apparmor_parser reads each new list from a scratch copy: -Q does not load
+# it into the kernel, -K leaves the cache alone.
+- name: "Cage plan: let apparmor_parser read the new lists (scratch copies, not loaded)"
+  when: _cage_plan.sites | selectattr('profile_write') | list | length > 0
+  block:
+    - name: "Cage plan: scratch folder"
+      ansible.builtin.file:
+        path: "{{ _cage_sim_dir }}"
+        state: directory
+        mode: "0700"
+      changed_when: false
+      check_mode: false
+      diff: false
+
+    - name: "Cage plan: scratch copies of the new lists"
+      ansible.builtin.copy:
+        content: "{{ item.profile_text }}"
+        dest: "{{ _cage_sim_dir }}/{{ item.profile }}"
+        mode: "0600"
+      loop: "{{ _cage_plan.sites | selectattr('profile_write') | list }}"
+      loop_control:
+        label: "{{ item.name }}"
+      changed_when: false
+      check_mode: false
+      diff: false
+
+    - name: "Cage plan: apparmor_parser reads them"
+      ansible.builtin.command:
+        argv: [apparmor_parser, -Q, -K, "{{ _cage_sim_dir }}/{{ item.profile }}"]
+      loop: "{{ _cage_plan.sites | selectattr('profile_write') | list }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: _cage_parse
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+  always:
+    - name: "Cage plan: remove the scratch folder"
+      ansible.builtin.file:
+        path: "{{ _cage_sim_dir }}"
+        state: absent
+      changed_when: false
+      check_mode: false
+      diff: false
+
+- name: "Cage plan R12-6: apparmor_parser accepts every new list"
+  when: _cage_parse.results is defined
+  ansible.builtin.assert:
+    quiet: true
+    that: _cage_parse_bad | length == 0
+    fail_msg: >-
+      [R12-6] apparmor_parser on {{ inventory_hostname }} does not accept the list of
+      {{ _cage_parse_bad | map(attribute='item') | map(attribute='name') | join(', ') }}:
+      {{ _cage_parse_bad | map(attribute='stderr', default='') | first | default('') | string
+         | regex_replace('[^A-Za-z0-9 ._:/()=-]', '?') | truncate(300, true, '...') }}
+      Nothing has been changed.
+  vars:
+    _cage_parse_bad: "{{ _cage_parse.results | rejectattr('rc', 'equalto', 0) | list }}"
+
+# A daemon-reload loads every unit file edit on the host, not only auto_sec's.
+# Every loaded unit is asked, also the inactive ones (`systemctl show '*'`
+# leaves those out): the same query as the package guard's P4.
+- name: "Cage plan: unit edits systemd has not loaded yet"
+  when: _cage_plan.reload | bool
+  ansible.builtin.command:
+    argv:
+      - sh
+      - -c
+      - |
+        systemctl list-units --all --no-legend --plain --full 2>/dev/null \
+          | awk '$2 == "loaded" { print $1 }' \
+          | xargs -r -d '\n' systemctl show -p Id,NeedDaemonReload -- 2>/dev/null \
+          | awk 'function flush() { if (nd == "yes" && id != "") print "U " id; id = ""; nd = "" }
+                 /^Id=/ { id = substr($0, 4) }
+                 /^NeedDaemonReload=/ { nd = substr($0, 18) }
+                 /^$/ { flush() }
+                 END { flush() }'
+        exit 0
+  register: _cage_pf_ndr
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: "Cage plan R12-7: a daemon-reload must not load edits of yours"
+  when: _cage_plan.reload | bool
+  ansible.builtin.assert:
+    quiet: true
+    that: _cage_pending | length == 0
+    fail_msg: >-
+      [R12-7] {{ inventory_hostname }} has unit edits systemd has not loaded yet: {{ _cage_pending | join(', ') }}.
+      A changed unit of a caged app needs a daemon-reload, which would load them too. Check
+      them, run sudo systemctl daemon-reload yourself, then run again; or set cage_enabled: false
+      to skip layer 12. Nothing has been changed.
+  vars:
+    _cage_pending: >-
+      {{ _cage_pf_ndr.stdout_lines | default([]) | select('match', '^U ') | map('regex_replace', '^U ', '')
+         | select('match', '^[A-Za-z0-9@._:\\\\-]{1,128}$') | reject('match', '^auto-sec-') | unique | list }}
+
+- name: "Cage plan: plan lines"
+  ansible.builtin.set_fact:
+    _plan_12: >-
+      {%- set out = [] -%}
+      {%- if _cage_plan.prepare | length > 0 -%}
+      {%- set _ = out.append({'role': '12', 'part': 'cage', 'do': _cage_plan.prepare,
+                              'what': _cage_prepare ~ ' (root runs it before a caged app starts: it makes the folders the app writes)', 'note': ''}) -%}
+      {%- endif -%}
+      {%- for s in _cage_plan.sites -%}
+      {%- set words = 'it refuses' if s.mode == 'refuse' else 'try-out: it only reports, nothing is refused' -%}
+      {%- if s.mk_user | bool -%}
+      {%- set _ = out.append({'role': '12', 'part': 'cage', 'do': 'user',
+                              'what': 'create system user ' ~ s.account ~ ' (no login shell) for the web app ' ~ s.name, 'note': ''}) -%}
+      {%- endif -%}
+      {%- if s.profile_write | length > 0 -%}
+      {%- set _ = out.append({'role': '12', 'part': 'cage', 'do': s.profile_write,
+                              'what': s.profile_file ~ ': the short list of the web app ' ~ s.name ~ ' (' ~ words ~ ')', 'note': ''}) -%}
+      {%- endif -%}
+      {%- if s.profile_load | bool -%}
+      {%- set _ = out.append({'role': '12', 'part': 'cage', 'do': 'reload',
+                              'what': 'AppArmor: the list ' ~ s.profile ~ ' is loaded (' ~ words ~ '; for an app that runs: from this moment)', 'note': ''}) -%}
+      {%- endif -%}
+      {%- if s.unit_write | length > 0 -%}
+      {%- set _ = out.append({'role': '12', 'part': 'cage', 'do': s.unit_write,
+                              'what': s.unit_file ~ ': the web app ' ~ s.name ~ ' as ' ~ s.account ~ ' with systemd\'s limits ('
+                                      ~ ('its folder is read-only for it' if s.mode == 'refuse' else 'try-out: its folder is not read-only yet') ~ ')',
+                              'note': ('the app runs: the new unit file counts from its next restart (sudo systemctl restart ' ~ s.unit ~ '); auto_sec does not restart it'
+                                       if (s.running | bool) else '')}) -%}
+      {%- endif -%}
+      {%- if s.reload | bool -%}
+      {%- set _ = out.append({'role': '12', 'part': 'cage', 'do': 'daemon-reload', 'what': 'systemd (the loaded unit ' ~ s.unit ~ ' changes)', 'note': ''}) -%}
+      {%- endif -%}
+      {%- for w in s.give -%}
+      {%- set _ = out.append({'role': '12', 'part': 'cage', 'do': 'write',
+                              'what': w ~ ' and what is in it: given to ' ~ s.account ~ ' (chown -R)', 'note': ''}) -%}
+      {%- endfor -%}
+      {%- if s.enable | bool -%}
+      {%- set _ = out.append({'role': '12', 'part': 'cage', 'do': 'enable', 'what': s.unit ~ ': the web app ' ~ s.name ~ ' starts at boot', 'note': ''}) -%}
+      {%- endif -%}
+      {%- if s.start | bool -%}
+      {%- set _ = out.append({'role': '12', 'part': 'cage', 'do': 'start', 'what': s.unit ~ ': the web app ' ~ s.name ~ ' (start)',
+                              'note': 'whatever starts this app today must be stopped first: two copies cannot share one port'}) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ out }}
+    _plan_12_notes: >-
+      {%- set out = [] -%}
+      {%- for s in _cage_plan.sites -%}
+      {%- if not (s.active | bool) -%}
+      {%- set _ = out.append(s.name ~ ': active is false: the files are written, the app is not started (sudo systemctl start ' ~ s.unit ~ ' starts it)') -%}
+      {%- endif -%}
+      {%- if (s.loose | string) is match('^[0-9]{1,4}$') and (s.loose | int) > 0 -%}
+      {%- set _ = out.append(s.name ~ ': ' ~ ('1000 or more' if (s.loose | int) >= 1000 else s.loose) ~ ' file(s) or folder(s) of the app can be written by everybody, so also by the app itself while the cage only reports (find <the app\'s folder> -xdev -perm -0002 ! -type l lists them)') -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ out }}
