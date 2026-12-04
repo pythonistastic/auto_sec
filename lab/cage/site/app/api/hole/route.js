@@ -1,7 +1,8 @@
 // LAB ONLY: a hole on purpose, for measuring a cage on a throwaway test machine.
-// Never put this on a real server. lab/cage/run.sh starts it on 127.0.0.1 only.
+// Never put this on a real server. lab/cage/run.sh and run2.sh start it on 127.0.0.1 only.
 import { exec, execFile } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 
 export const dynamic = 'force-dynamic';
 
@@ -25,6 +26,18 @@ export async function GET(request) {
       } else if (mode === 'write') {
         fs.writeFileSync(arg, 'lab\n');
         done({ err: '', out: 'written' });
+      } else if (mode === 'connect') {
+        // arg = address:port. A connection is opened and closed again: nothing is sent.
+        const at = arg.lastIndexOf(':');
+        const s = net.connect({ host: arg.slice(0, at), port: Number(arg.slice(at + 1)), timeout: 4000 });
+        s.on('connect', () => { s.destroy(); done({ err: '', out: 'connected' }); });
+        s.on('timeout', () => { s.destroy(); done({ err: 'timeout', out: '' }); });
+        s.on('error', (e) => done({ err: String(e.code || e.message), out: '' }));
+      } else if (mode === 'listen') {
+        // arg = a port. It is opened on 127.0.0.1 and closed again at once.
+        const srv = net.createServer();
+        srv.on('error', (e) => done({ err: String(e.code || e.message), out: '' }));
+        srv.listen(Number(arg), '127.0.0.1', () => srv.close(() => done({ err: '', out: 'listening' })));
       } else {
         done({ err: 'mode?', out: '' });
       }
