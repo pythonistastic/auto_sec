@@ -6,12 +6,15 @@
 # copies of the lists under /run/auto-sec/cage-sim (tmpfs, root only,
 # removed), so that apparmor_parser can read them without loading them.
 #
-#   R12-1  AppArmor is on, apparmor_parser is there, systemd is 249 or newer
+#   R12-1  AppArmor is on, apparmor_parser is there, systemd is 249 or newer,
+#          and nobody can make a second name for a file of somebody else
+#          (fs.protected_hardlinks)
 #   R12-2  the app's folder, node and the program node starts are there as
 #          named: real paths, no links; node and the folders above it are
 #          root's
 #   R12-3  an existing account for the app is a system account without
-#          login (role 12 never changes an existing account)
+#          login and with a group of its own name (role 12 never changes an
+#          existing account or group)
 #   R12-4  the unit file, the list, the boot link and the helper are absent
 #          or auto_sec's
 #   R12-5  nobody but root can change the app's folder, the folders above
@@ -19,10 +22,13 @@
 #          is a real folder or not there yet
 #   R12-6  apparmor_parser accepts the list
 #   R12-7  a daemon-reload must not load unit edits of yours
+#   R12-8  a file with the app's secrets is a plain file of root's with one
+#          name (the folders above it fall under R12-5)
 #
 # Role 12 never builds the app, never changes its code, and never stops or
 # restarts an app that runs: a changed unit file counts from the app's next
-# restart, a changed list from the moment it is loaded.
+# restart, a changed list from the moment it is loaded. Of the app's own
+# files it changes only who may read the files named in secrets.
 #
 # Sets _plan_12 (list of {role, part, do, what, note}; [] = no change),
 # _plan_12_notes and _cage_plan (what main does).
@@ -50,6 +56,7 @@
                    'script': (_cs.dir | string) ~ '/' ~ (_cs.start[0] | string),
                    'args': _cs.start[1:] | map('string') | list,
                    'writable': (_cs.writable | default([])) | map('string') | map('regex_replace', '^', (_cs.dir | string) ~ '/') | list,
+                   'secrets': (_cs.secrets | default([])) | map('string') | map('regex_replace', '^', (_cs.dir | string) ~ '/') | list,
                    'mode': _cs.mode | default('report') | string,
                    'active': (_cs.active | default(true) | string | lower) in _cage_yes_words,
                    'unit': 'auto-sec-cage-' ~ _cs.name ~ '.service',
@@ -90,6 +97,9 @@
       {%- if (now.systemd | default('')) is not match('^[0-9]{3}$') or (now.systemd | int) < 249 -%}
       {%- set _ = out.append('[R12-1] The cage needs systemd 249 or newer (Ubuntu 22.04 and later).') -%}
       {%- endif -%}
+      {%- if (now.hl | default('?')) != '1' -%}
+      {%- set _ = out.append('[R12-1] The kernel setting fs.protected_hardlinks is not 1 (it is 1 on Ubuntu). Without it an app could give a file of somebody else a second name in its own folder, and root would hand that file to the app. sudo sysctl -w fs.protected_hardlinks=1 sets it.') -%}
+      {%- endif -%}
       {%- endif -%}
       {%- if (now.dir | default('absent')) != 'dir' -%}
       {%- set _ = out.append('[R12-2] ' ~ who ~ c.dir ~ (' is a link: name the real folder.' if now.dir | default('') == 'link' else ' is not a folder on the server.')) -%}
@@ -112,6 +122,10 @@
       {%- if acct != 'absent' and not (acct is match(_cage_acct_re) and (acct.split(' ')[0] | int) < 1000 and (acct.split(' ')[0] | int) > 0
                                        and acct.split(' ')[1] in _cage_nologin_shells) -%}
       {%- set _ = out.append('[R12-3] ' ~ who ~ 'the account ' ~ c.account ~ ' exists and is not a system account without login. Role 12 never changes an account: name another one with the field account.') -%}
+      {%- elif acct != 'absent' and (now.grp | default('?')) != c.account -%}
+      {%- set _ = out.append('[R12-3] ' ~ who ~ 'the account ' ~ c.account ~ ' exists, but its group is not a group of its own name. Role 12 never changes an account: name another one with the field account.') -%}
+      {%- elif acct == 'absent' and (now.grp | default('?')) != '-' -%}
+      {%- set _ = out.append('[R12-3] ' ~ who ~ 'there is no account ' ~ c.account ~ ', but a group of that name. Role 12 never changes a group: name another account with the field account.') -%}
       {%- endif -%}
       {%- for f in [['unit', c.unit_file, true], ['profile', c.profile_file, true], ['prepare', _cage_prepare, first_site]] -%}
       {%- set v = now[f[0]] | default('absent') -%}
@@ -125,7 +139,7 @@
       {%- if (now.dir | default('absent')) == 'dir' -%}
       {%- set chain = now.chain | default('?') -%}
       {%- if chain != 'ok' -%}
-      {%- set _ = out.append('[R12-5] ' ~ who ~ ((chain ~ ' can be changed by somebody else than root (or it is a link).') if chain is match(_cage_show_path_re)
+      {%- set _ = out.append('[R12-5] ' ~ who ~ ((chain ~ ' can be changed by somebody else than root (or it is a link, or not there).') if chain is match(_cage_show_path_re)
                                                     else 'a folder on the way to the app can be changed by somebody else than root.')
                              ~ ' The app\'s code must belong to root (chown root: and no write right for others), or the app could change what root later runs or reads.') -%}
       {%- endif -%}
@@ -133,6 +147,16 @@
       {%- set k = (now.w[loop.index0] | default('? -')).split(' ')[0] -%}
       {%- if k not in ['dir', 'absent'] -%}
       {%- set _ = out.append('[R12-5] ' ~ who ~ w ~ ' is not a real folder (a link or a file).') -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- for f in c.secrets -%}
+      {%- set v = (now.s[loop.index0] | default('? - - - -')).split(' ') -%}
+      {%- if v[0] != 'file' -%}
+      {%- set _ = out.append('[R12-8] ' ~ who ~ f ~ (' is a link: name the real file.' if v[0] == 'link' else ' is not a file on the server (secrets names files that are there).')) -%}
+      {%- elif (v[1] | default('')) != '0' -%}
+      {%- set _ = out.append('[R12-8] ' ~ who ~ f ~ ' is not root\'s. A file with the app\'s secrets must belong to root, so that only root can change it (sudo chown root: on it).') -%}
+      {%- elif (v[4] | default('')) != '1' -%}
+      {%- set _ = out.append('[R12-8] ' ~ who ~ f ~ ' has a second name (a hard link). auto_sec does not change who may read such a file.') -%}
       {%- endif -%}
       {%- endfor -%}
       {%- endif -%}
@@ -164,6 +188,23 @@
       {%- set f = (now.w[loop.index0] | default('absent -')).split(' ') -%}
       {%- if f[0] == 'dir' and (acct_uid == '' or f[1] != acct_uid) -%}{%- set _ = give.append(w) -%}{%- endif -%}
       {%- endfor -%}
+      {%- set fix = [] -%}
+      {%- for f in c.secrets -%}
+      {%- set v = (now.s[loop.index0] | default('? - - - -')).split(' ') -%}
+      {%- if not (acct_uid != '' and (v[2] | default('')) == c.account and (v[3] | default('')) == _cage_secret_mode) -%}
+      {%- set _ = fix.append({'path': f,
+                              'was': ('now: group ' ~ v[2] ~ ', mode ' ~ v[3])
+                                     if ((v[2] | default('')) is match(_cage_group_re) and (v[3] | default('')) is match('^[0-7]{3,4}$')) else ''}) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- set hidden = [] -%}
+      {%- for h in now.hid | default([]) -%}
+      {%- set v = h.split(' ') -%}
+      {%- if v | length == 3 and v[0] is match(_cage_env_name_re) and (c.dir ~ '/' ~ v[0]) not in c.secrets
+             and not (v[1] == c.account and v[2] is match('^[0-7]*[4-7][0-7]$')) -%}
+      {%- set _ = hidden.append(v[0]) -%}
+      {%- endif -%}
+      {%- endfor -%}
       {%- set active = c.active | bool -%}
       {%- set _ = out.append({
             'name': c.name, 'account': c.account, 'unit': c.unit, 'unit_file': c.unit_file, 'profile': c.profile,
@@ -176,6 +217,11 @@
             'reload': (not unit_same) and st[0] == 'loaded',
             'running': st[1] in ['active', 'activating', 'reloading'],
             'give': give,
+            'secret_fix': fix,
+            'hidden': hidden,
+            'alien': now.alien | default('0'),
+            'alien1': now.alien1 | default(''),
+            'dir': c.dir,
             'enable': active and now.link != c.unit_file,
             'start': active and st[1] not in ['active', 'activating', 'reloading'],
             'loose': now.loose | default('0')}) -%}
@@ -317,6 +363,11 @@
       {%- set _ = out.append({'role': '12', 'part': 'cage', 'do': 'write',
                               'what': w ~ ' and what is in it: given to ' ~ s.account ~ ' (chown -R)', 'note': ''}) -%}
       {%- endfor -%}
+      {%- for f in s.secret_fix -%}
+      {%- set _ = out.append({'role': '12', 'part': 'cage', 'do': 'write',
+                              'what': f.path ~ ': ' ~ s.account ~ ' may read it, and nobody else but root (group ' ~ s.account ~ ', mode 0' ~ _cage_secret_mode ~ '; it stays root\'s file)',
+                              'note': f.was}) -%}
+      {%- endfor -%}
       {%- if s.enable | bool -%}
       {%- set _ = out.append({'role': '12', 'part': 'cage', 'do': 'enable', 'what': s.unit ~ ': the web app ' ~ s.name ~ ' starts at boot', 'note': ''}) -%}
       {%- endif -%}
@@ -334,6 +385,15 @@
       {%- endif -%}
       {%- if (s.loose | string) is match('^[0-9]{1,4}$') and (s.loose | int) > 0 -%}
       {%- set _ = out.append(s.name ~ ': ' ~ ('1000 or more' if (s.loose | int) >= 1000 else s.loose) ~ ' file(s) or folder(s) of the app can be written by everybody, so also by the app itself while the cage only reports (find <the app\'s folder> -xdev -perm -0002 ! -type l lists them)') -%}
+      {%- endif -%}
+      {%- for h in s.hidden -%}
+      {%- set _ = out.append(s.name ~ ': ' ~ s.dir ~ '/' ~ h ~ ' cannot be read by the app\'s account ' ~ s.account ~ '. If the app needs that file (its settings), name it in the field secrets') -%}
+      {%- endfor -%}
+      {%- if (s.alien | string) is match('^[0-9]{1,4}$') and (s.alien | int) > 0 -%}
+      {%- set a1 = (s.alien1 | string).split(' ', 1) -%}
+      {%- set _ = out.append(s.name ~ ': ' ~ ('1000 or more' if (s.alien | int) >= 1000 else s.alien) ~ ' file(s) or folder(s) of the app are not root\'s'
+                             ~ ((' (one of them: ' ~ a1[1] ~ ', owner number ' ~ a1[0] ~ ')') if (a1 | length == 2 and a1[0] is match('^[0-9]{1,10}$') and a1[1] is match(_cage_show_path_re)) else '')
+                             ~ ': whoever owns them can change them. If that is not meant, give them to root (sudo chown -R root: on them; not on the folders the app may write)') -%}
       {%- endif -%}
       {%- endfor -%}
       {{ out }}

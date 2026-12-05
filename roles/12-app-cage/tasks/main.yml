@@ -8,7 +8,9 @@
 # It follows plan.yml (site.yml pre_tasks): it writes only what the plan
 # listed and checks first that the host is still as the plan saw it
 # (M12-1). It never builds the app, never changes its code, and never stops
-# or restarts an app that runs. A unit is enabled with a link in
+# or restarts an app that runs. Of the app's own files it changes only the
+# owner of the folders the app writes and who may read the files named in
+# secrets. A unit is enabled with a link in
 # multi-user.target.wants and started; no `systemctl enable` (it reloads
 # systemd like a daemon-reload). A daemon-reload runs only when a unit that
 # systemd has loaded changed. In --check nothing is written or started.
@@ -103,6 +105,27 @@
   loop: "{{ _cage_plan.sites | subelements('give') }}"
   loop_control:
     label: "{{ item.1 }}"
+  changed_when: true
+
+# A file with the app's secrets stays root's: the app's own group may read
+# it, nobody else. It is a plain file with one name (R12-8) below folders
+# that only root can change (R12-5), so this reaches that file and no other.
+# The group first: the file is never open to more accounts than before or
+# after.
+- name: "Cage: the group of each file with an app's secrets"
+  ansible.builtin.command:
+    argv: [chgrp, -h, --, "{{ item.0.account }}", "{{ item.1.path }}"]
+  loop: "{{ _cage_plan.sites | subelements('secret_fix') }}"
+  loop_control:
+    label: "{{ item.1.path }}"
+  changed_when: true
+
+- name: "Cage: who may read each file with an app's secrets"
+  ansible.builtin.command:
+    argv: [chmod, "0{{ _cage_secret_mode }}", --, "{{ item.1.path }}"]
+  loop: "{{ _cage_plan.sites | subelements('secret_fix') }}"
+  loop_control:
+    label: "{{ item.1.path }}"
   changed_when: true
 
 - name: "Cage: start at boot (a link, no systemctl enable)"

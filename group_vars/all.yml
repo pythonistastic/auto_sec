@@ -556,6 +556,11 @@ cage_enabled: false
 #             [node_modules/next/dist/bin/next, start, -H, 127.0.0.1, -p, "3000"]
 #   writable  the folders inside dir that the app writes while it runs
 #             (for Next.js: .next/cache and .next/server/route-cache)
+#   secrets   files inside dir with the app's secrets that only root can
+#             read today, like [.env.local]. Role 12 lets the app's account
+#             read each (group: the account, mode 0640); the file stays
+#             root's, so the app cannot change it. Without this an app that
+#             ran as root starts without its settings. Default: none
 #   mode      report: nothing is refused; what the list would refuse is only
 #             reported (the try-out). refuse: the list refuses, and the
 #             app's folder is read-only for it. Default: report

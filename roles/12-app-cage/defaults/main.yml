@@ -49,18 +49,26 @@ _cage_profile_dir: /etc/apparmor.d
 _cage_prepare: /usr/local/sbin/auto-sec-cage-prepare
 _cage_sim_dir: /run/auto-sec/cage-sim
 # An existing account the role accepts for a site: a system account
-# (uid below 1000) with one of these shells. It never changes an account.
+# (uid below 1000) with one of these shells and a group of its own name. It
+# never changes an account.
 _cage_acct_re: '^[0-9]{1,10} /[A-Za-z0-9/._-]{1,64}$'
 _cage_nologin_shells: [/usr/sbin/nologin, /sbin/nologin, /bin/false, /usr/bin/false]
+# A file with the app's secrets stays root's; the app's group may read it.
+_cage_secret_mode: "640"
+# Names read from the host that may be shown in a message: a settings file
+# in the app's folder (.env, .env.local, ...) and a group.
+_cage_env_name_re: '^\.env[A-Za-z0-9._-]{0,40}$'
+_cage_group_re: '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,31}$'
 
 # What plan.yml (and main.yml, right before the change) reads for one site,
 # one "<key> <value>" line each. Read-only. $1 header, $2 header of the
 # helper, $3 account, $4 the app's folder, $5 node, $6 the script node
 # starts, $7 unit, $8 unit file, $9 profile, $10 profile file, $11 the boot
-# link, $12 the helper; then the folders the app may write (full paths).
+# link, $12 the helper, $13 how many folders the app may write; then those
+# folders, then the files with the app's secrets (full paths).
 _cage_read_sh: |
-  H=$1; H2=$2; a=$3; d=$4; n=$5; s=$6; u=$7; uf=$8; p=$9; pf=${10}; wl=${11}; hp=${12}
-  shift 12
+  H=$1; H2=$2; a=$3; d=$4; n=$5; s=$6; u=$7; uf=$8; p=$9; pf=${10}; wl=${11}; hp=${12}; nw=${13}
+  shift 13
   kind() {
     if [ -L "$1" ]; then echo link
     elif [ -d "$1" ]; then echo dir
@@ -108,10 +116,18 @@ _cage_read_sh: |
   echo "aa $(cat /sys/module/apparmor/parameters/enabled 2>/dev/null || echo absent)"
   if [ -x /usr/sbin/apparmor_parser ] || [ -x /sbin/apparmor_parser ]; then echo "parser present"; else echo "parser absent"; fi
   echo "systemd $(systemctl --version 2>/dev/null | awk 'NR == 1 { print $2 }')"
+  # 1: nobody can make a second name (a hard link) for a file of somebody
+  # else. Root's chown of a folder the app wrote relies on it.
+  echo "hl $(cat /proc/sys/fs/protected_hardlinks 2>/dev/null || echo '?')"
+  # grp: the name of the account's own group; without the account, whether
+  # a group of that name is there already (+) or not (-).
   if g=$(getent passwd -- "$a" 2>/dev/null); then
     echo "acct $(printf '%s\n' "$g" | cut -d: -f3) $(printf '%s\n' "$g" | cut -d: -f7)"
+    gn=$(id -gn -- "$a" 2>/dev/null) || gn='?'
+    echo "grp $gn"
   else
     echo "acct absent"
+    if getent group -- "$a" >/dev/null 2>&1; then echo "grp +"; else echo "grp -"; fi
   fi
   echo "dir $(kind "$d")"
   echo "node $(kind "$n")$( [ ! -L "$n" ] && [ -f "$n" ] && stat -c ' %a' -- "$n")"
@@ -142,19 +158,35 @@ _cage_read_sh: |
     done
   fi
   echo "chain ${bad:-ok}"
+  # w: a folder the app may write (kind, owner). s: a file with its secrets
+  # (kind, owner, group, mode, how many names it has).
+  i=0
   for w in "$@"; do
-    k=$(kind "$w")
-    if [ "$k" = dir ]; then echo "w $k $(stat -c '%u' -- "$w")"; else echo "w $k -"; fi
+    i=$((i + 1)); k=$(kind "$w")
+    if [ "$i" -le "$nw" ]; then
+      if [ "$k" = dir ]; then echo "w $k $(stat -c '%u' -- "$w")"; else echo "w $k -"; fi
+    elif [ "$k" = file ]; then echo "s $k $(stat -c '%u %G %a %h' -- "$w")"
+    else echo "s $k - - - -"
+    fi
   done
-  # What everybody may write in the app's folder, outside the folders the
-  # app may write anyway (counted up to 1000).
   if [ "$(kind "$d")" = dir ]; then
-    W=$(printf '%s\n' "$@")
-    find "$d" -xdev ! -type l -perm -0002 2>/dev/null | head -n 5000 \
+    # Settings files in the app's folder that not everybody may read, as
+    # "<name> <group> <mode>": the app's account may not be able to.
+    find "$d" -maxdepth 1 -xdev -type f -name '.env*' ! -perm -0004 -printf 'hid %f %g %m\n' 2>/dev/null | sort | head -n 8
+    # In the app's folder, outside the folders the app may write anyway:
+    # loose: what everybody may write. alien: what is not root's, and for
+    # one of them the owner's number and the path. Each counted up to 1000.
+    W=$(i=0; for w in "$@"; do i=$((i + 1)); if [ "$i" -le "$nw" ]; then printf '%s\n' "$w"; fi; done)
+    find "$d" -xdev \( ! -type l -perm -0002 -printf 'L %p\n' \) , \( ! -uid 0 -printf 'O %U %p\n' \) 2>/dev/null \
       | awk -v W="$W" 'BEGIN { n = split(W, w, "\n") }
-                       { for (i = 1; i <= n; i++) if (w[i] != "" && ($0 == w[i] || index($0, w[i] "/") == 1)) next
-                         if (c < 1000) c++ }
-                       END { print "loose " (c + 0) }'
+                       $1 == "L" { q = substr($0, 3) }
+                       $1 == "O" { q = substr($0, length($2) + 4) }
+                       $1 != "L" && $1 != "O" { next }
+                       { for (i = 1; i <= n; i++) if (w[i] != "" && (q == w[i] || index(q, w[i] "/") == 1)) next }
+                       $1 == "L" { if (l < 1000) l++ }
+                       $1 == "O" { if (o < 1000) o++; if (fq == "" || q < fq) { fq = q; fu = $2 } }
+                       END { print "loose " (l + 0); print "alien " (o + 0); if (o > 0) print "alien1 " fu " " fq }'
   else
     echo "loose 0"
+    echo "alien 0"
   fi

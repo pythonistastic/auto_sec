@@ -8,7 +8,8 @@
 #   p  the plan and --check: every change is listed, and nothing changes
 #   r  mode report: the app runs as its own account, under its list in
 #      try-out; its pages work, also the one that remakes itself and the
-#      image optimizer; the hole still runs a command, but as the account,
+#      image optimizer; it reads its settings file, which only root could
+#      read before; the hole still runs a command, but as the account,
 #      and cannot read /etc/shadow or change the app's code; a second run
 #      changes nothing
 #   f  mode refuse: the plan names what changes and that the app is not
@@ -19,9 +20,11 @@
 #   b  root builds the app again while it runs (a build removes one of the
 #      two folders) and restarts it: it starts, and the folder is back
 #   g  what role 12 refuses: a folder above a writable folder that others
-#      can change (R12-5), a unit file that is not auto_sec's (R12-4), the
-#      helper on a link, and an app whose port is taken (M12-2: stopped
-#      again); then that second app on a free port
+#      can change (R12-5), a secrets file that is a link (R12-8), a unit
+#      file that is not auto_sec's (R12-4), the helper on a link, and an app
+#      whose port is taken (M12-2: stopped again); what the plan only notes:
+#      a settings file the app's account cannot read, files that are not
+#      root's; then that second app on a free port
 set -u -o pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
@@ -51,6 +54,8 @@ LINK=/etc/systemd/system/multi-user.target.wants/$UNIT
 HELPER=/usr/local/sbin/auto-sec-cage-prepare
 TWIN_UNIT=auto-sec-cage-twin.service
 ARMED=/etc/ci-cage-test-hole     # the hole of the test site answers only while this file is there
+ENVF=$SITE/.env.local            # the test site's settings file: a test word, no real secret
+SECRETS='[.env.local]'           # the field secrets of the first app
 BUILD_ENV=(env "PATH=$NODEDIR:/usr/sbin:/usr/bin:/sbin:/bin" HOME=/root NEXT_TELEMETRY_DISABLED=1)
 
 dplay() { play "$@" --tags cage; }
@@ -90,6 +95,15 @@ answers() { # port: the front page answers within 40 s
 main_pid() { sudo -n systemctl show -p MainPID --value "$1"; }
 label() { sudo -n cat "/proc/$(main_pid "$1")/attr/current" 2>/dev/null || echo none; }
 owner_of() { sudo -n stat -c '%U %a' -- "$1" 2>/dev/null || echo absent; }
+rights_of() { sudo -n stat -c '%U %G %a' -- "$1" 2>/dev/null || echo absent; }
+setting() { # the word the app read from its settings file
+  curl -s -m 15 "http://127.0.0.1:$PORT/api/setting" | python3 -I -c '
+import json, sys
+try:
+    print(json.load(sys.stdin).get("word") or "none")
+except ValueError:
+    print("no-json")'
+}
 pages() { # case: the app's normal work
   local c=$1 b="http://127.0.0.1:$PORT" t1 t2
   expect "$c" "the front page" "$(code "$b/")" 200
@@ -132,6 +146,7 @@ write_vars() { # mode [a file with more entries for cage_sites]
           node: $NODE
           start: [node_modules/next/dist/bin/next, start, -H, 127.0.0.1, -p, "$PORT"]
           writable: [.next/cache, .next/server/route-cache]
+          secrets: $SECRETS
           mode: $1
 EOF
   if [ -n "${2:-}" ]; then cat "$2" >>"$WORK/vars.yml"; fi
@@ -148,6 +163,7 @@ EOF
 nothing_there() { # case
   expect "$1" "no account for the app yet" "$(getent passwd "$ACCT" >/dev/null && echo there || echo none)" none
   expect "$1" "no file of the cage yet" "$(sudo -n ls "$UNIT_FILE" "$PROFILE_FILE" "$HELPER" "$LINK" 2>/dev/null | wc -l | tr -d ' ')" 0
+  expect "$1" "the settings file is still for root only" "$(rights_of "$ENVF")" "root root 600"
 }
 build() { # log-name
   (cd "$SITE" && sudo -n "${BUILD_ENV[@]}" "$NODE" node_modules/next/dist/bin/next build) >"$LOGS/$1.log" 2>&1
@@ -175,6 +191,8 @@ printf '%s\n' "// TEST ONLY: a second, tiny web app for tests/cage/live/run.sh."
   | sudo -n tee "$TWIN/server.js" >/dev/null
 sudo -n chown -R root:root "$BASE"
 sudo -n chmod -R go-w "$BASE"
+echo "CAGE_TEST_WORD=apple" | sudo -n tee "$ENVF" >/dev/null
+sudo -n chmod 0600 "$ENVF"
 (cd "$SITE" && sudo -n "${BUILD_ENV[@]}" npm install --no-audit --no-fund) >"$LOGS/npm-install.log" 2>&1 || { tail -n 20 "$LOGS/npm-install.log"; die "npm install failed"; }
 build build || { tail -n 30 "$LOGS/build.log"; die "next build failed"; }
 sudo -n touch "$ARMED"
@@ -194,10 +212,14 @@ for s in "user: create system user $ACCT (no login shell) for the web app shop" 
   "reload: AppArmor: the list $PROFILE is loaded" \
   "write: $UNIT_FILE: the web app shop as $ACCT" \
   "write: $SITE/.next/cache and what is in it: given to $ACCT (chown -R)" \
+  "write: $ENVF: $ACCT may read it, and nobody else but root (group $ACCT, mode 0640; it stays root's file)" \
+  "now: group root, mode 600" \
   "enable: $UNIT: the web app shop starts at boot" \
   "start: $UNIT: the web app shop (start)"; do
   log_has p p-plan "$s" "the plan lists '${s:0:60}...'"
 done
+log_lacks p p-plan "cannot be read by the app's account" "no note about a settings file: the one there is in secrets"
+log_lacks p p-plan "of the app are not root's" "no note about files that are not root's: there are none"
 nothing_there p
 rc=0
 dplay p-check --check || rc=$?
@@ -218,11 +240,14 @@ expect r "the list is loaded in try-out" "$(label "$UNIT")" "$PROFILE (complain)
 expect r "the helper is root's" "$(owner_of "$HELPER")" "root 755"
 expect r "the app's cache folder is its own" "$(owner_of "$SITE/.next/cache")" "$ACCT 700"
 expect r "the folder a build removes was made" "$(owner_of "$SITE/.next/server/route-cache")" "$ACCT 700"
+expect r "the settings file: root's, and the app's group may read it" "$(rights_of "$ENVF")" "root $ACCT 640"
 if answers "$PORT"; then pass r "the app answers"; else fail r "the app answers on port $PORT"; sudo -n journalctl -u "$UNIT" -n 20 --no-pager -o cat | cut -c1-200; fi
 pages r
+expect r "the app read its settings file" "$(setting)" apple
 expect r "try-out: the hole still runs a command, as the account" "$(hole sh id)" "as $ACCT"
 expect r "it cannot read /etc/shadow" "$(hole read /etc/shadow)" EACCES
 expect r "it cannot change the app's code (root's files)" "$(hole write "$SITE/.next/server/ci-probe.js")" EACCES
+expect r "it cannot change its settings file (root's file)" "$(hole write "$ENVF")" EACCES
 expect r "no complaint in the app's log" "$(complaints "$t0")" 0
 rc=0
 dplay r-again || rc=$?
@@ -262,6 +287,12 @@ sudo -n systemctl restart "$UNIT"
 if answers "$PORT"; then pass f "the app answers after a restart"; else fail f "the app answers after a restart"; sudo -n journalctl -u "$UNIT" -n 20 --no-pager -o cat | cut -c1-200; fi
 expect f "after the restart the list refuses" "$(label "$UNIT")" "$PROFILE (enforce)"
 expect f "after the restart the app's code is read-only for it" "$(hole write "$SITE/.next/server/ci-probe.js")" EROFS
+expect f "after the restart the app read its settings file" "$(setting)" apple
+case $(hole write "$ENVF") in
+  EROFS | EACCES) pass f "it cannot change its settings file" ;;
+  *) fail f "it cannot change its settings file (got '$(hole write "$ENVF")')" ;;
+esac
+expect f "the settings file is as root wrote it" "$(sudo -n cat "$ENVF")" "CAGE_TEST_WORD=apple"
 expect f "a command line is refused" "$(hole sh id)" EACCES
 pages f
 expect f "no complaint in the app's log but the refused requests" "$(sudo -n journalctl -u "$UNIT" --since "@$t0" -o cat --no-pager 2>/dev/null | grep -c -i 'prerender cache' || true)" 0
@@ -276,10 +307,15 @@ echo "== b: root builds the app again"
 if build build2; then pass b "root builds the app again while it runs"; else fail b "root builds the app again while it runs"; tail -n 20 "$LOGS/build2.log"; fi
 expect b "the app answers during and after the build" "$(code "http://127.0.0.1:$PORT/")" 200
 expect b "the build removed one of the two folders" "$(owner_of "$SITE/.next/server/route-cache")" absent
+t0=$(date +%s)
 sudo -n systemctl restart "$UNIT"
 if answers "$PORT"; then pass b "the app starts with the new build"; else fail b "the app starts with the new build"; sudo -n journalctl -u "$UNIT" -n 20 --no-pager -o cat | cut -c1-200; fi
 expect b "the folder is back, the app's own" "$(owner_of "$SITE/.next/server/route-cache")" "$ACCT 700"
 pages b
+expect b "the app read its settings file" "$(setting)" apple
+said=$(sudo -n journalctl -u "$UNIT" --since "@$t0" -o cat --no-pager 2>/dev/null | grep -i -E 'prerender cache|EACCES|EROFS|EPERM' | head -n 5 | cut -c1-200)
+expect b "no complaint in the app's log after the new build" "$(printf '%s' "$said" | grep -c . || true)" 0
+[ -z "$said" ] || printf '      | %s\n' "$said"
 expect b "a command line is still refused" "$(hole sh id)" EACCES
 
 # --- g: what role 12 refuses -------------------------------------------------------------
@@ -290,6 +326,34 @@ dplay g-loose -e autosec_plan_only=true || rc=$?
 if [ "$rc" != 0 ]; then pass g "a folder above a writable folder that others can change: the plan refuses"; else fail g "a folder above a writable folder that others can change: the plan refuses (rc 0)"; fi
 log_has g g-loose "[R12-5] The web app shop: $SITE/.next can be changed by somebody else than root" "R12-5 names the folder"
 sudo -n chmod o-w "$SITE/.next"
+
+# A secrets file that is a link: root's chgrp must never follow it.
+sudo -n ln -s /etc/shadow "$SITE/.env.link"
+shadow0=$(rights_of /etc/shadow)
+SECRETS='[.env.local, .env.link]'
+write_vars refuse
+rc=0
+dplay g-link || rc=$?
+if [ "$rc" != 0 ]; then pass g "a secrets file that is a link: the run refuses"; else fail g "a secrets file that is a link: the run refuses (rc 0)"; fi
+log_has g g-link "[R12-8] The web app shop: $SITE/.env.link is a link" "R12-8 names the file"
+expect g "the file the link names is untouched" "$(rights_of /etc/shadow)" "$shadow0"
+sudo -n rm -f "$SITE/.env.link"
+SECRETS='[.env.local]'
+write_vars refuse
+
+# What the plan only notes: a settings file the app's account cannot read
+# and that is not in secrets, and files of the app that are not root's.
+echo "CAGE_TEST_OTHER=pear" | sudo -n tee "$SITE/.env.production" >/dev/null
+sudo -n chmod 0600 "$SITE/.env.production"
+sudo -n chown -h nobody "$SITE/public/pic.png"
+rc=0
+dplay g-notes -e autosec_plan_only=true || rc=$?
+expect g "a plan with notes: ansible-playbook rc" "$rc" 0
+log_has g g-notes "shop: $SITE/.env.production cannot be read by the app's account $ACCT" "the plan notes a settings file the app cannot read"
+log_lacks g g-notes "$ENVF cannot be read" "it does not note the file that is in secrets"
+log_has g g-notes "shop: 1 file(s) or folder(s) of the app are not root's (one of them: $SITE/public/pic.png, owner number $(id -u nobody))" "the plan notes a file that is not root's"
+sudo -n rm -f "$SITE/.env.production"
+sudo -n chown -h root "$SITE/public/pic.png"
 
 sudo -n mkdir "$SITE/.next/ci-t"
 sudo -n ln -s /etc/cron.d "$SITE/.next/ci-t/x"

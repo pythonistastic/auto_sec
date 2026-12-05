@@ -35,7 +35,7 @@
       {%- set _ = bad.append('entry ' ~ n ~ ' is not a set of fields') -%}
       {%- else -%}
       {%- set label = 'entry ' ~ n ~ ((' (' ~ s.name ~ ')') if (s.name | default('') | string) is match(_cage_name_re) else '') -%}
-      {%- for k in s.keys() | map('string') | reject('in', ['name', 'dir', 'node', 'start', 'writable', 'mode', 'account', 'active']) -%}
+      {%- for k in s.keys() | map('string') | reject('in', ['name', 'dir', 'node', 'start', 'writable', 'secrets', 'mode', 'account', 'active']) -%}
       {%- set _ = bad.append(label ~ ': a field of that name is not known (' ~ (k | regex_replace('[^A-Za-z0-9_-]', '?') | truncate(24, true, '')) ~ ')') -%}
       {%- endfor -%}
       {%- if (s.name | default('') | string) is not match(_cage_name_re) -%}
@@ -93,6 +93,24 @@
       {%- endfor -%}
       {%- if (wr | map('string') | list | unique | length) != (wr | length) -%}
       {%- set _ = bad.append(label ~ ': a writable folder is named twice') -%}
+      {%- endif -%}
+      {%- endif -%}
+      {%- set wr_list = [] if (wr is string or wr is mapping or wr is not sequence) else (wr | map('string') | list) -%}
+      {%- set sec = s.secrets | default([]) -%}
+      {%- if sec is string or sec is mapping or sec is not sequence or sec | length > 12 -%}
+      {%- set _ = bad.append(label ~ ': secrets is a list of files inside dir (12 at most)') -%}
+      {%- else -%}
+      {%- for f in sec | map('string') -%}
+      {%- if f is not match(_cage_rel_re) or f is search(_cage_dots_re) -%}
+      {%- set _ = bad.append(label ~ ': secrets holds paths of files inside dir, like .env.local') -%}
+      {%- else -%}
+      {%- for x in wr_list if (f ~ '/').startswith(x ~ '/') -%}
+      {%- if loop.first -%}{%- set _ = bad.append(label ~ ': a file in secrets is inside a writable folder, where the app could swap it (' ~ f ~ ')') -%}{%- endif -%}
+      {%- endfor -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- if (sec | map('string') | list | unique | length) != (sec | length) -%}
+      {%- set _ = bad.append(label ~ ': a file in secrets is named twice') -%}
       {%- endif -%}
       {%- endif -%}
       {%- if (s.mode | default('report') | string) not in _cage_modes -%}
