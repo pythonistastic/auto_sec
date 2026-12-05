@@ -10,7 +10,28 @@ changes. auto_sec is a personal research project, not a production service — s
 
 ## [Unreleased]
 
-_Nothing yet._
+### Added
+
+- **The cage for a web app (role 12, opt-in: `cage_enabled: true`).**
+  Each app in `cage_sites` runs as a service of auto_sec's own: an
+  account of its own without login, systemd's limits, and a short list
+  (an AppArmor profile) of what it may start and write. It may start
+  `node` and write the folders you name. `mode: report` is the try-out
+  (nothing is refused, the list only reports); `mode: refuse` refuses,
+  and makes the app's folder read-only for the app. See "The cage for a
+  web app" in the README.
+  - The plan lists every change. The role never builds an app, never
+    changes its code, and never stops or restarts an app that runs. A
+    started app must stay up for ten seconds, or it is stopped again
+    (M12-2).
+  - `secrets`: files like `.env.local` that only root could read get the
+    app's group and mode 0640, and stay root's.
+  - It stops before any change when the app's code or a folder above it
+    is not root's (R12-2, R12-5), when a file of its names is not
+    auto_sec's (R12-4), and when AppArmor is off or systemd is older
+    than 249 (R12-1).
+  - Not there yet: messages when the list refuses something, apps under
+    pm2, and a run that takes the cage out.
 
 ## [0.9.0] - 2026-12-02
 

@@ -288,6 +288,18 @@ detection_breakin: true
 # Telegram bot that no other server with buttons uses):
 detection_buttons: true
 detection_buttons_users: [111111111]   # your Telegram account's number
+
+# The cage for a web app (role 12): an account of its own and a short
+# list of what the app may start and write. See "The cage for a web app".
+cage_enabled: true
+cage_sites:
+  - name: shop
+    dir: /srv/shop
+    node: /usr/bin/node
+    start: [node_modules/next/dist/bin/next, start, -H, 127.0.0.1, -p, "3000"]
+    writable: [.next/cache, .next/server/route-cache]
+    secrets: [.env.local]
+    mode: report                       # the try-out; later: refuse
 ```
 
 Optional roles (04 fwknop, 05 app, 06 database, 07 backups) are loaded
@@ -821,6 +833,7 @@ values and the bans it had, and that fail2ban's process is the same.
 | 09 | watcher | Changes nothing: warns about 0.1–0.5's detectors (#18) |
 | 10 | report | A short report on your own computer |
 | 11 | cve-watch | Opt-in daily dependency + OS CVE scan against OSV.dev |
+| 12 | app-cage | Opt-in: a web app runs as an account of its own, with systemd's limits and a short list of what it may start and write |
 
 `roles/autosec-apt` is the shared package check.
 
@@ -831,6 +844,7 @@ ansible-playbook -i inventory site.yml -l myserver --tags ssh
 ansible-playbook -i inventory site.yml -l myserver --tags fail2ban
 ansible-playbook -i inventory site.yml -l myserver --tags backups
 ansible-playbook -i inventory site.yml -l myserver --tags detection
+ansible-playbook -i inventory site.yml -l myserver --tags cage
 ansible-playbook -i inventory site.yml -l myserver --tags "firewall,report"
 ```
 
@@ -1904,6 +1918,187 @@ stops before it changes anything: R08-12.)
   service.
 - The server acting by itself, without your press.
 - One bot for the buttons of several servers.
+
+## The cage for a web app (role 12)
+
+Off by default. A web app that runs as root hands a hole in the app the
+whole server. The cage gives the app three things instead:
+
+- **an account of its own**, without login;
+- **systemd's limits**: no new rights, a `/tmp` of its own, no home
+  folders, no devices, and more;
+- **a short list** (an AppArmor profile) of what it may start and write.
+  It may start `node`. It may write the folders you name. It may read
+  what its account may read. Nothing else.
+
+A hole in the app can then no longer start a shell, start a program it
+brought along, write a cron job or a key, or change the app's own code.
+
+It is made for a Node.js app that one command starts, like Next.js with
+`next start`. It is tested with Next.js 16 on Node 22, on Ubuntu 22.04
+and 24.04, with a test site that has a hole on purpose.
+
+### What you name
+
+```yaml
+cage_enabled: true
+cage_sites:
+  - name: shop
+    dir: /srv/shop
+    node: /usr/bin/node
+    start: [node_modules/next/dist/bin/next, start, -H, 127.0.0.1, -p, "3000"]
+    writable: [.next/cache, .next/server/route-cache]
+    secrets: [.env.local]
+    mode: report
+```
+
+| Field | What it is |
+|---|---|
+| `name` | A short name. The unit is `auto-sec-cage-<name>.service`, the account `site-<name>` |
+| `dir` | The app's folder, as it is built. Not in a home folder and not in `/tmp` |
+| `node` | The node program: the real file, not a link (`readlink -f "$(command -v node)"`) |
+| `start` | What node starts: a path inside `dir`, then its arguments |
+| `writable` | The folders inside `dir` that the app writes while it runs |
+| `secrets` | Files inside `dir` that only root can read today and the app needs, like `.env.local` |
+| `mode` | `report` (the try-out) or `refuse`. Default: `report` |
+| `account` | Another account name. Default: `site-<name>` |
+| `active` | `false`: everything is written, the app is not started. Default: `true` |
+
+`start` has no `npm` and no shell in it. `npm start` runs a shell, and
+the list refuses shells. Look at `"start"` in your `package.json`: for
+`next start -H 127.0.0.1` the list above is the same thing, with next's
+own program named in full.
+
+### The try-out first, then refuse
+
+- **`mode: report`** is the try-out. The app runs as its own account
+  with systemd's limits. The list refuses nothing: what it would refuse
+  goes to the kernel's audit messages (with auditd:
+  `/var/log/audit/audit.log`, look for `auto-sec-cage-<name>`). Run like
+  this for some days.
+- **`mode: refuse`** makes the list refuse, and makes the app's folder
+  read-only for the app. The list counts for the running app from the
+  moment it is loaded, without a restart. The read-only folder counts
+  from the app's next restart, and the plan says so.
+
+systemd's limits have no try-out: they count from the first start. So
+check the site yourself after the switch: the pages, a login, a form
+that sends mail.
+
+### Switching it on
+
+1. **The app's code must be root's**, and node too:
+   `sudo chown -R root:root /srv/shop`. When the app, or anybody else
+   but root, can change the code or a folder above it, the run stops
+   before it changes anything (R12-2, R12-5).
+2. Set `cage_enabled: true` and `cage_sites` in the server's
+   `host_vars`, with `mode: report`.
+3. Read the plan (`-e autosec_plan_only=true`):
+
+   ```
+   12 cage:      write: /usr/local/sbin/auto-sec-cage-prepare (root runs it before a caged app starts: it makes the folders the app writes)
+                 user: create system user site-shop (no login shell) for the web app shop
+                 write: /etc/apparmor.d/auto-sec-cage-shop: the short list of the web app shop (try-out: it only reports, nothing is refused)
+                 reload: AppArmor: the list auto-sec-cage-shop is loaded (try-out: it only reports, nothing is refused; for an app that runs: from this moment)
+                 write: /etc/systemd/system/auto-sec-cage-shop.service: the web app shop as site-shop with systemd's limits (try-out: its folder is not read-only yet)
+                 write: /srv/shop/.next/cache and what is in it: given to site-shop (chown -R)
+                 write: /srv/shop/.next/server/route-cache and what is in it: given to site-shop (chown -R)
+                 write: /srv/shop/.env.local: site-shop may read it, and nobody else but root (group site-shop, mode 0640; it stays root's file)
+                 enable: auto-sec-cage-shop.service: the web app shop starts at boot
+                 start: auto-sec-cage-shop.service: the web app shop (start)
+   ```
+
+   The notes under the plan tell you more: a settings file (`.env*`)
+   that the app's account cannot read and that is not in `secrets`, and
+   files of the app that are not root's.
+4. **Stop the old start of the app yourself**, right before the run:
+   pm2, or a unit of your own. Take it out of the start at boot too. Two
+   copies cannot share one port. Role 12 never stops or restarts an app.
+5. Run. The app is started and must stay up for ten seconds. If it does
+   not, it is stopped again, and the run shows the app's own last lines
+   (M12-2). Whatever started the app before is untouched.
+6. After some days with nothing reported that the app needs, set
+   `mode: refuse` and run again.
+
+A second run with the same values changes nothing.
+
+### After a new build
+
+Build as root, as before. Then restart the app:
+
+```bash
+sudo systemctl restart auto-sec-cage-shop
+```
+
+A build removes some of the folders the app writes, and writes files of
+root's into others. Before each start a small helper of root's makes
+those folders again and gives the app's account what is in them. It
+never follows a link.
+
+### What it puts on the server
+
+| What | Where |
+|---|---|
+| The app's unit, and a link that starts it at boot | `/etc/systemd/system/auto-sec-cage-<name>.service` |
+| The short list | `/etc/apparmor.d/auto-sec-cage-<name>` |
+| The helper (root only writes it) | `/usr/local/sbin/auto-sec-cage-prepare` |
+| The account | `site-<name>`: a system account without login and without a home folder |
+
+It changes two things of the app's own: the folders in `writable` go to
+the app's account, and each file in `secrets` gets the app's group and
+mode 0640 (it stays root's file). No package is installed. No port is
+opened. A file of that name that is not auto_sec's is never replaced
+(R12-4), and an account that exists is never changed (R12-3).
+
+### The limits, said plainly
+
+1. **Code that runs inside the app can still do what the app does**:
+   read its secrets, use its database, send mail, call out to the
+   internet. The cage stops the step after that: a shell, a new
+   program, a way to stay on the server.
+2. **The app may read what its account may read.** The list does not
+   hide files that everybody may read.
+3. **Outgoing connections are not limited.**
+4. **It is per app, and you name the folders.** A rule that is too
+   tight breaks a feature until you loosen it. The try-out is there to
+   find that out first.
+5. **The list reports to the audit log only.** No message is sent yet
+   when it refuses something.
+6. **AppArmor must be on** (it is on Ubuntu), and systemd must be 249 or
+   newer (Ubuntu 22.04 and later). Otherwise the run stops before it
+   changes anything (R12-1).
+
+### Going back
+
+There is no run that takes the cage out yet. By hand:
+
+```bash
+sudo systemctl stop auto-sec-cage-shop
+sudo rm /etc/systemd/system/multi-user.target.wants/auto-sec-cage-shop.service
+```
+
+Then start the app the old way, and set `cage_enabled: false` (or
+`active: false` for that app), or the next run starts the cage's unit
+again. The old start works as before: root can still read and write
+everything. To remove the rest as well:
+
+```bash
+sudo rm /etc/systemd/system/auto-sec-cage-shop.service
+sudo systemctl daemon-reload
+sudo apparmor_parser -R /etc/apparmor.d/auto-sec-cage-shop
+sudo rm /etc/apparmor.d/auto-sec-cage-shop
+sudo chown -R root:root /srv/shop
+sudo chmod 0600 /srv/shop/.env.local
+sudo userdel site-shop
+```
+
+### Not there yet
+
+- A message when the list refuses something ("tried to start a shell:
+  refused").
+- An app that pm2 starts, kept under pm2.
+- A run that takes the cage out again.
+- Apps in Docker.
 
 ## The detectors of auto_sec 0.1–0.5 (roles 08 and 09)
 
