@@ -18,7 +18,8 @@
 #      along are refused; the app still writes its own two folders; after
 #      a restart its code is read-only for it; a second run changes nothing
 #   b  root builds the app again while it runs (a build removes one of the
-#      two folders) and restarts it: it starts, and the folder is back
+#      two folders) and restarts it: it starts, the folder is back, and
+#      what root wrote into the app's folders is the app's (no link followed)
 #   g  what role 12 refuses: a folder above a writable folder that others
 #      can change (R12-5), a secrets file that is a link (R12-8), a unit
 #      file that is not auto_sec's (R12-4), the helper on a link, and an app
@@ -307,10 +308,17 @@ echo "== b: root builds the app again"
 if build build2; then pass b "root builds the app again while it runs"; else fail b "root builds the app again while it runs"; tail -n 20 "$LOGS/build2.log"; fi
 expect b "the app answers during and after the build" "$(code "http://127.0.0.1:$PORT/")" 200
 expect b "the build removed one of the two folders" "$(owner_of "$SITE/.next/server/route-cache")" absent
+info b "what the build left as root's in the app's cache folder: $(sudo -n find "$SITE/.next/cache" -user root 2>/dev/null | wc -l | tr -d ' ') file(s) or folder(s)"
+sudo -n touch "$SITE/.next/cache/ci-roots-file"
+sudo -n ln -s /etc/hostname "$SITE/.next/cache/ci-link"
+hostname0=$(rights_of /etc/hostname)
 t0=$(date +%s)
 sudo -n systemctl restart "$UNIT"
 if answers "$PORT"; then pass b "the app starts with the new build"; else fail b "the app starts with the new build"; sudo -n journalctl -u "$UNIT" -n 20 --no-pager -o cat | cut -c1-200; fi
 expect b "the folder is back, the app's own" "$(owner_of "$SITE/.next/server/route-cache")" "$ACCT 700"
+expect b "what root wrote into the app's folders is the app's now" "$(sudo -n find "$SITE/.next/cache" "$SITE/.next/server/route-cache" ! -user "$ACCT" 2>/dev/null | wc -l | tr -d ' ')" 0
+expect b "a link in there was not followed" "$(rights_of /etc/hostname)" "$hostname0"
+sudo -n rm -f "$SITE/.next/cache/ci-link" "$SITE/.next/cache/ci-roots-file"
 pages b
 expect b "the app read its settings file" "$(setting)" apple
 said=$(sudo -n journalctl -u "$UNIT" --since "@$t0" -o cat --no-pager 2>/dev/null | grep -i -E 'prerender cache|EACCES|EROFS|EPERM' | head -n 5 | cut -c1-200)

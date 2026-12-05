@@ -7,6 +7,9 @@
 # unit). A new build removes some of the folders the app writes while it
 # runs; this makes each of them again and gives it to the app's account.
 #
+# What root wrote into such a folder meanwhile (a build writes into the
+# app's cache) goes to the app's account as well.
+#
 # It works only below folders that nobody but root can change, and it never
 # follows a link: otherwise the app could point root at another place. When
 # a folder on the way is not like that, it stops, and the app does not
@@ -28,6 +31,12 @@ shift 2
 uid=$(id -u -- "$acct" 2>/dev/null) || die "there is no account $acct"
 gid=$(id -g -- "$acct")
 [ "$uid" != 0 ] || die "the account must not be root"
+
+# Root's files inside a folder are handed over only while nobody can give a
+# file of somebody else a second name (a hard link) in there: otherwise the
+# app could have root hand it any file. Ubuntu has this setting at 1.
+deep=no
+if [ "$(cat /proc/sys/fs/protected_hardlinks 2>/dev/null)" = 1 ]; then deep=yes; fi
 
 safe() { # a real folder that nobody but root can change
   [ ! -L "$1" ] && [ -d "$1" ] || return 1
@@ -69,5 +78,12 @@ for w in "$@"; do
   fi
   chown -h -- "$uid:$gid" "$w"
   chmod 0700 -- "$w"
+  # Only what is root's changes hands; no link is followed (-h, and chown
+  # does not walk through links).
+  if [ "$deep" = yes ]; then
+    chown -R -h --from=0 -- "$uid:$gid" "$w"
+  else
+    echo "auto-sec-cage-prepare: fs.protected_hardlinks is not 1: root's files inside $w stay root's" >&2
+  fi
 done
 exit 0
