@@ -1039,7 +1039,9 @@ jobs:
   # line, a program, a program the app brings along), and after a restart
   # the app's code is read-only for it; root builds the app again and
   # restarts it; what the role refuses (R12-4, R12-5, the helper on a link,
-  # M12-2 for an app whose port is taken). It cannot show a real server's
+  # M12-2 for an app whose port is taken); systemd's setting for refused
+  # calls (a call it refuses leaves a SECCOMP record that names the app's
+  # list; cage_log_refused_calls: false removes it). It cannot show a real server's
   # app, pm2, or the messages (those come with the watcher's part).
   cage-live:
     name: cage-live (${{ matrix.os }})

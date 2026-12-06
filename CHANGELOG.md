@@ -26,6 +26,13 @@ changes. auto_sec is a personal research project, not a production service — s
     (M12-2).
   - `secrets`: files like `.env.local` that only root could read get the
     app's group and mode 0640, and stay root's.
+  - `cage_log_refused_calls` (default `true`): a system call that
+    systemd's limits refuse is still refused, and now leaves one record
+    in the audit log (`type=SECCOMP`). It is one setting for all of
+    systemd (`/etc/systemd/system.conf.d/90-auto-sec-refused-calls.conf`):
+    every service started after it logs its refused calls, not only the
+    caged apps. An app that runs already logs them from its next restart
+    (a note in the plan). `false` removes auto_sec's file again.
   - It stops before any change when the app's code or a folder above it
     is not root's (R12-2, R12-5), when a file of its names is not
     auto_sec's (R12-4), and when AppArmor is off or systemd is older

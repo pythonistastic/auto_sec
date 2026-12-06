@@ -1997,6 +1997,8 @@ that sends mail.
 
    ```
    12 cage:      write: /usr/local/sbin/auto-sec-cage-prepare (root runs it before a caged app starts: it makes the folders the app writes)
+                 write: /etc/systemd/system.conf.d/90-auto-sec-refused-calls.conf: systemd writes every system call it refuses for a service into the audit log (the call is still refused; for every service started after this, not only the caged web apps)
+                 daemon-reload: systemd (it reads the changed setting in /etc/systemd/system.conf.d/90-auto-sec-refused-calls.conf)
                  user: create system user site-shop (no login shell) for the web app shop
                  write: /etc/apparmor.d/auto-sec-cage-shop: the short list of the web app shop (try-out: it only reports, nothing is refused)
                  reload: AppArmor: the list auto-sec-cage-shop is loaded (try-out: it only reports, nothing is refused; for an app that runs: from this moment)
@@ -2022,6 +2024,37 @@ that sends mail.
 
 A second run with the same values changes nothing.
 
+### What systemd refuses is written down
+
+systemd's limits refuse some system calls (making a file set-user-ID,
+new namespaces, calls a web app never needs). The app gets an error,
+and by itself systemd writes nothing down. With
+`cage_log_refused_calls: true` (the default) auto_sec adds one setting
+for systemd, `/etc/systemd/system.conf.d/90-auto-sec-refused-calls.conf`.
+From then on each refused call is still refused, and it leaves one
+record in the audit log (`type=SECCOMP`, `code=0x50000`, and `subj=`
+names the app's list, like `auto-sec-cage-shop`). With auditd it is in
+`/var/log/audit/audit.log`, without it in the kernel's log
+(`journalctl -k`).
+
+Said honestly:
+
+- **It is one setting for all of systemd**, not only for the caged
+  apps. Every service started after it writes down its refused calls
+  too. Most services make none.
+- **It counts from a service's next start.** An app that already runs
+  writes its records after its next restart; the plan's notes say so,
+  with the command. auto_sec does not restart it.
+- A healthy app makes very few records (node made one on Ubuntu 24.04,
+  at its start, and none on 22.04).
+- It needs systemd 248 or newer. A file of that name that is not
+  auto_sec's is left alone, and the plan's notes say so.
+
+To switch it off, set `cage_log_refused_calls: false` and run again
+(with `cage_enabled: true`): auto_sec removes its file and systemd reads
+its settings again. A service that runs keeps writing records until its
+next restart.
+
 ### After a new build
 
 Build as root, as before. Then restart the app:
@@ -2042,6 +2075,7 @@ never follows a link.
 | The app's unit, and a link that starts it at boot | `/etc/systemd/system/auto-sec-cage-<name>.service` |
 | The short list | `/etc/apparmor.d/auto-sec-cage-<name>` |
 | The helper (root only writes it) | `/usr/local/sbin/auto-sec-cage-prepare` |
+| systemd's setting that writes down refused calls (`cage_log_refused_calls`) | `/etc/systemd/system.conf.d/90-auto-sec-refused-calls.conf` |
 | The account | `site-<name>`: a system account without login and without a home folder |
 
 It changes two things of the app's own: the folders in `writable` go to
@@ -2062,8 +2096,8 @@ opened. A file of that name that is not auto_sec's is never replaced
 4. **It is per app, and you name the folders.** A rule that is too
    tight breaks a feature until you loosen it. The try-out is there to
    find that out first.
-5. **The list reports to the audit log only.** No message is sent yet
-   when it refuses something.
+5. **The list and systemd report to the audit log only.** No message is
+   sent yet when they refuse something.
 6. **AppArmor must be on** (it is on Ubuntu), and systemd must be 249 or
    newer (Ubuntu 22.04 and later). Otherwise the run stops before it
    changes anything (R12-1).
@@ -2084,6 +2118,7 @@ everything. To remove the rest as well:
 
 ```bash
 sudo rm /etc/systemd/system/auto-sec-cage-shop.service
+sudo rm /etc/systemd/system.conf.d/90-auto-sec-refused-calls.conf
 sudo systemctl daemon-reload
 sudo apparmor_parser -R /etc/apparmor.d/auto-sec-cage-shop
 sudo rm /etc/apparmor.d/auto-sec-cage-shop

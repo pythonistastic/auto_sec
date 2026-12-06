@@ -21,7 +21,8 @@
 #          it and the folders above each writable folder; a writable folder
 #          is a real folder or not there yet
 #   R12-6  apparmor_parser accepts the list
-#   R12-7  a daemon-reload must not load unit edits of yours
+#   R12-7  a daemon-reload (a changed unit, or the setting for refused
+#          calls) must not load unit edits of yours
 #   R12-8  a file with the app's secrets is a plain file of root's with one
 #          name (the folders above it fall under R12-5)
 #
@@ -29,6 +30,12 @@
 # restarts an app that runs: a changed unit file counts from the app's next
 # restart, a changed list from the moment it is loaded. Of the app's own
 # files it changes only who may read the files named in secrets.
+#
+# cage_log_refused_calls (systemd 248 or newer): one setting for all of
+# systemd, _cage_refused_file, makes systemd write every system call it
+# refuses for a service into the audit log; it counts for every service
+# started after the daemon-reload. A file of that name that is not
+# auto_sec's is left alone (a note). false: auto_sec's file is removed.
 #
 # Sets _plan_12 (list of {role, part, do, what, note}; [] = no change),
 # _plan_12_notes and _cage_plan (what main does).
@@ -169,11 +176,36 @@
       now: "{{ _cage_now }}"
       prepare: "{{ _cage_prep }}"
       sites: "{{ _cage_sites_plan }}"
-      reload: "{{ _cage_sites_plan | selectattr('reload') | list | length > 0 }}"
+      reload: "{{ (_cage_sites_plan | selectattr('reload') | list | length > 0) or (_cage_ref | length > 0) }}"
+      refused: "{{ _cage_ref }}"
+      refused_text: "{{ _cage_ref_text }}"
+      refused_on: >-
+        {{ (_cage_ref_want | bool) and (_cage_ref_new | bool)
+           and (_cage_ref in ['write', 'replace'] or _cage_ref_now == ('ours ' ~ (_cage_ref_text | hash('sha256')))) }}
+      refused_why: >-
+        {{ '' if not (_cage_ref_want | bool) else ('old' if not (_cage_ref_new | bool)
+           else ('foreign' if _cage_ref_now is not match('^(absent|ours [0-9a-f]{64})$') else '')) }}
   vars:
     _cage_prep_sha: "{{ lookup('ansible.builtin.file', 'auto-sec-cage-prepare', rstrip=false) | hash('sha256') }}"
     _cage_prep_now: "{{ (_cage_now[_cage_want[0].name].prepare | default('absent')) if _cage_want | length > 0 else 'absent' }}"
     _cage_prep: "{{ '' if _cage_prep_now == ('ours ' ~ _cage_prep_sha) else ('write' if _cage_prep_now == 'absent' else 'replace') }}"
+    # systemd's setting for refused calls: the first site's read holds the
+    # host's values. R12-1 already refuses a systemd older than 249; the
+    # check for 248 (ManagerEnvironment=) stays so the file is never written
+    # where systemd cannot read it.
+    # Double quotes: YAML makes \n a new line (in a >- block Ansible would
+    # keep the backslash of a lone {{ }} expression).
+    _cage_ref_text: "{{ (lookup('ansible.builtin.template', 'refused-calls.conf.j2') | trim) ~ '\n' }}"
+    _cage_ref_now: "{{ (_cage_now[_cage_want[0].name].refused | default('absent')) if _cage_want | length > 0 else 'absent' }}"
+    _cage_ref_sd: "{{ (_cage_now[_cage_want[0].name].systemd | default('')) if _cage_want | length > 0 else '' }}"
+    _cage_ref_new: "{{ (_cage_ref_sd | string) is match('^[0-9]{3}$') and (_cage_ref_sd | int) >= 248 }}"
+    _cage_ref_want: "{{ (cage_log_refused_calls | string | lower) in _cage_yes_words }}"
+    # write, replace, remove or '' (a file that is not auto_sec's: '').
+    _cage_ref: >-
+      {{ (('' if _cage_ref_now == ('ours ' ~ (_cage_ref_text | hash('sha256')))
+           else ('write' if _cage_ref_now == 'absent' else ('replace' if _cage_ref_now is match('^ours [0-9a-f]{64}$') else ''))))
+         if ((_cage_ref_want | bool) and (_cage_ref_new | bool))
+         else ('remove' if (not (_cage_ref_want | bool) and _cage_ref_now is match('^ours [0-9a-f]{64}$')) else '') }}
     _cage_sites_plan: >-
       {%- set out = [] -%}
       {%- for c in _cage_want -%}
@@ -216,6 +248,7 @@
             'unit_write': '' if unit_same else ('write' if now.unit == 'absent' else 'replace'),
             'reload': (not unit_same) and st[0] == 'loaded',
             'running': st[1] in ['active', 'activating', 'reloading'],
+            'rstart': now.rstart | default('?'),
             'give': give,
             'secret_fix': fix,
             'hidden': hidden,
@@ -319,7 +352,8 @@
     that: _cage_pending | length == 0
     fail_msg: >-
       [R12-7] {{ inventory_hostname }} has unit edits systemd has not loaded yet: {{ _cage_pending | join(', ') }}.
-      A changed unit of a caged app needs a daemon-reload, which would load them too. Check
+      A changed unit of a caged app (or systemd's setting for refused calls) needs a daemon-reload,
+      which would load them too. Check
       them, run sudo systemctl daemon-reload yourself, then run again; or set cage_enabled: false
       to skip layer 12. Nothing has been changed.
   vars:
@@ -334,6 +368,18 @@
       {%- if _cage_plan.prepare | length > 0 -%}
       {%- set _ = out.append({'role': '12', 'part': 'cage', 'do': _cage_plan.prepare,
                               'what': _cage_prepare ~ ' (root runs it before a caged app starts: it makes the folders the app writes)', 'note': ''}) -%}
+      {%- endif -%}
+      {%- if _cage_plan.refused in ['write', 'replace'] -%}
+      {%- set _ = out.append({'role': '12', 'part': 'cage', 'do': _cage_plan.refused,
+                              'what': _cage_refused_file ~ ': systemd writes every system call it refuses for a service into the audit log'
+                                      ~ ' (the call is still refused; for every service started after this, not only the caged web apps)', 'note': ''}) -%}
+      {%- elif _cage_plan.refused == 'remove' -%}
+      {%- set _ = out.append({'role': '12', 'part': 'cage', 'do': 'remove',
+                              'what': _cage_refused_file ~ ': systemd no longer writes the system calls it refuses into the audit log'
+                                      ~ ' (cage_log_refused_calls is false; a service that runs keeps writing them until its next restart)', 'note': ''}) -%}
+      {%- endif -%}
+      {%- if _cage_plan.refused | length > 0 -%}
+      {%- set _ = out.append({'role': '12', 'part': 'cage', 'do': 'daemon-reload', 'what': 'systemd (it reads the changed setting in ' ~ _cage_refused_file ~ ')', 'note': ''}) -%}
       {%- endif -%}
       {%- for s in _cage_plan.sites -%}
       {%- set words = 'it refuses' if s.mode == 'refuse' else 'try-out: it only reports, nothing is refused' -%}
@@ -379,7 +425,15 @@
       {{ out }}
     _plan_12_notes: >-
       {%- set out = [] -%}
+      {%- if _cage_plan.refused_why == 'old' -%}
+      {%- set _ = out.append('systemd is older than 248: it cannot write down the system calls it refuses, so ' ~ _cage_refused_file ~ ' is not written (cage_log_refused_calls)') -%}
+      {%- elif _cage_plan.refused_why == 'foreign' -%}
+      {%- set _ = out.append(_cage_refused_file ~ ' is not auto_sec\'s (no auto_sec header, or not a plain file): auto_sec leaves it alone, so it does not set systemd to write down the system calls it refuses (cage_log_refused_calls)') -%}
+      {%- endif -%}
       {%- for s in _cage_plan.sites -%}
+      {%- if (_cage_plan.refused_on | bool) and (s.active | bool) and (s.running | bool) and (_cage_plan.refused | length > 0 or s.rstart != 'after') -%}
+      {%- set _ = out.append(s.name ~ ': the app runs: its refused system calls are written down from its next restart (sudo systemctl restart ' ~ s.unit ~ '); auto_sec does not restart it') -%}
+      {%- endif -%}
       {%- if not (s.active | bool) -%}
       {%- set _ = out.append(s.name ~ ': active is false: the files are written, the app is not started (sudo systemctl start ' ~ s.unit ~ ' starts it)') -%}
       {%- endif -%}

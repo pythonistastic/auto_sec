@@ -10,7 +10,7 @@
     argv: >-
       {{ ['sh', '-c', _cage_read_sh, 'sh', _cage_header, _cage_header2, item.account, item.dir, item.node, item.script,
           item.unit, item.unit_file, item.profile, item.profile_file, item.link, _cage_prepare,
-          item.writable | length | string] + item.writable + item.secrets }}
+          item.writable | length | string, _cage_refused_file] + item.writable + item.secrets }}
   environment:
     LC_ALL: C
   loop: "{{ _cage_want }}"
@@ -27,7 +27,7 @@
       {%- for r in _cage_read.results -%}
       {%- set one = {'w': [], 's': [], 'hid': []} -%}
       {%- for ln in r.stdout_lines | default([]) -%}
-      {%- if ln is match('^(aa|parser|systemd|hl|acct|grp|dir|node|nodesafe|script|unit|profile|prepare|link|state|loaded|chain|loose|alien|alien1) ') -%}
+      {%- if ln is match('^(aa|parser|systemd|hl|acct|grp|dir|node|nodesafe|script|unit|profile|prepare|link|state|loaded|chain|loose|alien|alien1|refused|rstart) ') -%}
       {%- set f = ln.split(' ', 1) -%}
       {%- set _ = one.update({f[0]: f[1]}) -%}
       {%- elif ln is match('^w ') -%}

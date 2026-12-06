@@ -1,0 +1,9 @@
+{{ _cage_header }}
+#
+# systemd writes every system call it refuses for a service into the audit
+# log (type=SECCOMP, code=0x50000); the call is still refused. This counts
+# for every service that starts after systemd read it, not only the caged
+# web apps. To take it out: cage_log_refused_calls: false, and run auto_sec
+# again.
+[Manager]
+ManagerEnvironment=SYSTEMD_LOG_SECCOMP=1

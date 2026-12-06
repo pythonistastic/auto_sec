@@ -13,7 +13,8 @@
 # secrets. A unit is enabled with a link in
 # multi-user.target.wants and started; no `systemctl enable` (it reloads
 # systemd like a daemon-reload). A daemon-reload runs only when a unit that
-# systemd has loaded changed. In --check nothing is written or started.
+# systemd has loaded changed, or systemd's setting for refused calls
+# (cage_log_refused_calls). In --check nothing is written or started.
 
 - name: "Cage: the plan must have run in this play"
   ansible.builtin.assert:
@@ -91,7 +92,41 @@
   loop_control:
     label: "{{ item.name }}"
 
-- name: "Cage: systemd reads a changed unit that it had loaded"
+# cage_log_refused_calls: one setting for all of systemd. It counts for
+# every service started after the daemon-reload below, so it comes before
+# the start of the apps.
+# The folder for systemd's own settings is not there on every server, and
+# copy does not make it.
+- name: "Cage: the folder for systemd's own settings"
+  when: _cage_plan.refused in ['write', 'replace']
+  ansible.builtin.file:
+    path: "{{ _cage_refused_file | dirname }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  register: _cage_refused_dir
+
+# In --check a folder that is missing is not made, and copy would fail on
+# it: the folder's task above has said "changed" then.
+- name: "Cage: systemd writes down every system call it refuses for a service"
+  when:
+    - _cage_plan.refused in ['write', 'replace']
+    - not (ansible_check_mode and (_cage_refused_dir is changed))
+  ansible.builtin.copy:
+    content: "{{ _cage_plan.refused_text }}"
+    dest: "{{ _cage_refused_file }}"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: "Cage: remove auto_sec's setting for refused system calls (cage_log_refused_calls: false)"
+  when: _cage_plan.refused == 'remove'
+  ansible.builtin.file:
+    path: "{{ _cage_refused_file }}"
+    state: absent
+
+- name: "Cage: systemd reads a changed unit that it had loaded, or its changed setting"
   when: _cage_plan.reload | bool
   ansible.builtin.command:
     argv: [systemctl, daemon-reload]

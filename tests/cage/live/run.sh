@@ -10,8 +10,11 @@
 #      try-out; its pages work, also the one that remakes itself and the
 #      image optimizer; it reads its settings file, which only root could
 #      read before; the hole still runs a command, but as the account,
-#      and cannot read /etc/shadow or change the app's code; a second run
-#      changes nothing
+#      and cannot read /etc/shadow or change the app's code; systemd's
+#      setting for refused calls is there: a start and a page make few
+#      seccomp records, and a call that systemd refuses (a set-user-ID
+#      file) answers EPERM and leaves a record that names the app's list;
+#      a second run changes nothing
 #   f  mode refuse: the plan names what changes and that the app is not
 #      restarted; the list refuses from the moment it is loaded (the same
 #      process); a command line, a program and a program the app brings
@@ -26,6 +29,9 @@
 #      whose port is taken (M12-2: stopped again); what the plan only notes:
 #      a settings file the app's account cannot read, files that are not
 #      root's; then that second app on a free port
+#   l  cage_log_refused_calls: false: the plan removes auto_sec's setting
+#      and the run does; a file of that name that is not auto_sec's is
+#      only noted, and left alone
 set -u -o pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
@@ -53,6 +59,8 @@ PROFILE=auto-sec-cage-shop
 PROFILE_FILE=/etc/apparmor.d/$PROFILE
 LINK=/etc/systemd/system/multi-user.target.wants/$UNIT
 HELPER=/usr/local/sbin/auto-sec-cage-prepare
+REFUSED=/etc/systemd/system.conf.d/90-auto-sec-refused-calls.conf   # systemd's setting for refused calls
+LOGCALLS=                        # cage_log_refused_calls in the vars: empty = not named (the default, true)
 TWIN_UNIT=auto-sec-cage-twin.service
 ARMED=/etc/ci-cage-test-hole     # the hole of the test site answers only while this file is there
 ENVF=$SITE/.env.local            # the test site's settings file: a test word, no real secret
@@ -121,10 +129,23 @@ pages() { # case: the app's normal work
     fail "$c" "the page that remakes itself was remade (got '$t1', then '$t2')"
   fi
 }
+# since-epoch: the kernel's seccomp records (audit type SECCOMP = 1326) whose
+# subj= is the app's list, one per line: "<time>:<serial> syscall=<n> code=<c>".
+# With auditd they are in its log, without it in the kernel's log.
+seccomp_records() {
+  {
+    sudo -n cat /var/log/audit/audit.log 2>/dev/null
+    sudo -n journalctl -k --since "@$1" -o cat --no-pager 2>/dev/null
+  } | grep -E 'type=(SECCOMP|1326) ' | grep -E "subj=$PROFILE( |\(|\$)" \
+    | sed -n -E 's/.*audit\(([0-9]+)\.[0-9]+:([0-9]+)\).* syscall=([0-9]+) .*code=(0x[0-9a-f]+).*/\1:\2 syscall=\3 code=\4/p' \
+    | awk -F: -v t="$1" '$1 >= t' | sort -u
+}
 complaints() { # since-epoch: lines of the app's log that look like an error
   sudo -n journalctl -u "$UNIT" --since "@$1" -o cat --no-pager 2>/dev/null | grep -c -i -E 'error|failed|EACCES|EROFS|EPERM' || true
 }
 write_vars() { # mode [a file with more entries for cage_sites]
+  local logcalls=
+  [ -z "$LOGCALLS" ] || logcalls="cage_log_refused_calls: $LOGCALLS"
   cat >"$WORK/vars.yml" <<EOF
       autosec_server: existing
       autosec_ci: true
@@ -140,6 +161,7 @@ write_vars() { # mode [a file with more entries for cage_sites]
       ssh_password_authentication: keep
       office_static_ip: ""
       paranoia_level: standard
+      $logcalls
       cage_enabled: true
       cage_sites:
         - name: shop
@@ -163,7 +185,7 @@ EOF
 }
 nothing_there() { # case
   expect "$1" "no account for the app yet" "$(getent passwd "$ACCT" >/dev/null && echo there || echo none)" none
-  expect "$1" "no file of the cage yet" "$(sudo -n ls "$UNIT_FILE" "$PROFILE_FILE" "$HELPER" "$LINK" 2>/dev/null | wc -l | tr -d ' ')" 0
+  expect "$1" "no file of the cage yet" "$(sudo -n ls "$UNIT_FILE" "$PROFILE_FILE" "$HELPER" "$LINK" "$REFUSED" 2>/dev/null | wc -l | tr -d ' ')" 0
   expect "$1" "the settings file is still for root only" "$(rights_of "$ENVF")" "root root 600"
 }
 build() { # log-name
@@ -209,6 +231,8 @@ dplay p-plan -e autosec_plan_only=true || rc=$?
 expect p "plan only: ansible-playbook rc" "$rc" 0
 for s in "user: create system user $ACCT (no login shell) for the web app shop" \
   "write: $HELPER (root runs it before a caged app starts" \
+  "write: $REFUSED: systemd writes every system call it refuses for a service into the audit log (the call is still refused" \
+  "daemon-reload: systemd (it reads the changed setting in $REFUSED)" \
   "write: $PROFILE_FILE: the short list of the web app shop (try-out: it only reports, nothing is refused)" \
   "reload: AppArmor: the list $PROFILE is loaded" \
   "write: $UNIT_FILE: the web app shop as $ACCT" \
@@ -243,12 +267,41 @@ expect r "the app's cache folder is its own" "$(owner_of "$SITE/.next/cache")" "
 expect r "the folder a build removes was made" "$(owner_of "$SITE/.next/server/route-cache")" "$ACCT 700"
 expect r "the settings file: root's, and the app's group may read it" "$(rights_of "$ENVF")" "root $ACCT 640"
 if answers "$PORT"; then pass r "the app answers"; else fail r "the app answers on port $PORT"; sudo -n journalctl -u "$UNIT" -n 20 --no-pager -o cat | cut -c1-200; fi
+case $(sudo -n head -n 1 "$REFUSED" 2>/dev/null) in
+  "# Written by auto_sec (role 12)."*) pass r "systemd's setting for refused calls is there, auto_sec's" ;;
+  *) fail r "systemd's setting for refused calls is there, auto_sec's ($REFUSED)" ;;
+esac
+# A start and the front page only: very few records (node made 1 on 24.04
+# in the lab, clone3 answered ENOSYS, and 0 on 22.04).
+sleep 1
+recs=$(seccomp_records "$t0")
+n=$(printf '%s' "$recs" | grep -c . || true)
+info r "seccomp records of the app's list after its start and one page: $n ($(printf '%s\n' "$recs" | cut -d' ' -f2- | sort | uniq -c | head -n 5 | tr -s ' ' | paste -sd';' -))"
+if [ "$n" -le 5 ]; then pass r "no flood of records: $n (5 at most)"; else fail r "no flood of records: $n (5 at most)"; fi
 pages r
 expect r "the app read its settings file" "$(setting)" apple
 expect r "try-out: the hole still runs a command, as the account" "$(hole sh id)" "as $ACCT"
 expect r "it cannot read /etc/shadow" "$(hole read /etc/shadow)" EACCES
 expect r "it cannot change the app's code (root's files)" "$(hole write "$SITE/.next/server/ci-probe.js")" EACCES
 expect r "it cannot change its settings file (root's file)" "$(hole write "$ENVF")" EACCES
+# A call that systemd refuses (RestrictSUIDSGID=, a seccomp limit): the app
+# gets EPERM, and the kernel writes a SECCOMP record (code 0x50000: answered
+# with an error) whose subj= is the app's list. On x86_64 the call is chmod
+# (90), fchmod (91), fchmodat (268) or fchmodat2 (452).
+t1=$(date +%s)
+expect r "a call that systemd refuses (a set-user-ID file): EPERM" "$(hole suid "$SITE/.next/cache/ci-suid")" EPERM
+expect r "the file did not become set-user-ID" "$(owner_of "$SITE/.next/cache/ci-suid")" "$ACCT 600"
+sleep 2
+recs=$(seccomp_records "$t1")
+info r "seccomp records of the app's list since the call: $(printf '%s\n' "$recs" | cut -d' ' -f2- | head -n 5 | paste -sd';' -)"
+if printf '%s\n' "$recs" | grep -q -E ' syscall=(90|91|268|452) code=0x50000$'; then
+  pass r "the refused call left a SECCOMP record that names $PROFILE (code=0x50000)"
+else
+  fail r "the refused call left a SECCOMP record that names $PROFILE (code=0x50000)"
+  { sudo -n tail -n 400 /var/log/audit/audit.log 2>/dev/null; sudo -n journalctl -k --since "@$t1" -o cat --no-pager 2>/dev/null; } \
+    | grep -E 'type=(SECCOMP|1326) ' | tail -n 3 | cut -c1-300 | sed 's/^/      | /'
+fi
+sudo -n rm -f "$SITE/.next/cache/ci-suid"
 expect r "no complaint in the app's log" "$(complaints "$t0")" 0
 rc=0
 dplay r-again || rc=$?
@@ -400,5 +453,37 @@ sleep 2
 expect g "the second app answers" "$(code "http://127.0.0.1:$TWIN_PORT/")" 200
 expect g "the second app has a list of its own, in try-out" "$(label "$TWIN_UNIT")" "auto-sec-cage-twin (complain)"
 expect g "the first app's list still refuses" "$(label "$UNIT")" "$PROFILE (enforce)"
+
+# --- l: cage_log_refused_calls: false -----------------------------------------------------
+echo "== l: cage_log_refused_calls: false"
+LOGCALLS=false
+write_vars refuse "$WORK/twin.yml"
+rc=0
+dplay l-plan -e autosec_plan_only=true || rc=$?
+expect l "plan only: ansible-playbook rc" "$rc" 0
+log_has l l-plan "remove: $REFUSED: systemd no longer writes the system calls it refuses into the audit log" "the plan removes auto_sec's setting"
+log_has l l-plan "daemon-reload: systemd (it reads the changed setting in $REFUSED)" "and systemd reads its settings again"
+rc=0
+dplay l-run || rc=$?
+expect l "the run: ansible-playbook rc" "$rc" 0
+expect l "auto_sec's setting is gone" "$(sudo -n ls "$REFUSED" 2>/dev/null | wc -l | tr -d ' ')" 0
+expect l "the first app is untouched" "$(code "http://127.0.0.1:$PORT/")" 200
+# A file of that name that is not auto_sec's: noted, and left alone.
+printf '%s\n' "# a test file of the runner, not auto_sec's" "[Manager]" | sudo -n tee "$REFUSED" >/dev/null
+LOGCALLS=
+write_vars refuse "$WORK/twin.yml"
+rc=0
+dplay l-foreign -e autosec_plan_only=true || rc=$?
+expect l "a file that is not auto_sec's: plan only rc" "$rc" 0
+log_has l l-foreign "$REFUSED is not auto_sec's (no auto_sec header, or not a plain file): auto_sec leaves it alone" "the plan notes the file"
+log_lacks l l-foreign "write: $REFUSED" "the plan does not write it"
+LOGCALLS=false
+write_vars refuse "$WORK/twin.yml"
+rc=0
+dplay l-again || rc=$?
+expect l "with false and that file: ansible-playbook rc" "$rc" 0
+log_has l l-again "12 cage:      no change" "the plan changes nothing"
+expect l "the file that is not auto_sec's is still there" "$(sudo -n head -n 1 "$REFUSED" 2>/dev/null)" "# a test file of the runner, not auto_sec's"
+sudo -n rm -f "$REFUSED"
 
 finish

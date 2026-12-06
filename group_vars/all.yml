@@ -569,6 +569,14 @@ cage_enabled: false
 #   active    false: the files are written, the app is not started.
 #             Default: true
 cage_sites: []
+# true: systemd writes every system call it refuses for a service into the
+# audit log (the call is still refused): what a hole in a caged app tried
+# and could not do. It is one setting for all of systemd
+# (/etc/systemd/system.conf.d/90-auto-sec-refused-calls.conf), so every
+# service started after it logs its refused calls, not only the caged apps.
+# An app that runs already logs them from its next restart. false: auto_sec
+# removes its file again (with cage_enabled: true).
+cage_log_refused_calls: true
 
 # Let's Encrypt registration email for certbot
 letsencrypt_email: "CHANGE_ME@example.com"

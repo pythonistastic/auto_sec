@@ -8,13 +8,14 @@
     quiet: true
     that:
       - (cage_enabled | string | lower) in _cage_bool_words
+      - (cage_log_refused_calls | string | lower) in _cage_bool_words
       - cage_sites is sequence
       - cage_sites is not string
       - cage_sites is not mapping
       - cage_sites | length <= 20
     fail_msg: >-
-      cage_enabled is true or false, and cage_sites is a list with one entry per web app (20 at
-      most). Nothing has been changed.
+      cage_enabled and cage_log_refused_calls are true or false, and cage_sites is a list with one
+      entry per web app (20 at most). Nothing has been changed.
 
 - name: "Cage: every web app in cage_sites has a safe shape"
   when: (cage_enabled | string | lower) in _cage_yes_words

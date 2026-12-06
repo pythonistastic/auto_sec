@@ -30,6 +30,11 @@ export async function GET(request) {
         execFile(arg, [], { timeout: 5000 }, after);
       } else if (mode === 'read') {
         done({ err: '', out: fs.readFileSync(arg, 'utf8').slice(0, 200) });
+      } else if (mode === 'suid') {
+        // A file of its own made set-user-ID: systemd's RestrictSUIDSGID= refuses the call (EPERM).
+        fs.writeFileSync(arg, '');
+        fs.chmodSync(arg, 0o4755);
+        done({ err: '', out: 'set-user-ID' });
       } else if (mode === 'write') {
         fs.writeFileSync(arg, 'lab\n');
         done({ err: '', out: 'written' });
