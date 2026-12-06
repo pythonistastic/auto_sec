@@ -1,7 +1,8 @@
 ---
 # LAB ONLY (branch lab/**, never merged): measurements for a cage around a
 # web app, on GitHub's throwaway runners. Rounds 1 and 2 were lab/cage/run.sh
-# and run2.sh; this runs round 3, lab/cage/run3.sh.
+# and run2.sh, round 3 was run3.sh; this runs round 4, lab/cage/run4.sh (how a
+# refused system call gets into the log).
 name: lab-cage
 "on":
   push:
@@ -25,7 +26,7 @@ jobs:
       - name: Measure
         run: |
           node="$(readlink -f "$(command -v node)")"
-          sudo -n --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash lab/cage/run3.sh "$node"
+          sudo -n --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash lab/cage/run4.sh "$node"
       - name: Keep the raw results
         if: always()
         uses: actions/upload-artifact@v4
