@@ -198,8 +198,10 @@ P_START_BTN="start: $BTN: the listener of the buttons (start at boot) (start)"
 P_START_BTN_AGAIN="start: $BTN: the listener of the buttons (start)"
 P_LISTENS="network-call: from now on, from the server to api.telegram.org: the listener asks whether a button was pressed (one question at a time; Telegram may keep it open for up to 50 seconds, then the next one is asked; outgoing only, no port is opened), answers each press and changes the buttons under that message; and one message says what a pressed button did\""
 P_TEST="network-call: one test message now, from the server to api.telegram.org\""
-# The way up from 0.8.1 has three lines more: the two programs of 0.8.1 are
-# replaced, and the watcher is started again.
+# The way up from 0.8.1 has five lines more: the two programs of 0.8.1 are
+# replaced, and the watcher is started again; since 0.10 the watcher's unit
+# file is replaced too (one more right: it reads the kernel's audit
+# messages), and systemd reads it (a daemon-reload).
 P_SENDER="replace: $BIN\""
 P_WATCHER="replace: $BBIN\""
 P_RESTART_WATCHER="restart: $WUNIT: the break-in watcher (restart)"
@@ -1009,10 +1011,12 @@ case_u() {
   plan_has u u-plan "$P_START_BTN" "... the listener: started, and at every boot"
   plan_has u u-plan "$P_LISTENS" "... the questions to Telegram that begin now"
   plan_has u u-plan "$P_TEST" "... and one test message"
-  plan_has u u-plan "$P_SENDER" "the way up from 0.8.1 adds three lines: the sender's program is replaced"
+  plan_has u u-plan "$P_SENDER" "the way up from 0.8.1 adds five lines: the sender's program is replaced"
   plan_has u u-plan "$P_WATCHER" "... the watcher's program is replaced"
+  plan_has u u-plan "replace: $UD/$WUNIT" "... the watcher's unit file is replaced (0.10: it may read the kernel's audit messages)"
+  plan_has u u-plan "daemon-reload: systemd (a detection unit file changes)" "... systemd reads the changed unit file"
   plan_has u u-plan "$P_RESTART_WATCHER" "... and the watcher is started again"
-  expect u "... and role 08's part of the plan has these 15 lines and no other" "$(plan08 u-plan | wc -l | tr -d ' ')" 15
+  expect u "... and role 08's part of the plan has these 17 lines and no other" "$(plan08 u-plan | wc -l | tr -d ' ')" 17
   log_has u u-plan "$N_ONE_BOT" "the plan's notes say: one bot serves the buttons of one server (N08-15)"
   log_lacks u u-plan "$N_NOBODY" "... an account is named, so no note says that nobody can press (N08-12)"
   log_lacks u u-plan "$N_ONLY_NOTME" "... break-in alerts are on, so no note says that only \"Not me\" will appear (N08-14)"
@@ -1034,7 +1038,8 @@ case_u() {
   plan_has u u-plan-without "$P_RESTART_SENDER" "... the sender is started again"
   plan_has u u-plan-without "$P_RESTART_READER" "... the journal reader"
   plan_has u u-plan-without "$P_RESTART_WATCHER" "... and the watcher"
-  expect u "... three files replaced, three restarts, nothing new written and no unit started for the first time" \
+  plan_has u u-plan-without "replace: $UD/$WUNIT" "... and the watcher's unit file (0.10: it may read the kernel's audit messages)"
+  expect u "... four files replaced, three restarts, nothing new written and no unit started for the first time" \
     "$(plan_count u-plan-without ' replace: ') $(plan_count u-plan-without ' restart: ') $(plan_count u-plan-without ' write: ') $(plan_count u-plan-without ' start: ')" "3 3 0 0"
   plan_lacks u u-plan-without "auto-sec-act" "... no file and no unit of the acting program is in that plan"
   plan_lacks u u-plan-without "auto-sec-buttons" "... nor the listener's unit"
