@@ -446,8 +446,10 @@ _det_breakin_cmd: ["{{ _det_python }}", "-I", "{{ _det_breakin_bin }}"]
 _det_breakin_probe: ["{{ _det_python }}", "-I", "{{ _det_sim_dir }}/breakin", "probe"]
 # The one line the probe prints: a JSON object with exactly the fields ok,
 # proc_events, fanotify (true or false) and why (printable text without
-# quotes), in any order. Another text is not read.
-_det_probe_re: '^[{]("(ok|proc_events|fanotify)": (true|false)|"why": "[] !#-[^-~]{0,300}")(, ("(ok|proc_events|fanotify)": (true|false)|"why": "[] !#-[^-~]{0,300}")){3}[}]$'
+# quotes), in any order, and since 0.10 also audit (true or false: can the
+# audit messages of a web app's cage be read; it does not count for ok).
+# Another text is not read.
+_det_probe_re: '^[{]("(ok|proc_events|fanotify|audit)": (true|false)|"why": "[] !#-[^-~]{0,300}")(, ("(ok|proc_events|fanotify|audit)": (true|false)|"why": "[] !#-[^-~]{0,300}")){3,4}[}]$'
 
 # --- auto_sec 0.1-0.5's audit rules (tasks/legacy.yml, W08-1) --------------
 

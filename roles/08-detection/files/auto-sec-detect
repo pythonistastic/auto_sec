@@ -239,9 +239,10 @@ TEXT_LINES = 60            # lines of that text
 SHORT_MAX = 160            # characters of its one-line form
 # A break-in notice says what it is about (tag). The sender writes the
 # message's first line from it; the rest is the watcher's text. ("act": the
-# result of a pressed button, written by auto-sec-act.)
+# result of a pressed button, written by auto-sec-act. "cage": what the cage
+# of a web app, role 12, reported or refused; it has no button.)
 BREAKIN_HEAD = {"exec": "auto_sec break-in alert", "place": "auto_sec break-in alert",
-                "recon": "auto_sec alert", "info": "auto_sec", "act": "auto_sec"}
+                "recon": "auto_sec alert", "info": "auto_sec", "act": "auto_sec", "cage": "auto_sec cage alert"}
 CUT_LINE = "... (cut here: the notice was longer)"
 
 RE_ACCEPTED = re.compile(
@@ -874,7 +875,7 @@ def last_order():
 
 EMPTY_DAY = {"alerts": 0, "quiet": 0, "by_root": 0, "hook": 0, "journal": 0, "hook_only": 0,
              "journal_only": 0, "hook_failed": 0, "lost": 0, "late": 0,
-             "breakin": 0, "recon": 0, "bad_notice": 0}
+             "breakin": 0, "recon": 0, "bad_notice": 0, "cage": 0}
 
 
 # Every field of a waiting alert, with the value a missing one gets.
@@ -1661,6 +1662,8 @@ class Sender:
                 self.state["day"]["breakin"] += 1
             elif nt["tag"] == "recon":
                 self.state["day"]["recon"] += 1
+            elif nt["tag"] == "cage":
+                self.state["day"]["cage"] += 1      # counted apart: not a break-in alert
             elif nt["tag"] == "act":
                 self.state["buttons"]["pressed"] += 1       # the result of a pressed button: counted apart
         else:
@@ -1684,6 +1687,8 @@ class Sender:
         if self.conf["breakin"]:
             lines.append("- break-in watch: " + breakin_line(self.now()))
             lines.append("- break-in alerts: %d; logins that looked around: %d" % (d["breakin"], d["recon"]))
+        if d["cage"]:
+            lines.append("- messages about what the cage of a web app reported or refused: %d" % d["cage"])
         if self.conf["buttons"]:
             # (the listener counts the presses it refused; what was refused before the last daily message is left out)
             refused = listener_said()["refused"]

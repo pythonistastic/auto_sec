@@ -642,8 +642,9 @@ The limits:
 
 **The trust boundary.**
 
-- The watcher runs as root, with four capabilities and no other (fanotify marks, the
-  process connector, reading every file, reading other processes' `/proc` entries). Its
+- The watcher runs as root, with five capabilities and no other (fanotify marks, the
+  process connector, reading every file, reading other processes' `/proc` entries,
+  reading the kernel's audit messages for what a web app's cage reports). Its
   unit allows no network address family but netlink and UNIX sockets and no IP traffic,
   mounts the system read-only for it, and lets it write only into `/var/spool/auto-sec`
   and `/var/lib/auto-sec/breakin`.

@@ -61,6 +61,12 @@ INFO_TEXT = """Break-in alerts: the learning time is over (7 days).
 auto_sec now knows 213 programs of 41 services. From now on a message comes when a service starts a program it
 never started before."""
 INFO_SHORT = "09:12 UTC break-in alerts: the learning time is over"
+CAGE_TEXT = """The cage of the web app shop would have refused (try-out mode: nothing was stopped):
+- start a program: /usr/bin/dash (3 times)
+3 times in all.
+time: 2026-12-06 09:12 UTC
+If this is the app's normal work, its list needs this. If not, somebody may be using a hole in the app."""
+CAGE_SHORT = "cage shop: would have refused 3 times (dash)"
 # What the watcher says about itself in /var/lib/auto-sec/breakin/status.json.
 WATCH_OK = {"line": "break-in alerts: learning until 2026-12-06 09:12 UTC (213 programs of 41 services known)", "problems": []}
 DOWN = {"error": "URLError", "retry": 0}       # what a send answers while Telegram cannot be reached
@@ -837,6 +843,21 @@ class TestBreakin(Base):
         self.assertEqual((d["breakin"], d["recon"], d["bad_notice"], d["alerts"]), (2, 1, 0, 0))
         self.assertNotIn(TOKEN, "\n".join(self.lab.sent))
 
+    def test_a_cage_notice_has_a_first_line_of_its_own_and_its_own_count(self):
+        """the cage of a web app (0.10): "auto_sec cage alert", counted apart from the break-in alerts, a line in the daily message"""
+        s = self.lab.sender()
+        self.lab.notice("cage", CAGE_TEXT, CAGE_SHORT)
+        self.lab.drain(s, 3)
+        self.assertEqual(self.lab.sent, ["auto_sec cage alert: lab-host\n" + CAGE_TEXT])
+        d = s.state["day"]
+        self.assertEqual((d["cage"], d["breakin"], d["recon"], d["bad_notice"]), (1, 0, 0, 0))
+        self.assertEqual(mod.hint_of("cage", "stop_unit", "auto-sec-cage-shop.service", "", "", 0, ""), None)
+        lines = self.alive(s)
+        self.assertIn("- messages about what the cage of a web app reported or refused: 1", lines)
+        self.assertEqual(s.state["day"]["cage"], 0)                                    # a new day
+        lines = self.alive(s)
+        self.assertFalse([ln for ln in lines if "cage" in ln])                          # none: no line
+
     def test_the_event_file_of_a_notice(self):
         path = self.lab.notice("exec", "T" * 5000, "S" * 2000, why="W" * 2000)
         f, complete, _mtime = mod.parse_event(path)
@@ -1216,7 +1237,7 @@ class TestBreakin(Base):
         self.assertTrue(mod.write_json(os.path.join(self.lab.state_dir, "state.json"), old))
         s = self.lab.sender()
         self.assertEqual(s.state["breakins"], [])
-        self.assertEqual(s.state["day"], dict(old["day"], breakin=0, recon=0, bad_notice=0))
+        self.assertEqual(s.state["day"], dict(old["day"], breakin=0, recon=0, bad_notice=0, cage=0))
         self.assertEqual(s.state["unsent"], dict(old["unsent"], flood_breakin=False, breakin=False))
         for key in ("day_from", "last_alive", "last_sent", "last_event", "last_hook", "fail_since", "fail_why", "alerts",
                     "notices", "said", "started", "installed"):

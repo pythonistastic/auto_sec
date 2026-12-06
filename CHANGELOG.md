@@ -37,8 +37,12 @@ changes. auto_sec is a personal research project, not a production service — s
     is not root's (R12-2, R12-5), when a file of its names is not
     auto_sec's (R12-4), and when AppArmor is off or systemd is older
     than 249 (R12-1).
-  - Not there yet: messages when the list refuses something, apps under
-    pm2, and a run that takes the cage out.
+  - Messages: with the break-in alerts on, the watcher reads the
+    kernel's audit messages (a third source, `CAP_AUDIT_READ`) and tells
+    what a cage reports or refuses ("auto_sec cage alert"), counted per
+    app, not one message per event. `auto-sec-breakin cage` lists them.
+    No button. The plan of role 12 notes when nothing would tell you.
+  - Not there yet: apps under pm2, and a run that takes the cage out.
 
 ## [0.9.0] - 2026-12-02
 

@@ -433,15 +433,19 @@
 
     # The probe's one line is read strictly: one JSON object with exactly
     # the four fields ok, proc_events, fanotify (true or false) and why (a
-    # short text), or it counts as no answer. The reason is host text: it
-    # is shown cut and cleaned.
+    # short text), and audit (true or false) as a fifth one, each field
+    # once, or it counts as no answer. audit does not decide anything here.
+    # The reason is host text: it is shown cut and cleaned.
     - name: "Detection preflight R08-8: the kernel must let auto_sec watch program starts"
       when: _det_breakin_wanted | bool
       ansible.builtin.assert:
         quiet: true
         that:
           - (_det_pf_probe.rc | default(1)) == 0
-          - _det_probe | length == 4
+          - _det_probe | length in [4, 5]
+          - _det_probe | length == (_det_pf_probe.stdout | default('') | regex_findall('"[a-z_]+":') | length)
+          - "'why' in _det_probe"
+          - (_det_probe | length == 4) or ('audit' in _det_probe)
           - (_det_probe.ok | default(false)) is sameas true
           - (_det_probe.proc_events | default(false)) is sameas true
           - (_det_probe.fanotify | default(false)) is sameas true

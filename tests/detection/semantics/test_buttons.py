@@ -809,7 +809,12 @@ class TestSender(Base):
                    ("recon", RECON_TEXT, {"act": "stop_unit", "unit": "web.service"}),
                    ("exec", EXEC_TEXT, {"act": "reboot", "unit": "web.service"}), ("exec", EXEC_TEXT, {"unit": "web.service"}),
                    ("info", INFO_TEXT, {"act": "stop_unit", "unit": "web.service"}),
-                   ("act", "a result", {"act": "stop_unit", "unit": "web.service"})]):
+                   ("act", "a result", {"act": "stop_unit", "unit": "web.service"}),
+                   # what the cage of a web app reports (0.10): only told, never a button
+                   ("cage", "The cage of the web app shop refused:\n- start a program: /usr/bin/dash (1 time)",
+                    {"act": "stop_unit", "unit": "auto-sec-cage-shop.service"}),
+                   ("cage", "The cage of the web app shop refused:\n- network: connect inet stream",
+                    {"act": "not_me", "user": "root", "ses": "12", "app": "4101"})]):
             lab.notice(tag, text, "", **hint)
             lab.drain(s, 2)
             n += 1

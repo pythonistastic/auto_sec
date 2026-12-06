@@ -2084,6 +2084,33 @@ mode 0640 (it stays root's file). No package is installed. No port is
 opened. A file of that name that is not auto_sec's is never replaced
 (R12-4), and an account that exists is never changed (R12-3).
 
+### What the cage tells you
+
+With the break-in alerts on (`detection_enabled: true` and
+`detection_breakin: true`), the watcher reads what the list and systemd
+report and sends it to your Telegram chat. A message looks like this:
+
+```text
+auto_sec cage alert: myserver
+The cage of the web app shop would have refused (try-out mode: nothing was stopped):
+- start a program: /usr/bin/dash (12 times)
+- start a program: /usr/bin/id (12 times)
+24 times in all.
+time: ...
+If this is the app's normal work, its list needs this. If not, somebody may be using a hole in the app.
+```
+
+In `mode: refuse` it says "refused". The first message comes about 20
+seconds after the app's last report (at most a minute after its first);
+what follows is collected and told 10 minutes later, then at most once
+an hour, with counts. Something the app did not do in the last day is
+told sooner, at most 3 times an hour. Two things are only counted, not
+told: the one call a healthy node makes at its start (`clone3`), and the
+files a program merely reads that the app started in try-out mode (its
+start is told, and so is what it starts and writes). Without the break-in alerts the
+plan says that nothing tells you, and the reports stay in the kernel's
+log. `sudo auto-sec-breakin cage` lists what each app's cage reported.
+
 ### The limits, said plainly
 
 1. **Code that runs inside the app can still do what the app does**:
@@ -2096,8 +2123,10 @@ opened. A file of that name that is not auto_sec's is never replaced
 4. **It is per app, and you name the folders.** A rule that is too
    tight breaks a feature until you loosen it. The try-out is there to
    find that out first.
-5. **The list and systemd report to the audit log only.** No message is
-   sent yet when they refuse something.
+5. **The messages need the break-in alerts.** Without them the list
+   and systemd report to the audit log only. In try-out mode a message
+   tells what got through; it did not stop it. Whoever is root can
+   switch the reports off.
 6. **AppArmor must be on** (it is on Ubuntu), and systemd must be 249 or
    newer (Ubuntu 22.04 and later). Otherwise the run stops before it
    changes anything (R12-1).
@@ -2129,8 +2158,6 @@ sudo userdel site-shop
 
 ### Not there yet
 
-- A message when the list refuses something ("tried to start a shell:
-  refused").
 - An app that pm2 starts, kept under pm2.
 - A run that takes the cage out again.
 - Apps in Docker.

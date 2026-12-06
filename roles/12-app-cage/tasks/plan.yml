@@ -450,4 +450,8 @@
                              ~ ': whoever owns them can change them. If that is not meant, give them to root (sudo chown -R root: on them; not on the folders the app may write)') -%}
       {%- endif -%}
       {%- endfor -%}
+      {%- if not ((detection_enabled | default(false) | string | lower) in _cage_yes_words
+                  and (detection_breakin | default(false) | string | lower) in _cage_yes_words) -%}
+      {%- set _ = out.append('nothing tells you what a cage reports or refuses: that needs the break-in alerts of role 08 (detection_enabled: true and detection_breakin: true); without them it is only in the kernel\'s log') -%}
+      {%- endif -%}
       {{ out }}

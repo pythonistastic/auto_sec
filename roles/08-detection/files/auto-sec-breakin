@@ -54,6 +54,20 @@ server does instead. What it finds it gives to the sender
      Keys that a program hands out (AuthorizedKeysCommand) are not
      seen: `status` says so.
   3  a login looks around: many inspection commands within a minute
+  4  the cage of a web app (role 12) refused something, or in try-out
+     mode would have refused it: a program its app started, a file it
+     wrote, a system call systemd refused. Read from the kernel's audit
+     messages (AppArmor's records of the profiles auto-sec-cage-<name>,
+     and systemd's refused system calls). Not one message per event: the
+     first one 20 s after the app's last event (at the latest after 60 s),
+     the next one 10 minutes later, then at most one an hour, each with
+     counts; a kind the app was not told about in 24 hours is told
+     sooner, at most 3 times an hour. Only counted, never told: a healthy
+     node's one refused call at its start (clone3), and what a program
+     that the app started in try-out mode merely reads (its start, and
+     what it starts and writes, are told). Not held back by the learning
+     time. The cage's own unit is left out of "something new": its list
+     is the exact judge there. `cage` shows the log.
 
 A notice can carry a hint for auto_sec's buttons (0.9): the service an
 alert 1 is about, the one new SSH key of an alert 2, the login session
@@ -68,13 +82,18 @@ process connector (netlink) tells about every fork, exec and exit.
 fanotify (FAN_OPEN_EXEC: a notification, not a permission event) hands
 over the file a process opens to run it. Neither can hold up or refuse
 anything: if this program dies, the server runs on as before. The
-service of a process comes from its cgroup.
+service of a process comes from its cgroup. A third source is the
+kernel's audit messages (netlink, the group every reader with
+CAP_AUDIT_READ gets): only received, no rule is set. When it cannot be
+opened (an old kernel, a container) the watcher runs on without it, and
+`status` says so: as a problem when the server has a caged web app.
 
 Commands:
   watch             the service (auto-sec-breakin-watch.service)
   probe             can this kernel be watched? One JSON line, exit 0 or 1
   status [--json]   is it running, is it learning, what does it know
   learned [--json]  which service starts which program (what was learned)
+  cage [--json]     what the cages of web apps reported and refused (the log)
   show ARG...       the line a message would show for this command
   arm               end the learning time now (auto_sec's own tests only)
 
@@ -184,6 +203,10 @@ More limits, for whoever reads this file to get around it:
   - Two starts of one process in the same instant can be told apart
     only by the dynamic loader between them: the name of the first can
     then be wrong. Every file of both is still judged.
+  - What a cage in try-out mode lets through is told, not stopped. A
+    cage's messages say what the kernel reported; a report the kernel
+    dropped (too many at once) is counted and said, not named. Whoever
+    is root can switch the reports off.
 
 Trust: it runs as root and reads the kernel's notifications, /proc and
 the host's files. What it reads there (a command line, a file's name, an
@@ -1796,6 +1819,16 @@ NL_HEAD = 16 + 20                          # struct nlmsghdr, struct cn_msg
 SO_RCVBUFFORCE = 33
 RCVBUF = 8 << 20
 
+# The third source: the kernel's audit messages, as the kernel hands them to everybody who
+# may read them (a netlink group; it needs CAP_AUDIT_READ). Each datagram: struct nlmsghdr
+# (16 bytes, its type is the record's type), then the record's text.
+NETLINK_AUDIT = 9
+AUDIT_GROUP = 1                            # AUDIT_NLGRP_READLOG: "read the log"
+AUDIT_AVC = 1400                           # AppArmor's records
+AUDIT_SECCOMP = 1326                       # a system call that seccomp (systemd's limits) refused or wrote down
+AUDIT_MOST = 512                           # datagrams read in one round; the rest waits for the next round
+AUDIT_SIZE = 16384                         # one datagram (the kernel's records are 8970 bytes at most)
+
 # File systems no program can be run from.
 SKIP_FS = words("proc sysfs cgroup cgroup2 devpts securityfs debugfs tracefs bpf pstore configfs fusectl mqueue "
                 "hugetlbfs autofs binfmt_misc efivarfs nsfs rpc_pipefs selinuxfs")
@@ -1876,6 +1909,224 @@ def parse_mounts(text, options=False):
     return out
 
 
+# ================================================================ the audit messages
+# What a cage of a web app (role 12) reports or refuses. An app <name> runs under the
+# AppArmor profile auto-sec-cage-<name>; what a program started there does is reported under
+# a child of it (auto-sec-cage-<name>//null-/usr/bin/dash). systemd's limits refuse system
+# calls and write each one down (type 1326; subj= is the AppArmor label). Records of any
+# other profile or label are left alone. A record is read strictly: whatever does not fit
+# the shape below is ignored.
+CAGE_APP = re.compile(r"^auto-sec-cage-([a-z][a-z0-9-]{0,19})$")
+AUDIT_HEAD = re.compile(r"^audit\([0-9]{1,12}\.[0-9]{1,6}:[0-9]{1,20}\): ([^\n]*)$")
+AUDIT_FIELD = re.compile(r'([a-z][a-z0-9_]{0,30})=(?:"([^"]*)"|([^ "]*))(?: +|$)')
+# Values the kernel writes as bare hex when they hold a blank, a quote or a character that
+# is not printable (a file's name, a program's name); quoted they are plain.
+AUDIT_HEX = words("name comm exe profile target peer peer_label label info srcname operation class capname")
+HEXTEXT = re.compile(r"^(?:[0-9A-F]{2}){1,4096}$")
+# systemd's refused calls. The fields after subj= are fixed, and none of them can hold a
+# blank or a quote: the end of the line is read, so that whatever a child profile's name
+# holds between subj= and pid= cannot forge them.
+SECCOMP_LINE = re.compile(
+    r"^auid=[0-9]{1,10} uid=[0-9]{1,10} gid=[0-9]{1,10} ses=[0-9]{1,10} subj=([^ ]{1,4096})(?: .*?)?"
+    r" pid=[0-9]{1,10} comm=(?:\"[^\"]*\"|[0-9A-F]+|\(null\)) exe=(?:\"[^\"]*\"|[0-9A-F]+|\(null\))"
+    r" sig=[0-9]{1,5} arch=([0-9a-f]{1,8}) syscall=([0-9]{1,6}) compat=[0-9] ip=0x[0-9a-f]{1,16} code=0x([0-9a-f]{1,8})$")
+SECCOMP_ERRNO = 0x50000                    # refused with an error: what systemd's limits do
+SECCOMP_FINE = (0x7ffc0000, 0x7fff0000)    # only written down, or let through: not refused
+# The system calls by number, from the kernel's own headers (generated from
+# x86_64-linux-gnu/asm/unistd_64.h and asm-generic/unistd.h; "-" = no call of that number).
+SYSCALLS_X86_64 = (
+    "read write open close stat fstat lstat poll lseek mmap mprotect munmap brk rt_sigaction rt_sigprocmask "
+    "rt_sigreturn ioctl pread64 pwrite64 readv writev access pipe select sched_yield mremap msync mincore madvise "
+    "shmget shmat shmctl dup dup2 pause nanosleep getitimer alarm setitimer getpid sendfile socket connect accept "
+    "sendto recvfrom sendmsg recvmsg shutdown bind listen getsockname getpeername socketpair setsockopt "
+    "getsockopt clone fork vfork execve exit wait4 kill uname semget semop semctl shmdt msgget msgsnd msgrcv "
+    "msgctl fcntl flock fsync fdatasync truncate ftruncate getdents getcwd chdir fchdir rename mkdir rmdir creat "
+    "link unlink symlink readlink chmod fchmod chown fchown lchown umask gettimeofday getrlimit getrusage sysinfo "
+    "times ptrace getuid syslog getgid setuid setgid geteuid getegid setpgid getppid getpgrp setsid setreuid "
+    "setregid getgroups setgroups setresuid getresuid setresgid getresgid getpgid setfsuid setfsgid getsid capget "
+    "capset rt_sigpending rt_sigtimedwait rt_sigqueueinfo rt_sigsuspend sigaltstack utime mknod uselib "
+    "personality ustat statfs fstatfs sysfs getpriority setpriority sched_setparam sched_getparam "
+    "sched_setscheduler sched_getscheduler sched_get_priority_max sched_get_priority_min sched_rr_get_interval "
+    "mlock munlock mlockall munlockall vhangup modify_ldt pivot_root _sysctl prctl arch_prctl adjtimex setrlimit "
+    "chroot sync acct settimeofday mount umount2 swapon swapoff reboot sethostname setdomainname iopl ioperm "
+    "create_module init_module delete_module get_kernel_syms query_module quotactl nfsservctl getpmsg putpmsg "
+    "afs_syscall tuxcall security gettid readahead setxattr lsetxattr fsetxattr getxattr lgetxattr fgetxattr "
+    "listxattr llistxattr flistxattr removexattr lremovexattr fremovexattr tkill time futex sched_setaffinity "
+    "sched_getaffinity set_thread_area io_setup io_destroy io_getevents io_submit io_cancel get_thread_area "
+    "lookup_dcookie epoll_create epoll_ctl_old epoll_wait_old remap_file_pages getdents64 set_tid_address "
+    "restart_syscall semtimedop fadvise64 timer_create timer_settime timer_gettime timer_getoverrun timer_delete "
+    "clock_settime clock_gettime clock_getres clock_nanosleep exit_group epoll_wait epoll_ctl tgkill utimes "
+    "vserver mbind set_mempolicy get_mempolicy mq_open mq_unlink mq_timedsend mq_timedreceive mq_notify "
+    "mq_getsetattr kexec_load waitid add_key request_key keyctl ioprio_set ioprio_get inotify_init "
+    "inotify_add_watch inotify_rm_watch migrate_pages openat mkdirat mknodat fchownat futimesat newfstatat "
+    "unlinkat renameat linkat symlinkat readlinkat fchmodat faccessat pselect6 ppoll unshare set_robust_list "
+    "get_robust_list splice tee sync_file_range vmsplice move_pages utimensat epoll_pwait signalfd timerfd_create "
+    "eventfd fallocate timerfd_settime timerfd_gettime accept4 signalfd4 eventfd2 epoll_create1 dup3 pipe2 "
+    "inotify_init1 preadv pwritev rt_tgsigqueueinfo perf_event_open recvmmsg fanotify_init fanotify_mark "
+    "prlimit64 name_to_handle_at open_by_handle_at clock_adjtime syncfs sendmmsg setns getcpu process_vm_readv "
+    "process_vm_writev kcmp finit_module sched_setattr sched_getattr renameat2 seccomp getrandom memfd_create "
+    "kexec_file_load bpf execveat userfaultfd membarrier mlock2 copy_file_range preadv2 pwritev2 pkey_mprotect "
+    "pkey_alloc pkey_free statx io_pgetevents rseq - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - "
+    "- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - "
+    "- - - - pidfd_send_signal io_uring_setup io_uring_enter io_uring_register open_tree move_mount fsopen "
+    "fsconfig fsmount fspick pidfd_open clone3 close_range openat2 pidfd_getfd faccessat2 process_madvise "
+    "epoll_pwait2 mount_setattr quotactl_fd landlock_create_ruleset landlock_add_rule landlock_restrict_self "
+    "memfd_secret process_mrelease futex_waitv set_mempolicy_home_node cachestat fchmodat2 map_shadow_stack "
+    "futex_wake futex_wait futex_requeue statmount listmount lsm_get_self_attr lsm_set_self_attr lsm_list_modules")
+SYSCALLS_AARCH64 = (
+    "io_setup io_destroy io_submit io_cancel io_getevents setxattr lsetxattr fsetxattr getxattr lgetxattr "
+    "fgetxattr listxattr llistxattr flistxattr removexattr lremovexattr fremovexattr getcwd lookup_dcookie "
+    "eventfd2 epoll_create1 epoll_ctl epoll_pwait dup dup3 fcntl inotify_init1 inotify_add_watch inotify_rm_watch "
+    "ioctl ioprio_set ioprio_get flock mknodat mkdirat unlinkat symlinkat linkat renameat umount2 mount "
+    "pivot_root nfsservctl statfs fstatfs truncate ftruncate fallocate faccessat chdir fchdir chroot fchmod "
+    "fchmodat fchownat fchown openat close vhangup pipe2 quotactl getdents64 lseek read write readv writev "
+    "pread64 pwrite64 preadv pwritev sendfile pselect6 ppoll signalfd4 vmsplice splice tee readlinkat newfstatat "
+    "fstat sync fsync fdatasync sync_file_range timerfd_create timerfd_settime timerfd_gettime utimensat acct "
+    "capget capset personality exit exit_group waitid set_tid_address unshare futex set_robust_list "
+    "get_robust_list nanosleep getitimer setitimer kexec_load init_module delete_module timer_create "
+    "timer_gettime timer_getoverrun timer_settime timer_delete clock_settime clock_gettime clock_getres "
+    "clock_nanosleep syslog ptrace sched_setparam sched_setscheduler sched_getscheduler sched_getparam "
+    "sched_setaffinity sched_getaffinity sched_yield sched_get_priority_max sched_get_priority_min "
+    "sched_rr_get_interval restart_syscall kill tkill tgkill sigaltstack rt_sigsuspend rt_sigaction "
+    "rt_sigprocmask rt_sigpending rt_sigtimedwait rt_sigqueueinfo rt_sigreturn setpriority getpriority reboot "
+    "setregid setgid setreuid setuid setresuid getresuid setresgid getresgid setfsuid setfsgid times setpgid "
+    "getpgid getsid setsid getgroups setgroups uname sethostname setdomainname getrlimit setrlimit getrusage "
+    "umask prctl getcpu gettimeofday settimeofday adjtimex getpid getppid getuid geteuid getgid getegid gettid "
+    "sysinfo mq_open mq_unlink mq_timedsend mq_timedreceive mq_notify mq_getsetattr msgget msgctl msgrcv msgsnd "
+    "semget semctl semtimedop semop shmget shmctl shmat shmdt socket socketpair bind listen accept connect "
+    "getsockname getpeername sendto recvfrom setsockopt getsockopt shutdown sendmsg recvmsg readahead brk munmap "
+    "mremap add_key request_key keyctl clone execve mmap fadvise64 swapon swapoff mprotect msync mlock munlock "
+    "mlockall munlockall mincore madvise remap_file_pages mbind get_mempolicy set_mempolicy migrate_pages "
+    "move_pages rt_tgsigqueueinfo perf_event_open accept4 recvmmsg - - - - - - - - - - - - - - - - wait4 "
+    "prlimit64 fanotify_init fanotify_mark name_to_handle_at open_by_handle_at clock_adjtime syncfs setns "
+    "sendmmsg process_vm_readv process_vm_writev kcmp finit_module sched_setattr sched_getattr renameat2 seccomp "
+    "getrandom memfd_create bpf execveat userfaultfd membarrier mlock2 copy_file_range preadv2 pwritev2 "
+    "pkey_mprotect pkey_alloc pkey_free statx io_pgetevents rseq kexec_file_load - - - - - - - - - - - - - - - - "
+    "- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - "
+    "- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - "
+    "- - - - - pidfd_send_signal io_uring_setup io_uring_enter io_uring_register open_tree move_mount fsopen "
+    "fsconfig fsmount fspick pidfd_open clone3 close_range openat2 pidfd_getfd faccessat2 process_madvise "
+    "epoll_pwait2 mount_setattr quotactl_fd landlock_create_ruleset landlock_add_rule landlock_restrict_self "
+    "memfd_secret process_mrelease futex_waitv set_mempolicy_home_node cachestat fchmodat2 map_shadow_stack "
+    "futex_wake futex_wait futex_requeue statmount listmount lsm_get_self_attr lsm_set_self_attr lsm_list_modules")
+SYSCALLS = {0xc000003e: SYSCALLS_X86_64.split(" "), 0xc00000b7: SYSCALLS_AARCH64.split(" ")}
+# A healthy node makes this one call at every start (Ubuntu 24.04): the C library tries clone3
+# first, systemd answers "not there" (RestrictNamespaces=), and it falls back. Only counted.
+QUIET_CALL = "clone3"
+# A file operation that writes or changes: by its operation, or by a letter of its requested mask.
+WRITE_OPS = words("mknod mkdir rmdir unlink rename_src rename_dest link truncate chmod chown setattr")
+WRITE_MASK = frozenset("wacdkl")
+
+
+def audit_record(data):
+    """One datagram of the audit messages -> (type, text), or None. The text ends at the first
+    NUL; a datagram without the netlink header, or a far too long one, is no record."""
+    if not 16 < len(data) <= AUDIT_SIZE:
+        return None
+    kind = struct.unpack_from("=H", data, 4)[0]
+    return kind, data[16:].split(b"\0", 1)[0].decode("ascii", "replace").strip("\n ")
+
+
+def audit_fields(text):
+    """The fields of a record, read from left to right: name -> value. The first field of a name
+    wins, and a word that is no field is skipped: a value cannot hold a blank or a quote (the
+    kernel writes such a value as hex), so no value can forge a field."""
+    fields, pos = {}, 0
+    while pos < len(text) and len(fields) < 60:
+        m = AUDIT_FIELD.match(text, pos)
+        if m is None:
+            blank = text.find(" ", pos)
+            if blank < 0:
+                break
+            pos = blank + 1
+            continue
+        name, value = m.group(1), m.group(2)
+        if value is None:
+            value = m.group(3)
+            if name in AUDIT_HEX and HEXTEXT.match(value):
+                value = bytes.fromhex(value).decode("utf-8", "replace")
+        fields.setdefault(name, value)
+        pos = m.end()
+    return fields
+
+
+def cage_of(label):
+    """The app's name of an AppArmor profile or label, or "": auto-sec-cage-<name>, also with a
+    child behind it (//null-/usr/bin/dash)."""
+    m = CAGE_APP.match(label.split("//", 1)[0])
+    return m.group(1) if m else ""
+
+
+def syscall_name(arch, number):
+    table = SYSCALLS.get(arch, ())
+    return table[number] if number < len(table) and table[number] != "-" else ""
+
+
+def file_what(op, fields):
+    """What a file record is about, in plain words."""
+    name = safe(fields.get("name", ""), 100)
+    if op in WRITE_OPS or set(fields.get("requested_mask", "")) & WRITE_MASK:
+        return "write: " + name
+    if "r" in fields.get("requested_mask", ""):
+        return "read: " + name
+    return ("%s: %s" % (op, name)) if name else op
+
+
+def cage_event(kind, text):
+    """A record of the audit messages -> ("cage", app, verdict, what), ("cage_quiet", app), or
+    None for every record that is not about a cage. verdict: "refused", or "allowed" (the cage
+    is in try-out mode and would have refused it)."""
+    m = AUDIT_HEAD.match(text)
+    if m is None:
+        return None
+    rest = m.group(1)
+    if kind == AUDIT_AVC:
+        f = audit_fields(rest)
+        verdict = {"DENIED": "refused", "ALLOWED": "allowed"}.get(f.get("apparmor"))
+        app = cage_of(f.get("profile", ""))
+        op = safe(f.get("operation", ""), 40)
+        if not verdict or not app or not op:
+            return None
+        cls = f.get("class", "")
+        if op == "exec":
+            what = "start a program: " + safe(f.get("name", "?"), 100)
+        elif op == "capable" or cls == "cap":
+            what = "use a root right: " + safe(f.get("capname") or "capability " + f.get("capability", "?"), 40)
+        elif cls == "net":
+            parts = [f.get(k, "") for k in ("family", "sock_type")]
+            if f.get("faddr"):
+                parts.append("to %s port %s" % (f.get("faddr"), f.get("fport", "?")))
+            what = safe("network: %s %s" % (op, " ".join(p for p in parts if p)), 120)
+        elif cls == "file" or (not cls and "name" in f):
+            what = file_what(op, f)
+            if "//" in f.get("profile", "") and not what.startswith("write: "):
+                # A program the app started in try-out mode runs under a child profile with no
+                # list at all: every library and file it opens is reported. Its start was told,
+                # and so is what it starts and writes; what it only reads is counted.
+                return "cage_quiet", app
+        else:
+            other = f.get("name") or f.get("peer") or ""
+            what = safe("%s: %s" % (op, other) if other else op, 100)
+        return "cage", app, verdict, what
+    if kind == AUDIT_SECCOMP:
+        m = SECCOMP_LINE.match(rest)
+        if m is None:
+            return None
+        app = cage_of(m.group(1))
+        code = int(m.group(4), 16)
+        if not app or code in SECCOMP_FINE:
+            return None
+        number = int(m.group(3))
+        name = syscall_name(int(m.group(2), 16), number)
+        if name == QUIET_CALL and code == SECCOMP_ERRNO:
+            return "cage_quiet", app
+        what = "system call " + (name or "number %d" % number)
+        if code != SECCOMP_ERRNO:
+            what += " (the program was ended or interrupted)"
+        return "cage", app, "refused", what
+    return None
+
+
 def load_libc():
     """The C library, for the two fanotify calls Python has no function for."""
     try:
@@ -1915,7 +2166,8 @@ def hear(sock, child, wait):
 
 
 class Kernel:
-    """The two sources, opened. It only receives: nothing here can hold up or refuse a program."""
+    """The sources, opened: the two that are needed, and the audit messages, which are not. It
+    only receives: nothing here can hold up or refuse a program."""
 
     def __init__(self):
         self.me = os.getpid()
@@ -1925,6 +2177,58 @@ class Kernel:
         self.marks = 0          # file systems that have a mark
         self.failed = []        # file systems that could not get one: "mount point (type: why)"
         self.own = []           # FUSE file systems that an account mounted itself: never marked (their mount points)
+        self.audit = None       # the audit messages (what a cage reports or refuses), when they can be read,
+        self.audit_why = "not opened"   # and why not, when they cannot
+
+    def open_audit(self):
+        """The kernel's audit messages: the group "read the log" (CAP_AUDIT_READ). Every listener
+        gets every message; nothing is asked of the kernel, and no rule is set."""
+        s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_AUDIT)
+        try:
+            for opt in (SO_RCVBUFFORCE, socket.SO_RCVBUF):
+                try:
+                    s.setsockopt(socket.SOL_SOCKET, opt, RCVBUF)
+                    break
+                except OSError:
+                    pass
+            s.bind((0, AUDIT_GROUP))
+            s.setblocking(False)
+        except BaseException:
+            s.close()
+            raise
+        self.audit, self.audit_why = s, ""
+
+    def read_audit(self, most=AUDIT_MOST):
+        """The audit messages that wait now, as tuples: only those of the kernel itself (sender
+        0), and of those only the records about a cage. When the kernel dropped messages
+        (ENOBUFS) that is one tuple. A source that breaks is closed: the watcher goes on
+        without it."""
+        out = []
+        for _ in range(most):
+            try:
+                data, sender = self.audit.recvfrom(AUDIT_SIZE)
+            except (BlockingIOError, InterruptedError):
+                break
+            except OSError as exc:
+                if exc.errno == errno.ENOBUFS:
+                    out.append(("audit_lost",))
+                    continue
+                self.close_audit(why_not(exc))
+                break
+            if not isinstance(sender, tuple) or not sender or sender[0] != 0:
+                continue                                       # not the kernel: anybody may send to this socket
+            if len(data) < 16 or struct.unpack_from("=H", data, 4)[0] not in (AUDIT_AVC, AUDIT_SECCOMP):
+                continue                                       # a record of another type (a server can write many): not even read
+            rec = audit_record(data)
+            ev = cage_event(*rec) if rec else None
+            if ev:
+                out.append(ev)
+        return out
+
+    def close_audit(self, why):
+        if self.audit is not None:
+            self.audit.close()
+        self.audit, self.audit_why = None, why
 
     def open_proc(self, wait=2.0):
         """Subscribe to the process connector, and make sure the kernel really sends: it must say
@@ -2000,12 +2304,17 @@ class Kernel:
         self.marks, self.failed, self.own = len(done), sorted(failed.values()), sorted(own)
 
     def open(self):
-        """Both sources. Raises OSError when this kernel cannot be watched."""
+        """Both sources. Raises OSError when this kernel cannot be watched. The audit messages
+        are opened too, when they can be: without them the watcher runs as before."""
         self.open_fan()
         if self.mark(H("/"), FAN_MARK_FILESYSTEM) and self.mark("/", FAN_MARK_FILESYSTEM):
             raise OSError(ctypes.get_errno(), "fanotify_mark")
         self.open_proc()
         self.mark_mounts()
+        try:
+            self.open_audit()
+        except OSError as exc:
+            self.audit_why = why_not(exc)
 
     @staticmethod
     def take(fd):
@@ -2070,6 +2379,7 @@ class Kernel:
         if self.fan >= 0:
             os.close(self.fan)
             self.fan = -1
+        self.close_audit("closed")
 
 
 # ========================================================================= /proc
@@ -2192,7 +2502,11 @@ CONTAINER = re.compile(r"^(?:(?:docker|libpod|cri-containerd|crio)-.*\.scope|mac
 RUNTIME = re.compile(r"^(?:docker|containerd|k3s.*|kubelet|rke2-.*|crio|podman.*|lxc.*|lxd.*|snap\.lxd\..*|snap\.docker\..*"
                      r"|snap\.microk8s\..*|libvirtd|systemd-nspawn@.*)\.service$")
 # Left out of "something new" (a dangerous sign still counts): auto_sec's own
-# units, and the updaters, which start new programs all the time.
+# units, and the updaters, which start new programs all the time. auto_sec's own
+# units include the cage of a web app (role 12, auto-sec-cage-<name>.service): for
+# it the cage's list is the exact judge, with nothing to learn. Every program its
+# app starts that is not node is outside that list, and the cage reports it (see
+# class Cage). The dangerous signs still count for it, as for every service.
 LEFT_OUT = ("auto-sec-*", "autosec-*", "cve-watch.*",
             "apt-daily.service", "apt-daily-upgrade.service", "unattended-upgrades.service", "packagekit.service",
             "snapd.service", "snapd.*.service", "dpkg-db-backup.service", "update-notifier-download.service",
@@ -4974,6 +5288,266 @@ class Places:
             self.save()
 
 
+# ========================================================================= cages
+CAGE_QUIET = 20                # the first message about an app goes out 20 s after its last event,
+CAGE_MOST = 60                 # at the latest 60 s after its first one;
+CAGE_FOLLOW = 600              # what comes after a message waits 10 minutes for the next one,
+CAGE_HOUR = 3600               # and after that an hour, for as long as it goes on
+CAGE_TEST = (5, 15, 30, 60)    # the same four with test_mode (auto_sec's own live test need not wait)
+CAGE_NEWS = 3                  # a kind not told in 24 hours breaks that wait, at most 3 times an hour per app
+CAGE_NEWS_SPAN = 3600
+CAGE_APPS = 20                 # apps kept
+CAGE_WAIT_KINDS = 40           # kinds in one collection (more are counted)
+CAGE_KEPT = 100                # kinds kept per app in cage.json (the oldest makes room)
+CAGE_LINES = 8                 # lines of one part of a message
+VERDICTS = ("refused", "allowed")
+VERDICT_WORDS = {"refused": "refused", "allowed": "let through"}
+CAGE_RANK = ("start a program:", "system call ", "use a root right:", "network:", "write:")
+CAGE_HEAD = {"refused": "The cage of the web app %s refused:",
+             "allowed": "The cage of the web app %s would have refused (try-out mode: nothing was stopped):"}
+CAGE_TAIL = {"refused": "Your app tried what its cage does not allow. If the app does not do this in its normal work, "
+                        "somebody may be trying a hole in it.",
+             "allowed": "If this is the app's normal work, its list needs this. If not, somebody may be using a hole "
+                        "in the app."}
+CAGE_UNIT = re.compile(r"^auto-sec-cage-[a-z][a-z0-9-]{0,19}\.service$")
+
+
+def times(n):
+    return "1 time" if n == 1 else "%d times" % n
+
+
+def cage_rank(what):
+    """The order of the lines of a message: program starts and system calls first, reads last."""
+    for n, prefix in enumerate(CAGE_RANK):
+        if what.startswith(prefix):
+            return n
+    return 6 if what.startswith("read:") else 5
+
+
+def caged_apps():
+    """Is there a caged web app on this server (a unit of role 12)?"""
+    try:
+        return any(CAGE_UNIT.match(name) for name in os.listdir(H("/etc/systemd/system")))
+    except OSError:
+        return False
+
+
+class Cage:
+    """What the cage of a web app (role 12) reports or refuses: the kernel's audit messages,
+    counted per app and told in a bounded rhythm. Not one message per event:
+
+      - the first message about an app goes out 20 s after its last event, at the latest
+        60 s after its first one
+      - after a message what follows is collected: the next message comes 10 minutes later
+        (if anything came), after that at most one an hour, each with the count since the
+        message before, for as long as it goes on (an hour without a message ends that)
+      - a kind the app was not told about in the last 24 hours breaks that wait (the 20 s /
+        60 s rule again), at most 3 times an hour per app
+
+    It only tells. The verdict is the kernel's: "refused", or "allowed" when the cage is in
+    try-out mode (the kernel let it through, and would have refused it). The messages do not
+    depend on the learning time. cage.json keeps the log (`auto-sec-breakin cage`) and
+    what waits: a watcher that is killed loses nothing and says nothing twice."""
+
+    def __init__(self, conf, out, now=time.time):
+        self.out, self.now = out, now
+        self.quiet, self.most, self.follow, self.hour = CAGE_TEST if conf.get("test_mode") else (
+            CAGE_QUIET, CAGE_MOST, CAGE_FOLLOW, CAGE_HOUR)
+        self.file = os.path.join(P(STATE), "cage.json")
+        self.apps = {}           # name -> {"kinds", "wait", "said", "series", "news"}
+        self.lost = 0            # times the kernel dropped messages since the last message: said in the next one
+        self.count = {"events": 0, "said": 0, "quiet": 0, "lost": 0}
+        self.dirty = False
+        self.save_now = False
+        self.load()
+
+    @staticmethod
+    def new_app():
+        return {"kinds": {}, "wait": None, "said": 0, "series": 0, "news": []}
+
+    def load(self):
+        """cage.json, with the limits. Whatever does not fit is left out; a damaged file starts empty."""
+        data = read_json(self.file, {})
+        apps = data.get("apps") if isinstance(data.get("apps"), dict) else {}
+        for name, a in apps.items():
+            if len(self.apps) >= CAGE_APPS:
+                break
+            if not isinstance(name, str) or not CAGE_APP.match("auto-sec-cage-" + name) or not isinstance(a, dict):
+                continue
+            app = self.new_app()
+            for k in a.get("kinds", ()) if isinstance(a.get("kinds"), list) else ():
+                if isinstance(k, dict) and k.get("verdict") in VERDICTS and isinstance(k.get("what"), str) and \
+                        safe(k["what"], 160) and len(app["kinds"]) < CAGE_KEPT:
+                    app["kinds"][(k["verdict"], safe(k["what"], 160))] = {
+                        "n": max(0, int(num(k.get("n")))), "first": num(k.get("first")), "last": num(k.get("last")),
+                        "told": num(k.get("told"))}
+            w = a.get("wait")
+            if isinstance(w, dict) and isinstance(w.get("items"), list):
+                items = {}
+                for it in w["items"]:
+                    if isinstance(it, list) and len(it) == 3 and it[0] in VERDICTS and isinstance(it[1], str) \
+                            and safe(it[1], 160) and len(items) < CAGE_WAIT_KINDS:
+                        items[(it[0], safe(it[1], 160))] = max(1, int(num(it[2])))
+                if items:
+                    app["wait"] = {"first": num(w.get("first")), "last": num(w.get("last")), "items": items, "over": set(),
+                                   "more_kinds": max(0, int(num(w.get("more_kinds")))),
+                                   "more_n": max(0, int(num(w.get("more_n")))), "fresh": w.get("fresh") is True}
+            app["said"] = num(a.get("said"))
+            app["series"] = max(0, int(num(a.get("series"))))
+            app["news"] = [num(t) for t in a.get("news", ()) if num(t)][-CAGE_NEWS:] if isinstance(a.get("news"), list) else []
+            self.apps[name] = app
+        self.lost = max(0, int(num(data.get("lost"))))
+
+    def save(self):
+        apps = {}
+        for name, app in self.apps.items():
+            w = app["wait"]
+            apps[name] = {
+                "kinds": [dict(v, verdict=k[0], what=k[1]) for k, v in app["kinds"].items()],
+                "wait": None if w is None else {"first": w["first"], "last": w["last"], "fresh": w["fresh"],
+                                                "items": [[k[0], k[1], n] for k, n in w["items"].items()],
+                                                "more_kinds": w["more_kinds"], "more_n": w["more_n"]},
+                "said": app["said"], "series": app["series"], "news": app["news"]}
+        self.save_now = False
+        if write_json(self.file, {"v": 1, "lost": self.lost, "apps": apps}):
+            self.dirty = False
+            return True
+        return False
+
+    def app(self, name, now):
+        """The collection of an app; a new app may push out the one that was quiet the longest
+        (not one whose message still waits)."""
+        app = self.apps.get(name)
+        if app is None:
+            if len(self.apps) >= CAGE_APPS:
+                idle = [n for n, a in self.apps.items() if a["wait"] is None]
+                if not idle:
+                    return None
+                del self.apps[min(idle, key=lambda n: max([k["last"] for k in self.apps[n]["kinds"].values()] or [0]))]
+            app = self.apps[name] = self.new_app()
+        return app
+
+    def feed(self, ev):
+        """One tuple of Kernel.read_audit."""
+        now = self.now()
+        if ev[0] == "audit_lost":
+            self.count["lost"] += 1
+            self.lost += 1
+            self.dirty = True
+            return
+        self.count["events"] += 1
+        if ev[0] == "cage_quiet":
+            self.count["quiet"] += 1
+            return
+        _, name, verdict, what = ev
+        app = self.app(name, now)
+        if app is None:
+            return
+        key = (verdict, what)
+        kinds = app["kinds"]
+        k = kinds.get(key)
+        if k is None:
+            if len(kinds) >= CAGE_KEPT:
+                del kinds[min(kinds, key=lambda x: kinds[x]["last"])]
+            k = kinds[key] = {"n": 0, "first": now, "last": now, "told": 0}
+        k["n"] += 1
+        k["last"] = now
+        w = app["wait"]
+        if w is None:
+            if app["said"] and not 0 <= now - app["said"] < self.hour:
+                app["said"], app["series"] = 0, 0              # quiet for an hour: what comes now starts anew
+            w = app["wait"] = {"first": now, "last": now, "items": {}, "over": set(), "more_kinds": 0, "more_n": 0,
+                               "fresh": False}
+        w["last"] = now
+        if key in w["items"]:
+            w["items"][key] += 1
+        elif len(w["items"]) < CAGE_WAIT_KINDS:
+            w["items"][key] = 1
+        else:
+            w["more_n"] += 1
+            if key not in w["over"] and len(w["over"]) < 5000:
+                w["over"].add(key)
+                w["more_kinds"] += 1
+        if not 0 <= now - k["told"] < DAY:
+            w["fresh"] = True
+        self.dirty = True
+
+    def flush(self, now, everything=False):
+        """Send the messages that are due (everything: the watcher stops)."""
+        for name, app in list(self.apps.items()):
+            w = app["wait"]
+            if w is None:
+                continue
+            # Never in the middle of a burst: also a message whose wait is over goes out
+            # only when its app was quiet for 20 s, or its first event is 60 s old.
+            quick = now - w["last"] >= self.quiet or now - w["first"] >= self.most
+            if not app["said"]:
+                due = quick
+            else:
+                due = quick and now >= app["said"] + (self.follow if app["series"] <= 1 else self.hour)
+                if not due and quick and w["fresh"]:
+                    news = [t for t in app["news"] if 0 <= now - t < CAGE_NEWS_SPAN]
+                    if len(news) < CAGE_NEWS:
+                        due = True
+                        news.append(now)
+                    app["news"] = news
+            if due or everything or now < w["first"] or now < app["said"]:     # (or the clock was set back)
+                self.send(name, app, w, now)
+
+    def send(self, name, app, w, now):
+        lines, said, names = [], [], []
+        total = sum(w["items"].values()) + w["more_n"]
+        if app["said"]:
+            lines.append("It goes on: %d more since the message of %s."
+                         % (total, time.strftime("%H:%M UTC", time.gmtime(app["said"]))))
+        for verdict in VERDICTS:
+            keys = sorted((k for k in w["items"] if k[0] == verdict), key=lambda k: cage_rank(k[1]))
+            if not keys:
+                continue
+            n = sum(w["items"][k] for k in keys)
+            lines.append(CAGE_HEAD[verdict] % name)
+            lines += ["- %s (%s)" % (k[1], times(w["items"][k])) for k in keys[:CAGE_LINES]]
+            rest = keys[CAGE_LINES:]
+            if rest:
+                lines.append("... and %d more kinds (%s)" % (len(rest), times(sum(w["items"][k] for k in rest))))
+            lines.append("%s in all." % times(n).capitalize())
+            said.append("%s %s" % ("would have refused" if verdict == "allowed" else "refused", times(n)))
+            for k in keys:
+                obj = k[1].split(": ", 1)[1] if ": " in k[1] else k[1].split(" (", 1)[0].split(" ")[-1]
+                short = safe(os.path.basename(obj.rstrip("/")) or obj, 30)
+                if short and short not in names:
+                    names.append(short)
+        if w["more_kinds"]:
+            lines.append("... and %d more kinds (%s) that this message has no room for"
+                         % (w["more_kinds"], times(w["more_n"])))
+        lines.append("time: " + both_times(w["first"]))
+        lines += [CAGE_TAIL[v] for v in VERDICTS if any(k[0] == v for k in w["items"])]
+        if self.lost:
+            lines.append("The kernel dropped some of its reports (%s) because they came too fast: there may have been "
+                         "more." % times(self.lost))
+            self.lost = 0
+        short = "cage %s: %s (%s%s)" % (name, ", ".join(said), ", ".join(names[:3]), ", ..." if len(names) > 3 else "")
+        self.out.put("cage", "\n".join(lines), short, w["first"])
+        for k in w["items"]:
+            if k in app["kinds"]:
+                app["kinds"][k]["told"] = now
+        app["said"], app["series"], app["wait"] = now, app["series"] + 1, None
+        self.count["said"] += 1
+        self.dirty = self.save_now = True
+
+
+def cage_log():
+    """cage.json as `auto-sec-breakin cage` shows it: per app its kinds, the newest first."""
+    cage = Cage({}, None)
+    out = []
+    for name in sorted(cage.apps):
+        kinds = sorted(cage.apps[name]["kinds"].items(), key=lambda kv: -kv[1]["last"])
+        out.append({"app": plain(name, 30), "times": sum(v["n"] for _, v in kinds), "kinds": [
+            {"verdict": VERDICT_WORDS[k[0]], "what": plain(k[1], 160), "count": int(v["n"]), "first": int(v["first"]),
+             "last": int(v["last"])} for k, v in kinds]})
+    return out, cage
+
+
 # ==================================================================== the watcher
 class Watcher:
     """The service. The kernel's tuples go in, notices for the sender come out."""
@@ -4988,9 +5562,10 @@ class Watcher:
         self.judge = Judge(conf, self.tracker, self.net, self.out, now)
         self.recon = Recon(self.sessions, self.tracker, self.out, now) if conf["recon"] else None
         self.places = Places(self.sessions, self.out, now, FIRST_QUIET_TEST if conf["test_mode"] else FIRST_QUIET)
+        self.cage = Cage(conf, self.out, now)
         self.count = {"execs": 0, "service": 0, "session": 0, "user": 0, "container": 0, "other": 0, "unknown": 0,
                       "errors": 0}
-        self.due = {"second": 0.0, "beat": 0.0, "status": 0.0, "save": 0.0, "places": self.started + 5,
+        self.due = {"second": 0.0, "beat": 0.0, "status": 0.0, "save": 0.0, "cage_save": 0.0, "places": self.started + 5,
                     "mounts": self.started + 60}
         self.dropped = []       # when the kernel dropped notifications (the last hour)
         self.logged = 0.0
@@ -5028,6 +5603,15 @@ class Watcher:
             self.feed(ev)
         for ev in messages:
             self.feed(ev)
+        if getattr(kernel, "audit", None) is not None:        # the third source, when it is there
+            for ev in kernel.read_audit():
+                self.feed_cage(ev)
+
+    def feed_cage(self, ev):
+        try:
+            self.cage.feed(ev)
+        except Exception as exc:  # noqa: BLE001
+            self.oops("an audit message", exc)
 
     def on_exec(self, rec):
         if rec.get("late"):
@@ -5065,6 +5649,7 @@ class Watcher:
             self.judge.tick(now)
             if self.recon is not None:
                 self.recon.tick(now)
+            self.cage.flush(now)
             self.out.retry()
             self.tracker.tidy()
             if self.every("beat", 5, now):
@@ -5079,6 +5664,8 @@ class Watcher:
                 kernel.mark_mounts()
             if self.judge.save_now or (self.judge.known.dirty and self.every("save", 30, now)):
                 self.judge.save()
+            if self.cage.save_now or (self.cage.dirty and self.every("cage_save", 30, now)):
+                self.cage.save()
             if self.every("status", 30, now):
                 write_json(os.path.join(P(STATE), "status.json"), self.status(kernel))
         except Exception as exc:  # noqa: BLE001
@@ -5088,8 +5675,11 @@ class Watcher:
         """The service stops: say what still waits, and save."""
         now = self.now()
         self.judge.flush(now, everything=True)
+        self.cage.flush(now, everything=True)
         self.out.retry()
         self.judge.save()
+        if self.cage.dirty:
+            self.cage.save()
         if self.places.base["t"]:
             self.places.save()
         write_json(os.path.join(P(STATE), "status.json"), self.status(kernel))
@@ -5112,7 +5702,18 @@ class Watcher:
                        % (known.pairs, len(known.units), known.full))
         if self.places.problem:
             out.append(self.places.problem)
+        why = self.audit_off(kernel)
+        if why and caged_apps():
+            # a caged web app is here: its owner believes they would be told what its cage refuses
+            out.append("the kernel's audit messages cannot be read (%s): no message about a cage" % safe(why, 100))
         return out
+
+    @staticmethod
+    def audit_off(kernel):
+        """Why the audit messages are not read, or "" (they are, or this is no real kernel)."""
+        if kernel is None or not hasattr(kernel, "audit") or kernel.audit is not None:
+            return ""
+        return kernel.audit_why or "not opened"
 
     def status(self, kernel=None):
         """What status.json holds: read by `status`, by the sender's daily message and by the checker."""
@@ -5136,6 +5737,14 @@ class Watcher:
             notes.append("the SSH server asks a program for keys (AuthorizedKeysCommand): keys from that program are not watched")
         if self.conf["odd"]:
             notes.append("odd values in %s, the defaults are used for: %s" % (CONF, ", ".join(self.conf["odd"])))
+        off = self.audit_off(kernel)
+        if off and not caged_apps():
+            notes.append("the kernel's audit messages cannot be read (%s): a cage of a web app (role 12) would not be told"
+                         % safe(off, 100))
+        if kernel is None or not hasattr(kernel, "audit"):
+            cage = ""
+        else:
+            cage = "on" if kernel.audit is not None else "off: " + safe(off, 100)
         if not self.conf["recon"]:
             recon = "off (the setting)"
         elif not self.sessions.have:
@@ -5154,7 +5763,7 @@ class Watcher:
             "places": len(self.places.base["files"]), "places_last": int(self.places.base["t"]),
             "quiet_changes": ["%s: %s" % (time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(t)), text)
                               for t, text in self.places.base["quiet"][-20:]],
-            "problems": self.problems(kernel, now), "notes": notes, "recon": recon,
+            "problems": self.problems(kernel, now), "notes": notes, "recon": recon, "cage": cage,
             "test_mode": self.conf["test_mode"], "line": status_line(armed, known.armed_at, self.judge.learn_until(),
                                                                      known.pairs, len(known.units)),
             "counts": dict(self.count, signs=self.judge.count["signs"], new=self.judge.count["new"],
@@ -5169,7 +5778,9 @@ class Watcher:
                            places_quiet=self.places.count["quiet"], places_told=self.places.count["told"],
                            package_changes=self.places.count["package"], place_errors=self.places.count["errors"],
                            greeting=self.recon.count["greeting"] if self.recon is not None else 0,
-                           logins_said=self.recon.count["said"] if self.recon is not None else 0),
+                           logins_said=self.recon.count["said"] if self.recon is not None else 0,
+                           cage_events=self.cage.count["events"], cage_said=self.cage.count["said"],
+                           cage_quiet=self.cage.count["quiet"], cage_lost=self.cage.count["lost"]),
         }
 
 
@@ -5200,8 +5811,9 @@ def why_not(exc):
 
 def cmd_probe():
     """Can this kernel be watched? Both sources are opened and closed again; nothing is read,
-    written or left behind."""
-    out = {"ok": False, "proc_events": False, "fanotify": False, "why": ""}
+    written or left behind. "audit": can the audit messages be read too (what a cage of a web
+    app reports or refuses)? That one does not count for "ok": the watcher runs without it."""
+    out = {"ok": False, "proc_events": False, "fanotify": False, "audit": False, "why": ""}
     why = []
     kernel = Kernel()
     try:
@@ -5220,6 +5832,11 @@ def cmd_probe():
         out["proc_events"] = True
     except OSError as exc:
         why.append("process events: " + why_not(exc))
+    try:
+        kernel.open_audit()
+        out["audit"] = True
+    except OSError:
+        pass
     kernel.close()
     out["ok"] = out["proc_events"] and out["fanotify"]
     out["why"] = safe("; ".join(why), 200)
@@ -5240,13 +5857,18 @@ def cmd_watch(conf):
         return 1
     watcher = Watcher(conf)
     watcher.start(kernel)
-    log("watcher started: %s, %d file system(s) watched%s%s" % (
+    audit = getattr(kernel, "audit", None)
+    log("watcher started: %s, %d file system(s) watched%s, audit messages: %s%s" % (
         "learning until " + stamp(watcher.judge.learn_until()) if not watcher.judge.known.armed_at else "on",
         kernel.marks, ", %d could not be watched" % len(kernel.failed) if kernel.failed else "",
+        "on" if audit is not None else "off (%s)" % getattr(kernel, "audit_why", "?"),
         "; TEST MODE" if conf["test_mode"] else ""))
     poll = select.poll()
     poll.register(kernel.nl.fileno(), select.POLLIN)
     poll.register(kernel.fan, select.POLLIN)
+    audit_fd = audit.fileno() if audit is not None else -1
+    if audit_fd >= 0:
+        poll.register(audit_fd, select.POLLIN)
     busy, code = False, 0
     try:
         while not STOP:
@@ -5256,6 +5878,10 @@ def cmd_watch(conf):
             signal.alarm(STUCK)
             poll.poll(0 if busy else 1000)
             watcher.turn(kernel)
+            if audit_fd >= 0 and kernel.audit is None:     # the audit source broke: the watcher goes on without it
+                poll.unregister(audit_fd)
+                audit_fd = -1
+                log("the audit messages cannot be read any more (%s)" % kernel.audit_why)
             watcher.tick(kernel)
             busy = watcher.places.step()                       # a look at the places goes on in small steps
     except OSError as exc:
@@ -5323,6 +5949,7 @@ def cmd_status(conf, as_json):
         "places": int(num(st.get("places"))), "places_last": int(num(st.get("places_last"))),
         "quiet_changes": texts("quiet_changes", 20), "problems": problems, "notes": texts("notes", 10),
         "recon": plain(st.get("recon", "") if isinstance(st.get("recon"), str) else ""),
+        "cage": plain(st.get("cage", "") if isinstance(st.get("cage"), str) else ""),
         "test_mode": conf["test_mode"],
         "counts": {plain(k, 40): int(num(v)) for k, v in st["counts"].items()} if isinstance(st.get("counts"), dict) else {},
     }
@@ -5358,6 +5985,13 @@ def cmd_status(conf, as_json):
     print("places:        %d files watched, last look %s; %d package change(s) not sent"
           % (out["places"], stamp(out["places_last"]), c.get("package_changes", 0)))
     print("logins:        a login that looks around: %s" % (out["recon"] or "not known"))
+    if out["cage"] == "on":
+        cage = "on: %d report(s) of a cage, %d message(s), %d only counted%s (the log: auto-sec-breakin cage)" % (
+            c.get("cage_events", 0), c.get("cage_said", 0), c.get("cage_quiet", 0),
+            ", the kernel dropped reports %d time(s)" % c["cage_lost"] if c.get("cage_lost", 0) else "")
+    else:
+        cage = out["cage"] or "not known"
+    print("cages:         what the cage of a web app reports or refuses: %s" % cage)
     print("last alert:    %s" % stamp(out["last_alert"]))
     for text in out["quiet_changes"]:
         print("quiet change:  " + text)
@@ -5393,6 +6027,23 @@ def cmd_learned(as_json):
             print("  ... and %d more" % item["more"])
     if out["more_services"]:
         print("... and %d more services" % out["more_services"])
+    return 0
+
+
+def cmd_cage(as_json):
+    """What the cages of web apps (role 12) reported and refused: the log in cage.json."""
+    apps, cage = cage_log()
+    if as_json:
+        print(json.dumps({"apps": apps, "lost": cage.lost}, sort_keys=True))
+        return 0
+    if not apps:
+        print("no cage has reported anything (%s/cage.json is empty or not there)" % STATE)
+        return 0
+    for app in apps:
+        print("the web app %s: %s in all" % (app["app"], times(app["times"])))
+        for k in app["kinds"]:
+            print("  %-11s %6d  %s  (first %s, last %s)" % (k["verdict"], k["count"], k["what"], stamp(k["first"]),
+                                                          stamp(k["last"])))
     return 0
 
 
@@ -5432,6 +6083,8 @@ def main(argv):
         return cmd_status(conf, "--json" in args)
     if cmd == "learned":
         return cmd_learned("--json" in args)
+    if cmd == "cage":
+        return cmd_cage("--json" in args)
     if cmd == "arm":
         return cmd_arm(conf)
     log("unknown command")

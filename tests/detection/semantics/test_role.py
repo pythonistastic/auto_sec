@@ -1521,6 +1521,10 @@ def a13_breakin_plan(ctx):
           and r3.has(BK_UNIT) and diff(before, snap(L)) == [] and lab.calls() == [] and ctx.sink.new() == []
           and bool(pid) and r3.plan_id() == pid, (r3.rc, pid, r3.plan_id(), diff(before, snap(L)), r3.n[-500:]))
     lab.probes()
+    r4 = lab.play(v, args=["--check"], env={"LAB_PROBE": "old"})
+    check(WHO, "a13 R08-8: the probe's answer without the field audit (as before 0.10) still counts as a yes",
+          r4.rc == 0 and r4.has("Check mode: the real run writes") and diff(before, snap(L)) == [], (r4.rc, r4.n[-500:]))
+    lab.probes()
 
     # R08-8: the kernel says no, or the probe's answer is not one
     jv = bk(ctx)
@@ -1545,7 +1549,7 @@ def a13_breakin_plan(ctx):
     r = refused("a reason made of braces is shown as text, never run as a template", "braces",
                 [head + "?? 7 * 7 ?? and ?% raw %?)"])
     check(WHO, "a13 ... no brace of it is in the output", "{{ 7" not in r.log and "49 and" not in r.log)
-    for mode, what in (("short", "a JSON line without the probe's four fields"), ("twice", "a line that says no and then yes"),
+    for mode, what in (("short", "a JSON line without the probe's fields"), ("twice", "a line that says no and then yes"),
                        ("rc", "a yes line from a probe that failed (exit 1)")):
         refused(what + " counts as no answer", mode, [head + "the probe gave no usable answer, exit code %d)" % (1 if mode == "rc" else 0)])
     eq(WHO, "a13 after all refusals the lab tree is unchanged", diff(before, snap(L)), [])

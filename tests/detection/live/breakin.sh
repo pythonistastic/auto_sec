@@ -690,7 +690,7 @@ case_a() {
   # (lists are compared word by word, in sorted order: systemd prints them in an order of its own)
   for kv in "ProtectSystem=strict" "SystemCallArchitectures=native" "MemoryMax=209715200" "Restart=always" \
             "RestrictAddressFamilies=AF_NETLINK AF_UNIX" "IPAddressDeny=0.0.0.0/0 ::/0" \
-            "CapabilityBoundingSet=cap_dac_read_search cap_net_admin cap_sys_admin cap_sys_ptrace" \
+            "CapabilityBoundingSet=cap_audit_read cap_dac_read_search cap_net_admin cap_sys_admin cap_sys_ptrace" \
             "ReadWritePaths=$BSTATE /var/spool/auto-sec"; do
     p=${kv%%=*}
     w=${kv#*=}
@@ -700,8 +700,8 @@ case_a() {
   if [ -z "$bad" ]; then pass a "the watcher's unit runs with the protections of its unit file (22 settings, systemctl show)"
   else fail a "the watcher's unit: systemd shows these settings otherwise than its unit file:$bad"; fi
   pid=$(systemctl show -p MainPID --value "$WUNIT")
-  expect a "the running watcher has four capabilities left and no other (CapBnd)" \
-    "$(sudo -n awk '/^CapBnd:/ { print $2 }' "/proc/$pid/status" 2>/dev/null)" 0000000000281004
+  expect a "the running watcher has five capabilities left and no other (CapBnd)" \
+    "$(sudo -n awk '/^CapBnd:/ { print $2 }' "/proc/$pid/status" 2>/dev/null)" 0000002000281004
 
   st=$(breakin status --json 2>/dev/null)
   expect a "auto-sec-breakin status: on, learning, test mode" \

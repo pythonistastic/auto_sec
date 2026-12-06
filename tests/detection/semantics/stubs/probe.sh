@@ -9,9 +9,10 @@
 # no (test_role.py uses exactly that for one of its R08-8 checks). This
 # stub answers what a kernel that allows both answers, or what $LAB_PROBE
 # says:
-#   ok (or not set)  the yes line, exit 0
+#   ok (or not set)  the yes line (with "audit", as since 0.10), exit 0
+#   old              the yes line of 0.8/0.9 (without "audit"), exit 0
 #   no               a kernel without fanotify, exit 1
-#   short            a JSON line without the probe's four fields, exit 0
+#   short            a JSON line without the probe's fields, exit 0
 #   twice            a line that names "ok" twice (no, then yes), exit 0
 #   text             a line that is not JSON, exit 0
 #   rc               the yes line, but exit 1
@@ -19,12 +20,13 @@
 #   $LAB_SD/probe.calls  one line per call
 echo probe >> "${LAB_SD:?}/probe.calls"
 case ${LAB_PROBE:-ok} in
-  ok) echo '{"fanotify": true, "ok": true, "proc_events": true, "why": ""}' ;;
+  ok) echo '{"audit": true, "fanotify": true, "ok": true, "proc_events": true, "why": ""}' ;;
+  old) echo '{"fanotify": true, "ok": true, "proc_events": true, "why": ""}' ;;
   no)
     echo '{"fanotify": false, "ok": false, "proc_events": true, "why": "fanotify: ENOSYS (this kernel does not have it)"}'
     exit 1 ;;
   short) echo '{"ok": true}' ;;
-  twice) echo '{"ok": false, "ok": true, "proc_events": true, "fanotify": true}' ;;
+  twice) echo '{"ok": false, "ok": true, "proc_events": true, "fanotify": true, "why": ""}' ;;
   text) echo 'ok: the kernel can be watched' ;;
   rc)
     echo '{"fanotify": true, "ok": true, "proc_events": true, "why": ""}'

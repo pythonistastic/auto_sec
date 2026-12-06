@@ -32,6 +32,18 @@
 #   l  cage_log_refused_calls: false: the plan removes auto_sec's setting
 #      and the run does; a file of that name that is not auto_sec's is
 #      only noted, and left alone
+#   m  the messages (0.10), in two halves. After r: role 08 with the
+#      break-in alerts and a fake Telegram on this runner
+#      (tests/detection/fake_telegram.py through the CI-only switch
+#      autosec_ci_detect_api, with test_mode: short waits); in try-out the
+#      hole starts a command: ONE message "auto_sec cage alert" that names
+#      the app, says "would have refused" and the program with a count; the
+#      call systemd refuses is named as refused; 30 commands in a row are
+#      not 30 messages; `auto-sec-breakin cage` and status. After f: in
+#      refuse mode the hole's command is told as refused, and a healthy
+#      restart of the app sends no message (node's clone3 is only counted).
+#      The plan of role 12 notes, before, that nothing tells what a cage
+#      reports, and no longer once the break-in alerts are on.
 set -u -o pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
@@ -66,6 +78,15 @@ ARMED=/etc/ci-cage-test-hole     # the hole of the test site answers only while 
 ENVF=$SITE/.env.local            # the test site's settings file: a test word, no real secret
 SECRETS='[.env.local]'           # the field secrets of the first app
 BUILD_ENV=(env "PATH=$NODEDIR:/usr/sbin:/usr/bin:/sbin:/bin" HOME=/root NEXT_TELEMETRY_DISABLED=1)
+SINK=$LOGS/sink                  # part m: the fake Telegram's messages, kept with the logs
+SINK_PID=""
+DETECT_VARS=""                   # part m: role 08's values, once the break-in alerts are on (kept for every later run)
+BBIN=/usr/local/sbin/auto-sec-breakin
+CAGE_NOTE="nothing tells you what a cage reports or refuses"
+
+# shellcheck disable=SC2329  # called by the EXIT trap
+cleanup() { [ -z "$SINK_PID" ] || kill "$SINK_PID" 2>/dev/null; }
+trap cleanup EXIT
 
 dplay() { play "$@" --tags cage; }
 code() { curl -s -o /dev/null -m 15 -w '%{http_code}' "$1"; }
@@ -173,6 +194,7 @@ write_vars() { # mode [a file with more entries for cage_sites]
           mode: $1
 EOF
   if [ -n "${2:-}" ]; then cat "$2" >>"$WORK/vars.yml"; fi
+  if [ -n "$DETECT_VARS" ]; then cat "$DETECT_VARS" >>"$WORK/vars.yml"; fi
   write_inv "$HOST" "$WORK/vars.yml"
 }
 twin_entry() { # port
@@ -191,6 +213,48 @@ nothing_there() { # case
 build() { # log-name
   (cd "$SITE" && sudo -n "${BUILD_ENV[@]}" "$NODE" node_modules/next/dist/bin/next build) >"$LOGS/$1.log" 2>&1
 }
+# part m (the messages): helpers taken from tests/detection/live/breakin.sh
+breakin() { sudo -n /usr/bin/python3 -I "$BBIN" "$@"; }
+jpick() { # key...: a value of the JSON on stdin ("" when it is not there)
+  python3 -c 'import json, sys
+try:
+    d = json.load(sys.stdin)
+except ValueError:
+    d = {}
+for k in sys.argv[1:]:
+    d = d.get(k, "") if isinstance(d, dict) else ""
+print(d)' "$@" 2>/dev/null
+}
+bget() { breakin status --json 2>/dev/null | jpick "$@"; }     # a value of `auto-sec-breakin status --json`
+int_of() { local v=${1%.*}; if [[ $v =~ ^[0-9]+$ ]]; then echo "$v"; else echo 0; fi; }
+msg_count() { if [ -f "$SINK/messages" ]; then wc -l <"$SINK/messages" | tr -d ' '; else echo 0; fi; }
+new_msgs() { # base: the messages after number <base>, one per line (" | " for a line break)
+  tail -n "+$(( $1 + 1 ))" "$SINK/messages" 2>/dev/null | python3 -c 'import json, sys
+for ln in sys.stdin:
+    if ln.strip():
+        print(json.loads(ln)["text"].replace("\n", " | "))'
+}
+cage_msgs() { new_msgs "$1" | grep -E '^auto_sec cage alert: ' | grep -F 'the web app shop' || true; }   # base
+expect_msg() { # case what base regex [fixed-string] [seconds]: a new message matches, within 45 s (or seconds)
+  local i=0 got limit=${6:-45}
+  while :; do
+    got=$(new_msgs "$3" | grep -E -- "$4" | { if [ -n "${5:-}" ]; then grep -F -- "$5"; else cat; fi; } | head -n 1)
+    if [ -n "$got" ]; then
+      pass "$1" "$2 [after $i s]"
+      return 0
+    fi
+    [ "$i" -lt "$limit" ] || break
+    sleep 1
+    i=$((i + 1))
+  done
+  fail "$1" "$2 (in $limit s no new message matches /$4/${5:+ with \"$5\"}; new: $(new_msgs "$3" | head -n 4 | cut -c1-400 | paste -sd'#' -))"
+  return 1
+}
+dash_times() { # base: the sum of the counts of "start a program: /usr/bin/dash" in the cage messages since then
+  cage_msgs "$1" | grep -o -E 'start a program: /usr/bin/dash \([0-9]+ times?\)' | grep -o -E '[0-9]+' \
+    | awk '{ n += $1 } END { print n + 0 }'
+}
+mplay() { play "$@" --tags detection; }
 
 # --- setup ---------------------------------------------------------------------------
 echo "== setup"
@@ -245,6 +309,7 @@ for s in "user: create system user $ACCT (no login shell) for the web app shop" 
 done
 log_lacks p p-plan "cannot be read by the app's account" "no note about a settings file: the one there is in secrets"
 log_lacks p p-plan "of the app are not root's" "no note about files that are not root's: there are none"
+log_has p p-plan "$CAGE_NOTE" "the plan notes that nothing tells what the cage reports (no break-in alerts yet)"
 nothing_there p
 rc=0
 dplay p-check --check || rc=$?
@@ -309,6 +374,64 @@ expect r "a second run: ansible-playbook rc" "$rc" 0
 log_has r r-again "12 cage:      no change" "a second run plans no change"
 expect r "a second run changes nothing" "$(changed_tasks r-again | tr '\n' ';')" ""
 
+# --- m: the messages, in try-out ------------------------------------------------------
+echo "== m: the messages (try-out)"
+# The fake Telegram. Its token is read from its own file: no token is written here.
+token=$(sed -n 's/^TEST_TOKEN = "\(.*\)"$/\1/p' "$ROOT/tests/detection/fake_telegram.py")
+[ -n "$token" ] || die "no TEST_TOKEN in tests/detection/fake_telegram.py"
+mkdir -p "$SINK"
+python3 "$ROOT/tests/detection/fake_telegram.py" --dir "$SINK" --port 0 >/dev/null 2>&1 &
+SINK_PID=$!
+for _ in $(seq 30); do [ -s "$SINK/port" ] && break; sleep 0.5; done
+[ -s "$SINK/port" ] || die "the fake Telegram did not start"
+# The unit this job runs in (GitHub's agent) starts shells and curl all day:
+# it goes on the ignore list, as in breakin.sh. The daily message: 12 hours
+# from now, so it never falls into the test.
+myunit=$(tr '/' '\n' </proc/self/cgroup | grep -m 1 -E '^[A-Za-z0-9@._:-]{1,120}\.service$' || true)
+DETECT_VARS=$WORK/detect.yml
+cat >"$DETECT_VARS" <<EOF
+      autosec_ci_detect_api: "http://127.0.0.1:$(cat "$SINK/port")"
+      telegram_bot_token: "$token"
+      telegram_chat_id: "-100123"
+      detection_enabled: true
+      detection_heartbeat_time: "$(date -d '+12 hours' +%H:%M)"
+      detection_breakin: true
+      detection_breakin_ignore_units: [${myunit:+"$myunit"}]
+EOF
+write_vars report
+rc=0
+mplay m-detect || rc=$?
+expect m "role 08 with the break-in alerts: ansible-playbook rc" "$rc" 0
+on=""
+for _ in $(seq 60); do on=$(bget cage); [ "$on" = on ] && break; sleep 1; done
+expect m "the watcher reads the kernel's audit messages (status: cage on)" "$on" on
+sleep 3
+base=$(msg_count)
+expect m "try-out: the hole still runs a command" "$(hole sh id)" "as $ACCT"
+expect m "try-out: the call systemd refuses" "$(hole suid "$SITE/.next/cache/ci-suid")" EPERM
+sudo -n rm -f "$SITE/.next/cache/ci-suid"
+expect_msg m "one cage message names the app, says 'would have refused' and the program, with a count" "$base" \
+  '^auto_sec cage alert: .*The cage of the web app shop would have refused \(try-out mode: nothing was stopped\): \| (- [^|]*\| )*- start a program: /usr/bin/dash \([0-9]+ times?\)' "" 60
+expect_msg m "the call systemd refused is named as refused" "$base" \
+  '^auto_sec cage alert: .*The cage of the web app shop refused: \| (- [^|]*\| )*- system call (chmod|fchmod|fchmodat|fchmodat2) \(' "" 90
+expect m "the first command was told once, not once per record" "$(cage_msgs "$base" | grep -c -F 'would have refused' || true)" 1
+info m "the messages: $(cage_msgs "$base" | cut -c1-500 | paste -sd'#' -)"
+# 30 commands in a row: what follows a message is collected (the next one
+# comes 30 s later in test mode), so not 30 messages
+sleep 35
+base=$(msg_count)
+for _ in $(seq 30); do hole sh id >/dev/null; done
+sleep 50
+n=$(cage_msgs "$base" | grep -c . || true)
+if [ "$n" -ge 1 ] && [ "$n" -le 2 ]; then pass m "30 commands: $n message(s), not 30"; else fail m "30 commands: 1 or 2 messages (got $n)"; fi
+t=$(dash_times "$base")
+if [ "$t" -ge 30 ]; then pass m "... and they count the 30 starts of dash ($t)"; else fail m "... and they count the 30 starts of dash (got $t)"; fi
+case $(breakin cage 2>/dev/null) in
+  *"the web app shop: "*"let through"*"start a program: /usr/bin/dash"*) pass m "auto-sec-breakin cage lists what was counted" ;;
+  *) fail m "auto-sec-breakin cage lists what was counted (got '$(breakin cage 2>&1 | head -n 4 | paste -sd'#' -)')" ;;
+esac
+expect m "status: the cage line says on" "$(breakin status 2>/dev/null | grep -c -E '^cages: +.*: on: ')" 1
+
 # --- f: mode refuse --------------------------------------------------------------------
 echo "== f: mode refuse"
 write_vars refuse
@@ -324,6 +447,7 @@ for s in "replace: $PROFILE_FILE: the short list of the web app shop (it refuses
   log_has f f-plan "$s" "the plan says '${s:0:60}...'"
 done
 log_lacks f f-plan "start: $UNIT" "the plan starts nothing"
+log_lacks f f-plan "$CAGE_NOTE" "with the break-in alerts on (part m) the plan has no note that nothing tells"
 expect f "plan only changed nothing: the list is still in try-out" "$(label "$UNIT")" "$PROFILE (complain)"
 t0=$(date +%s)
 rc=0
@@ -355,6 +479,25 @@ dplay f-again || rc=$?
 expect f "a second run: ansible-playbook rc" "$rc" 0
 log_has f f-again "12 cage:      no change" "a second run plans no change"
 expect f "a second run changes nothing" "$(changed_tasks f-again | tr '\n' ';')" ""
+
+# --- m: the messages, in refuse mode ----------------------------------------------------
+echo "== m: the messages (refuse)"
+# Part f's refused commands have been told by now (a kind it has not told
+# yet goes out within 15 s, a known one within 60 s in test mode).
+expect_msg m "refuse: the refused command line is told as refused" "$base" \
+  '^auto_sec cage alert: .*The cage of the web app shop refused: \| (- [^|]*\| )*- start a program: /usr/bin/dash \(' "" 120
+# A healthy restart: node asks for clone3, which systemd answers with an
+# error (ENOSYS): counted, never told. Wait first until nothing waits.
+sleep 70
+quiet0=$(int_of "$(bget counts cage_quiet)")
+base=$(msg_count)
+sudo -n systemctl restart "$UNIT"
+if answers "$PORT"; then pass m "the app answers after a restart"; else fail m "the app answers after a restart"; fi
+pages m
+sleep 75
+n=$(cage_msgs "$base" | grep -c . || true)
+if [ "$n" = 0 ]; then pass m "a healthy restart and the app's normal pages: no cage message (in 75 s)"; else fail m "a healthy restart and the app's normal pages: no cage message (got $n: $(cage_msgs "$base" | head -n 2 | cut -c1-400 | paste -sd'#' -))"; fi
+info m "node's clone3 calls that were only counted at the restart: $(( $(int_of "$(bget counts cage_quiet)") - quiet0 ))"
 
 # --- b: a new build -------------------------------------------------------------------
 echo "== b: root builds the app again"

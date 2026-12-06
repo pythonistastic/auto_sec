@@ -37,9 +37,11 @@ SystemCallArchitectures=native
 # It talks to the kernel only: no internet address family, and no IP traffic at all.
 RestrictAddressFamilies=AF_NETLINK AF_UNIX
 IPAddressDeny=any
-# The four rights it needs, and no other: fanotify marks, the process
-# connector, reading every file, reading other processes' /proc entries.
-CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+# The five rights it needs, and no other: fanotify marks, the process
+# connector, reading every file, reading other processes' /proc entries,
+# and reading the kernel's audit messages (CAP_AUDIT_READ: what the cage of
+# a web app reports or refuses; it only reads them and sets no rule).
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_AUDIT_READ
 MemoryMax=200M
 ReadWritePaths=/var/spool/auto-sec /var/lib/auto-sec/breakin
 
