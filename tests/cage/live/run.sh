@@ -83,6 +83,9 @@ SINK_PID=""
 DETECT_VARS=""                   # part m: role 08's values, once the break-in alerts are on (kept for every later run)
 BBIN=/usr/local/sbin/auto-sec-breakin
 CAGE_NOTE="nothing tells you what a cage reports or refuses"
+# The CI-only switch autosec_ci_detect_api (part m: the fake Telegram) works
+# only with this in the environment of ansible-playbook (role 08, vars.yml).
+export AUTOSEC_CI_DETECT=fake-telegram
 
 # shellcheck disable=SC2329  # called by the EXIT trap
 cleanup() { [ -z "$SINK_PID" ] || kill "$SINK_PID" 2>/dev/null; }
