@@ -326,6 +326,8 @@ _det_kept:
       - watch.alive
       - arm.request
       - arm.request.new
+      - cage.json
+      - cage.json.new
   # The buttons (0.9). An order and a record are named after a code of 32
   # hex digits.
   - dir: "{{ _det_orders }}"
