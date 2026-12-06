@@ -1040,7 +1040,7 @@ case_u() {
   plan_has u u-plan-without "$P_RESTART_WATCHER" "... and the watcher"
   plan_has u u-plan-without "replace: $UD/$WUNIT" "... and the watcher's unit file (0.10: it may read the kernel's audit messages)"
   expect u "... four files replaced, three restarts, nothing new written and no unit started for the first time" \
-    "$(plan_count u-plan-without ' replace: ') $(plan_count u-plan-without ' restart: ') $(plan_count u-plan-without ' write: ') $(plan_count u-plan-without ' start: ')" "3 3 0 0"
+    "$(plan_count u-plan-without ' replace: ') $(plan_count u-plan-without ' restart: ') $(plan_count u-plan-without ' write: ') $(plan_count u-plan-without ' start: ')" "4 3 0 0"
   plan_lacks u u-plan-without "auto-sec-act" "... no file and no unit of the acting program is in that plan"
   plan_lacks u u-plan-without "auto-sec-buttons" "... nor the listener's unit"
   plan_lacks u u-plan-without "$ORDERS" "... nor a folder of the buttons"
