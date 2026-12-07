@@ -38,6 +38,15 @@
 #           leave the cage out stop at pre-task 2 with R12-9 (no
 #           connection); all with cage_enabled false and --tags cage
 #           passes
+#       s31-s36  the cage's settings (role 12, vars.yml): cage_enabled or
+#           cage_log_refused_calls that is not true or false, or a
+#           cage_sites that is a word (s31); cage_enabled true with an
+#           empty cage_sites (s32); one entry per message, each wrong in
+#           one way, two runs (s33a-b); the wrong pairs: a name twice, two
+#           apps with one account, a dir inside another app's dir (s34):
+#           each stops at pre-task 2 (no connection) and shows the
+#           message; cage_enabled false: the entries are not checked (s35);
+#           one entry with every field, all right, passes (s36)
 #   p*  the plan summary (tests/site/semantics/plan.yml) with fixture facts
 #       p1  the canary: every line, "no change", no approval needed
 #       p2-p5  same input: same id; a changed note: same id; a changed item
@@ -50,6 +59,8 @@
 #       p15-p16 not selected by --tags; ssh_hardening_enabled false
 #       p17-p18 a note of role 01 (N01-R1, N01-R2): shown, not part of the
 #           id, no approval needed; not shown when the tags leave role 01 out
+#       p19 a boot link (do: enable) is "set to start at boot" in the
+#           totals, not a service (re)started
 #       x1  the canary's plan id is the same on every ansible-core
 #   q*  role 02's plan lines (plan02.yml, a fake getent): keys present or
 #       missing, deploy's key after role 01 creates it, a linked ~/.ssh, the
@@ -248,6 +259,112 @@ for PB in "${ANSIBLES[@]}"; do
   L=$W/$tag-s30.log; rc=$(site "$L" three.yml -l h1 -e "$SHOP" -e cage_remove=all --tags cage)
   [ "$rc" != 0 ] && ! has "$L" "[R12-" && first_connect_task "$L" | grep -q 'R00-3'
   ok "$tag s30: cage_remove=all with cage_enabled false and --tags cage: the checks pass; first connection at R00-3" $?
+  # The cage's other two checks (roles/12-app-cage/tasks/vars.yml), the
+  # same pre-task. The first one: each value alone.
+  CAGE1="cage_enabled and cage_log_refused_calls are true or false, and cage_sites is a list with one entry per web app"
+  for c in 'cage_enabled=maybe' 'cage_log_refused_calls=maybe' 'cage_sites=shop'; do
+    L=$W/$tag-s31-${c%%=*}.log; rc=$(site "$L" three.yml -l h1 -e "$c")
+    [ "$rc" != 0 ] && has "$L" "$CAGE1" && ! has "$L" UNREACHABLE
+    ok "$tag s31: $c: the cage's first check, no connection" $?
+  done
+  L=$W/$tag-s32.log; rc=$(site "$L" three.yml -l h1 -e cage_enabled=true)
+  [ "$rc" != 0 ] && has "$L" "cage_sites has 1 wrong value(s): cage_enabled is true and cage_sites is empty" && ! has "$L" UNREACHABLE
+  ok "$tag s32: cage_enabled true with an empty cage_sites: no connection" $?
+  # Every message that one entry alone can give: one entry each, wrong in
+  # one way (20 entries at most in one run, so two runs). The other values
+  # of an entry are right; a bad name has an account of its own.
+  cat >"$W/s33a.json" <<'EOF'
+{"cage_enabled": true, "cage_sites": [
+ {"name": "e1", "dir": "/srv/e1", "node": "/usr/bin/node", "start": ["server.js"], "colour": "red"},
+ {"name": "Shop", "account": "site-e2", "dir": "/srv/e2", "node": "/usr/bin/node", "start": ["server.js"]},
+ {"name": "e3", "account": "root", "dir": "/srv/e3", "node": "/usr/bin/node", "start": ["server.js"]},
+ {"name": "e4", "dir": "/e4", "node": "/usr/bin/node", "start": ["server.js"]},
+ {"name": "e5", "dir": "/home/e5/app", "node": "/usr/bin/node", "start": ["server.js"]},
+ {"name": "e6", "dir": "/tmp/e6", "node": "/usr/bin/node", "start": ["server.js"]},
+ {"name": "e7", "dir": "/srv/e7", "node": "node", "start": ["server.js"]},
+ {"name": "e8", "dir": "/srv/e8", "node": "/usr/bin/node", "start": "server.js"},
+ {"name": "e9", "dir": "/srv/e9", "node": "/usr/bin/node", "start": ["/srv/e9/server.js"]},
+ {"name": "e10", "dir": "/srv/e10", "node": "/usr/bin/node", "start": ["../server.js"]},
+ {"name": "e11", "dir": "/srv/e11", "node": "/usr/bin/node", "start": ["server.js", "-p 3000"]},
+ {"name": "e12", "dir": "/srv/e12", "node": "/usr/bin/node", "start": ["server.js"], "writable": ["../up"]},
+ {"name": "e13", "dir": "/srv/e13", "node": "/usr/bin/node", "start": ["server.js"], "writable": ["node_modules/x"]},
+ {"name": "e14", "dir": "/srv/e14", "node": "/usr/bin/node", "start": ["server.js"], "writable": [".next", ".next/cache"]},
+ {"name": "e15", "dir": "/srv/e15", "node": "/usr/bin/node", "start": ["server.js"], "writable": [".next/cache", ".next/cache"]},
+ {"name": "e16", "dir": "/srv/e16", "node": "/usr/bin/node", "start": ["server.js"], "writable": ".next/cache"}
+]}
+EOF
+  cat >"$W/s33b.json" <<'EOF'
+{"cage_enabled": true, "cage_sites": [
+ "shop",
+ {"name": "e2", "dir": "/srv/e2", "node": "/usr/bin/node", "start": ["server.js"], "secrets": ["../.env"]},
+ {"name": "e3", "dir": "/srv/e3", "node": "/usr/bin/node", "start": ["server.js"], "writable": [".next/cache"], "secrets": [".next/cache/.env"]},
+ {"name": "e4", "dir": "/srv/e4", "node": "/usr/bin/node", "start": ["server.js"], "secrets": [".env", ".env"]},
+ {"name": "e5", "dir": "/srv/e5", "node": "/usr/bin/node", "start": ["server.js"], "secrets": ".env"},
+ {"name": "e6", "dir": "/srv/e6", "node": "/usr/bin/node", "start": ["server.js"], "mode": "enforce"},
+ {"name": "e7", "dir": "/srv/e7", "node": "/usr/bin/node", "start": ["server.js"], "mode": true},
+ {"name": "e8", "dir": "/srv/e8", "node": "/usr/bin/node", "start": ["server.js"], "active": "maybe"}
+]}
+EOF
+  L=$W/$tag-s33a.log; rc=$(site "$L" three.yml -l h1 -e "@$W/s33a.json")
+  r=0
+  [ "$rc" != 0 ] && ! has "$L" UNREACHABLE && has "$L" "cage_sites has 16 wrong value(s): " || r=1
+  for m in "entry 1 (e1): a field of that name is not known (colour)" \
+    "entry 2: name is 1 to 20 small letters, digits or -, a letter first" \
+    "entry 3 (e3): account is a plain account name, not root" \
+    "entry 4 (e4): dir is the full path of the app, two folders deep at least" \
+    "entry 5 (e5): dir cannot be in a home folder, in /tmp or in a folder of the system" \
+    "entry 6 (e6): dir cannot be in a home folder, in /tmp or in a folder of the system" \
+    "entry 7 (e7): node is the full path of the node program" \
+    "entry 8 (e8): start is a list: the program node starts (a path inside dir), then its arguments" \
+    "entry 9 (e9): the first value of start is a path inside dir" \
+    "entry 10 (e10): the first value of start is a path inside dir" \
+    "entry 11 (e11): an argument in start has a space or a sign that is not allowed" \
+    "entry 12 (e12): writable holds paths inside dir, like .next/cache" \
+    "entry 13 (e13): node_modules cannot be writable" \
+    "entry 14 (e14): a writable folder is inside another one (.next/cache)" \
+    "entry 15 (e15): a writable folder is named twice" \
+    "entry 16 (e16): writable is a list of folders inside dir (12 at most)"; do
+    has "$L" "$m" || { r=1; echo "      missing in $L: $m"; }
+  done
+  ok "$tag s33a: 16 entries, each wrong in one way: every message, in one run, no connection" "$r"
+  L=$W/$tag-s33b.log; rc=$(site "$L" three.yml -l h1 -e "@$W/s33b.json")
+  r=0
+  [ "$rc" != 0 ] && ! has "$L" UNREACHABLE && has "$L" "cage_sites has 8 wrong value(s): " || r=1
+  for m in "entry 1 is not a set of fields" \
+    "entry 2 (e2): secrets holds paths of files inside dir, like .env.local" \
+    "entry 3 (e3): a file in secrets is inside a writable folder, where the app could swap it (.next/cache/.env)" \
+    "entry 4 (e4): a file in secrets is named twice" \
+    "entry 5 (e5): secrets is a list of files inside dir (12 at most)" \
+    "entry 6 (e6): mode is report (try-out: nothing is refused) or refuse" \
+    "entry 7 (e7): mode is report (try-out: nothing is refused) or refuse" \
+    "entry 8 (e8): active is true or false"; do
+    has "$L" "$m" || { r=1; echo "      missing in $L: $m"; }
+  done
+  ok "$tag s33b: 8 more entries (secrets, mode, the YAML value true as a mode, active): every message, no connection" "$r"
+  # The pairs: a name twice, two apps with one account, a dir inside another app's dir.
+  L=$W/$tag-s34.log
+  rc=$(site "$L" three.yml -l h1 -e '{"cage_enabled": true, "cage_sites": [
+    {"name": "shop", "dir": "/srv/shop", "node": "/usr/bin/node", "start": ["server.js"]},
+    {"name": "shop", "account": "site-shop2", "dir": "/srv/shop2", "node": "/usr/bin/node", "start": ["server.js"]},
+    {"name": "twin", "account": "site-shop", "dir": "/srv/twin", "node": "/usr/bin/node", "start": ["server.js"]},
+    {"name": "blog", "dir": "/srv/shop/blog", "node": "/usr/bin/node", "start": ["server.js"]}]}')
+  [ "$rc" != 0 ] && ! has "$L" UNREACHABLE && has "$L" "cage_sites has 3 wrong value(s): " \
+    && has "$L" "entry 2 (shop): the name is used twice" \
+    && has "$L" "entry 3 (twin): two web apps cannot share one account" \
+    && has "$L" "entry 4 (blog): dir is the folder of another web app, or inside it"
+  ok "$tag s34: a name twice, two apps with one account, a dir inside another app's dir: no connection" $?
+  # Off means off: with cage_enabled false and no cage_remove the entries
+  # are not checked.
+  L=$W/$tag-s35.log; rc=$(site "$L" three.yml -l h1 -e '{"cage_sites": [{"name": "Shop!", "dir": "/tmp", "start": "x"}]}')
+  [ "$rc" != 0 ] && ! has "$L" "wrong value(s)" && ! has "$L" "[R12-" && first_connect_task "$L" | grep -q 'R00-3'
+  ok "$tag s35: cage_enabled false: a wrong entry is not checked; first connection at R00-3" $?
+  L=$W/$tag-s36.log
+  rc=$(site "$L" three.yml -l h1 -e '{"cage_enabled": true, "cage_log_refused_calls": false, "cage_sites": [{"name": "shop",
+    "dir": "/srv/shop", "node": "/usr/bin/node", "start": ["node_modules/next/dist/bin/next", "start", "-H", "127.0.0.1", "-p", "3000"],
+    "writable": [".next/cache", ".next/server/route-cache"], "secrets": [".env.local"], "mode": "refuse", "account": "site-shop",
+    "active": true}]}')
+  [ "$rc" != 0 ] && ! has "$L" "wrong value(s)" && ! has "$L" "$CAGE1" && first_connect_task "$L" | grep -q 'R00-3'
+  ok "$tag s36: one entry with every field, all right: the checks pass; first connection at R00-3" $?
 
   # --- p: the plan summary ---------------------------------------------------------
   rc=$(plan p1 canary -e @cases/canary.json); F=$W/$tag-p1.json
@@ -344,6 +461,13 @@ EOF
     [ "$(js "$W/$tag-p18-$nid.json" '[n for n in d["notes"] if "N01-R" in n]')" = "[]" ]
     ok "$tag p18: the tags leave role 01 out: the plan does not show note $nid (role 01 prints it itself)" $?
   done
+  # A boot link (role 12's enable) starts nothing: it is counted on its own,
+  # not among the services (re)started.
+  rc=$(plan p19 canary -e @cases/canary.json -e autosec_require_approval=false -e '{"_cage_cfg": true, "_sel_12": true, "_plan_12": [
+    {"role": "12", "part": "cage", "do": "enable", "what": "auto-sec-cage-shop.service: the web app shop starts at boot", "note": ""},
+    {"role": "12", "part": "cage", "do": "start", "what": "auto-sec-cage-shop.service: the web app shop (start)", "note": ""}]}')
+  [ "$rc" = 0 ] && js "$W/$tag-p19.json" 'd["lines"]' | grep -qF "server: 0 files, 0 packages, 1 services (re)started, 0 firewall rules, 1 set to start at boot"
+  ok "$tag p19: a boot link is counted as set to start at boot, not as a service (re)started" $?
 
   # --- q: role 02's plan lines (roles/02-ssh-hardening/tasks/plan.yml) --------------
   q() { # name overrides-json: prints rc; writes $W/<tag>-<name>.json

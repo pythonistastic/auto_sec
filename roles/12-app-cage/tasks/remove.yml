@@ -17,6 +17,8 @@
 #   e      a daemon-reload, then reset-failed for the units that went
 #   M12-3  read again: everything the plan listed is gone, no list of these
 #          apps is loaded, and the hand-backs hold
+# Then it sets the report's line (_cage_report: taken out, or in --check:
+# would be taken out).
 # It never stops, starts or restarts an app, and never changes an account.
 # In --check nothing changes.
 
@@ -53,6 +55,26 @@
     msg: >-
       Check mode: the real run takes {{ _cage_plan.sites | selectattr('any') | map(attribute='name') | join(', ') or 'nothing' }}
       out of the cage, as the plan lists.
+
+# The report's line (role 10), from the app's name, the account's name of
+# cage_sites and fixed words; no text from the host.
+- name: "Cage removal: the line in the report (check mode)"
+  when: ansible_check_mode
+  ansible.builtin.set_fact:
+    _cage_report:
+      kind: apps
+      lines: "{{ _cage_rm_report }}"
+  vars:
+    _cage_rm_report: >-
+      {%- set out = [] -%}
+      {%- for s in _cage_plan.sites -%}
+      {%- if s.any -%}
+      {%- set _ = out.append(s.name ~ ': would be taken out of its cage by a real run.' ~ ((' The account ' ~ s.account ~ ' stays.') if s.acct else '')) -%}
+      {%- else -%}
+      {%- set _ = out.append(s.name ~ ': nothing of its cage is on this server.') -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ out }}
 
 - name: "Cage removal: take it out"
   when: not ansible_check_mode
@@ -145,6 +167,24 @@
           {%- set first = _cage_now[_cage_plan.sites[0].name] | default({}) if _cage_plan.sites | length > 0 else {} -%}
           {%- if _cage_plan.prepare == 'remove' and (first.prepare | default('?')) != 'absent' -%}{%- set _ = out.append(_cage_prepare) -%}{%- endif -%}
           {%- if _cage_plan.refused == 'remove' and (first.refused | default('?')) != 'absent' -%}{%- set _ = out.append(_cage_refused_file) -%}{%- endif -%}
+          {{ out }}
+
+    # The report's line (role 10): M12-3 has just proved the work.
+    - name: "Cage removal: the line in the report"
+      ansible.builtin.set_fact:
+        _cage_report:
+          kind: apps
+          lines: "{{ _cage_rm_report }}"
+      vars:
+        _cage_rm_report: >-
+          {%- set out = [] -%}
+          {%- for s in _cage_plan.sites -%}
+          {%- if s.any -%}
+          {%- set _ = out.append(s.name ~ ': taken out of its cage by this run.' ~ ((' The account ' ~ s.account ~ ' stays.') if s.acct else '')) -%}
+          {%- else -%}
+          {%- set _ = out.append(s.name ~ ': nothing of its cage is on this server.') -%}
+          {%- endif -%}
+          {%- endfor -%}
           {{ out }}
 
     - name: "Cage removal: result"

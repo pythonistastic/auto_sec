@@ -5,7 +5,10 @@
 # purpose (127.0.0.1 only, GitHub runners only), installed and built by
 # root under /srv. node is a copy of the runner's node in a folder of
 # root's, as on a server.
-#   p  the plan and --check: every change is listed, and nothing changes
+#   p  the plan and --check: every change is listed, and nothing changes;
+#      the totals count the boot link as "set to start at boot", not as a
+#      service (re)started; the plan says when the folder of systemd's
+#      setting for refused calls is new (only where the runner lacks it)
 #   r  mode report: the app runs as its own account, under its list in
 #      try-out; its pages work, also the one that remakes itself and the
 #      image optimizer; it reads its settings file, which only root could
@@ -14,7 +17,9 @@
 #      setting for refused calls is there: a start and a page make few
 #      seccomp records, and a call that systemd refuses (a set-user-ID
 #      file) answers EPERM and leaves a record that names the app's list;
-#      a second run changes nothing
+#      a second run changes nothing; a run with --tags cage,report writes
+#      the report (in the checkout's reports/, removed again), which says
+#      that shop runs in its cage in try-out mode and starts at boot
 #   f  mode refuse: the plan names what changes and that the app is not
 #      restarted; the list refuses from the moment it is loaded (the same
 #      process); a command line, a program and a program the app brings
@@ -333,6 +338,9 @@ sudo -n touch "$ARMED"
 sudo -n systemctl daemon-reload
 info setup "node $("$NODE" --version), next $(sudo -n "$NODE" -p "require('$SITE/node_modules/next/package.json').version" 2>/dev/null), systemd $(systemctl --version | awk 'NR == 1 { print $2 }')"
 info setup "what everybody may write in the app's folder: $(sudo -n find "$SITE" -xdev ! -type l -perm -0002 2>/dev/null | wc -l | tr -d ' ') (0 on a server; role 12's plan notes any)"
+# Is the folder of systemd's setting for refused calls there before the first run?
+if sudo -n test -e "${REFUSED%/*}" || sudo -n test -L "${REFUSED%/*}"; then RDIR_NEW=no; else RDIR_NEW=yes; fi
+info setup "${REFUSED%/*} is missing before the first run: $RDIR_NEW"
 
 # --- p: the plan and --check -----------------------------------------------------------
 echo "== p: the plan and --check"
@@ -357,6 +365,15 @@ done
 log_lacks p p-plan "cannot be read by the app's account" "no note about a settings file: the one there is in secrets"
 log_lacks p p-plan "of the app are not root's" "no note about files that are not root's: there are none"
 log_has p p-plan "$CAGE_NOTE" "the plan notes that nothing tells what the cage reports (no break-in alerts yet)"
+# The totals: the boot link starts nothing, so it is not a service (re)started.
+log_has p p-plan "services (re)started, 0 firewall rules, 1 account(s), 1 set to start at boot" "the totals count the boot link on its own"
+info p "the totals: $(grep -o 'server: [^"]*' "$LOGS/p-plan.log" | tail -n 1)"
+# The folder of systemd's setting: the runner's image may have it or not.
+if [ "$RDIR_NEW" = yes ]; then
+  log_has p p-plan "12 cage: the folder ${REFUSED%/*} is new (root's, mode 0755)" "the folder for systemd's setting is missing here: the plan says it is new"
+else
+  log_lacks p p-plan "is new (root's, mode 0755)" "the folder for systemd's setting is there already: the plan does not call it new"
+fi
 nothing_there p
 rc=0
 dplay p-check --check || rc=$?
@@ -383,6 +400,7 @@ case $(sudo -n head -n 1 "$REFUSED" 2>/dev/null) in
   "# Written by auto_sec (role 12)."*) pass r "systemd's setting for refused calls is there, auto_sec's" ;;
   *) fail r "systemd's setting for refused calls is there, auto_sec's ($REFUSED)" ;;
 esac
+[ "$RDIR_NEW" = no ] || expect r "the folder the plan called new is root's, mode 0755" "$(owner_of "${REFUSED%/*}")" "root 755"
 # A start and the front page only: very few records (node made 1 on 24.04
 # in the lab, clone3 answered ENOSYS, and 0 on 22.04).
 sleep 1
@@ -420,6 +438,24 @@ dplay r-again || rc=$?
 expect r "a second run: ansible-playbook rc" "$rc" 0
 log_has r r-again "12 cage:      no change" "a second run plans no change"
 expect r "a second run changes nothing" "$(changed_tasks r-again | tr '\n' ';')" ""
+# The report (role 10, last in the run) says what role 12 read at its end.
+# It lands in the checkout (reports/, git-ignored): kept with the logs, then
+# removed, so that no later step finds it there.
+REPORT=$ROOT/reports/security-report-$HOST.md
+rm -f "$REPORT"
+rc=0
+play r-report --tags cage,report || rc=$?
+expect r "with the report: ansible-playbook rc" "$rc" 0
+cp "$REPORT" "$LOGS/r-report.md" 2>/dev/null || true
+if grep -Fxq -- "- Web apps in a cage (role 12, read during this run):" "$REPORT" 2>/dev/null \
+  && grep -Fxq -- "  - shop: runs in its cage in try-out mode: nothing is refused, the list only reports. Starts at boot." "$REPORT"; then
+  pass r "the report says that shop runs in its cage in try-out mode and starts at boot"
+else
+  fail r "the report says that shop runs in its cage in try-out mode and starts at boot (got: $(grep -A 2 -E '^- (Web apps in a cage|Cage for a web app)' "$REPORT" 2>/dev/null | cut -c1-200 | paste -sd'#' -))"
+fi
+expect r "the report run changes nothing on the server" "$(changed_tasks r-report | grep -v -E 'Report: (folder|write it) on this computer' | tr '\n' ';')" ""
+rm -f "$REPORT"
+rmdir "$ROOT/reports" 2>/dev/null || true
 
 # --- m: the messages, in try-out ------------------------------------------------------
 echo "== m: the messages (try-out)"

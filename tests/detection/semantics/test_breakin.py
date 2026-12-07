@@ -4018,6 +4018,20 @@ class TestPlaces(WithPlaces):
         self.lab.write("/etc/polkit-1/localauthority/x", "# x\n")
         self.assertEqual(self.look(), [])
 
+    def test_systemds_own_settings(self):
+        """systemd's own settings hand a setting or an environment to every service: a new file in
+        /etc/systemd/system.conf.d is told, and so is a changed one, and an environment generator"""
+        auto, changed = "A new file that runs by itself: %s", "A file that runs by itself was changed: %s"
+        name = "/etc/systemd/system.conf.d/50-x.conf"
+        self.lab.write(name, "[Manager]\nDefaultEnvironment=LD_PRELOAD=/tmp/x.so\n")
+        self.assertEqual(self.look(), [auto % name])
+        self.lab.write(name, "[Manager]\nDefaultEnvironment=LD_PRELOAD=/tmp/y.so\n")
+        self.assertEqual(self.look(), [changed % name])
+        for other in ("/etc/systemd/system.conf", "/run/systemd/user.conf.d/x.conf",
+                      "/etc/systemd/system-environment-generators/x"):
+            self.lab.write(other, "# new\n")
+            self.assertEqual(self.look(), [auto % other], other)
+
     def test_what_runs_in_a_users_own_name(self):
         """in every home: the units of the user's own systemd, the environment files of SSH and PAM, .forward and .procmailrc"""
         user = "/home/deploy/.config/systemd/user"

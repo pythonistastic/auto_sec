@@ -27,6 +27,15 @@
 #      link and a control character (filtered, 300 characters a line);
 #      facts of an odd shape count as not there. Every other case has no
 #      such fact: "not checked in this run", and no list
+#   r21-r27 the cage (role 12's _cage_report), right before the web
+#      server's line in section 1: off (r21); a list of lines, nested under
+#      one line (r22); the cage of an earlier run that stays (r23); lines
+#      from the server that hold braces, a backtick, a link and a control
+#      character, too many and too long (r24: filtered, 20 lines of 300
+#      characters at most); facts of an odd shape count as not there: a
+#      list with a value that is not a text (r25), an unknown kind (r26),
+#      not a mapping (r27). Every other case has no such fact: "Cage for a
+#      web app: not checked in this run"
 #   every case: none of the removed, unmeasured claims is in the file, and
 #   the file is 0600 in a 0700 folder on this computer
 # Usage: tests/report/semantics/run.sh [--ansible PLAYBOOK]... [--keep]
@@ -66,8 +75,10 @@ printf 'Status\n|- Number of jail:\t1\n`- Jail list:\tsshd\n'
 S
 chmod 755 "$W/stub-on/ufw" "$W/stub-on/fail2ban-client"
 
-# Claims 0.1-0.5 printed without measuring them (#10, #15).
-REMOVED='No database on this server|NO delete permission|Restore verification|Ransomware early warning|All alerts delivered|Web server hardened|least privilege|Response mode|default deny on all inbound traffic|is set up|Breach detection suite|Backup success/failure monitored'
+# Claims 0.1-0.5 printed without measuring them (#10, #15). (The fwknop
+# claim is named in full: role 12's measured line "its cage is set up" is
+# not one of them.)
+REMOVED='No database on this server|NO delete permission|Restore verification|Ransomware early warning|All alerts delivered|Web server hardened|least privilege|Response mode|default deny on all inbound traffic|\(fwknop\) is set up|Breach detection suite|Backup success/failure monitored'
 
 # Root's password (role 01's B14 sets _base_rootpw; here it comes from
 # -e @<case>.json, with role 02's sshd values for root).
@@ -128,11 +139,33 @@ BTNLINE="on, 2 account(s) may press, last answer from Telegram 2026-12-01 09:59:
   for i in 1 2 3 4 5 6 7; do printf '  - "2026-12-01 09:2%d:00 UTC  89abcde%d  lock_key  by 111111111  the key was locked"\n' "$i" "$i"; done
 } >"$W/r19.yml"
 printf '_det_btn_report: ""\n_det_btn_log: "one string"\n' >"$W/r20.yml"
+# The cage (role 12 sets _cage_report: {kind, lines}). r24's lines are
+# marked !unsafe, as text from the server would be: only the template's own
+# filter stands between a brace and the file. 25 lines: the report shows 20.
+CG1="shop: runs in its cage in try-out mode: nothing is refused, the list only reports. Starts at boot."
+CG2="twin: runs in its cage. What is not on its short list is refused. Does not start at boot."
+CGLEFT="off in the settings (cage_enabled is false), but the cage of an earlier run is still on this server and keeps working: auto-sec-cage-shop.service"
+printf '_cage_report: {kind: "off", lines: []}\n' >"$W/r21.yml"
+printf '_cage_report:\n  kind: apps\n  lines:\n    - "%s"\n    - "%s"\n' "$CG1" "$CG2" >"$W/r22.yml"
+printf '_cage_report:\n  kind: left\n  lines:\n    - "%s"\n' "$CGLEFT" >"$W/r23.yml"
+{
+  printf '_cage_report:\n  kind: apps\n  lines:\n'
+  # shellcheck disable=SC2016  # a literal backtick, not an expansion
+  printf '    - !unsafe "shop: {{ 7 * 7 }} `id` [click](http://203.0.113.9/) {%% raw %%} \\e[31m"\n'
+  printf '    - "twin: %s"\n' "$(printf 'long %.0s' $(seq 1 100))"
+  for i in $(seq 3 25); do printf '    - "app%02d: its cage is set up, but the app does not run in it. Does not start at boot."\n' "$i"; done
+} >"$W/r24.yml"
+printf '_cage_report: {kind: apps, lines: ["shop: fine", 7]}\n' >"$W/r25.yml"
+printf '_cage_report: {kind: cage, lines: ["shop: fine"]}\n' >"$W/r26.yml"
+printf '_cage_report: "apps"\n' >"$W/r27.yml"
+cage_lines() { # the lines of report $f from the cage's line up to the web server's line
+  awk '/^- (Web apps in a cage|Cage for a web app)/ { on = 1 } /^- Web server: / { exit } on { print }' "$f"
+}
 RPLEAD="- **The hosting provider may know root's password** (read during this run): $RPTEXT"
 RPSSH=" Root can also log in over SSH with this password."
 rp_want() { # case: sets want, the one line about root's password the report must have
   case $1 in
-    r1|r11|r12|r14|r15|r16|r17|r18|r19|r20) want="- Root's password: not checked in this run" ;;
+    r1|r11|r12|r14|r15|r16|r17|r18|r19|r20|r2[1-7]) want="- Root's password: not checked in this run" ;;
     r2) want="- Root's password (read during this run): locked, so root cannot log in with a password" ;;
     r4) want="$RPLEAD$RPSSH" ;;
     r5|r6|r7) want="$RPLEAD" ;;
@@ -150,10 +183,10 @@ block() { # the lines of the code block of report $f that follows the first line
 
 for pb in "${ANSIBLES[@]}"; do
   tag=$(basename "$(dirname "$(dirname "$pb")")")
-  for c in r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15 r16 r17 r18 r19 r20; do
+  for c in r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15 r16 r17 r18 r19 r20 r21 r22 r23 r24 r25 r26 r27; do
     d="$W/$tag-$c"; mkdir -p "$d"; cp "$HERE/play.yml" "$d/play.yml"
     case $c in
-      r17|r18|r19|r20) ev='{"ssh_port": 22}'; path="$W/stub-on:/usr/bin:/bin"; extra=(-e "@$W/$c.yml") ;;
+      r17|r18|r19|r20|r2[1-7]) ev='{"ssh_port": 22}'; path="$W/stub-on:/usr/bin:/bin"; extra=(-e "@$W/$c.yml") ;;
       r1) ev='{"_f2b_report": "fail2ban is not managed by auto_sec (fail2ban_hardening_enabled: keep)", "report_prepared_by": "Your Company", "ssh_port": 22}'
           path="$W/stub-off:/usr/bin:/bin"; extra=() ;;
       r2) ev='{"client_name": "Example Client", "client_domain": "app.example.com", "report_prepared_by": "Example Ops", "_fw_report": "ufw is on. Default: deny (incoming), allow (outgoing), disabled (routed)", "_f2b_report": "sshd jail: maxretry 5", "ssh_port": 22, "paranoia_level": "high", "_base_rootpw": {"verdict": "locked", "changed": "2026-05-11", "cloud": "2026-05-11", "kind": "named", "text": ""}}'
@@ -225,6 +258,27 @@ for pb in "${ANSIBLES[@]}"; do
       grep -qx -- '- Buttons on the alerts (read during this run): not checked in this run' "$f" && ! grep -q 'What the buttons did' "$f"
       ok "$tag $c: the buttons: not checked, and no list" $?
     fi
+    # The cage (role 12): its line right before the web server's, in section 1.
+    cg=$(cage_lines)
+    case $c in
+      r21) want_cg="- Cage for a web app (role 12, read during this run): off (cage_enabled is false), and no cage of an earlier run is on this server" ;;
+      r22) want_cg=$(printf '%s\n' "- Web apps in a cage (role 12, read during this run):" "  - $CG1" "  - $CG2") ;;
+      r23) want_cg="- Cage for a web app (role 12, read during this run): $CGLEFT" ;;
+      r24) want_cg="" ;;
+      *) want_cg="- Cage for a web app: not checked in this run" ;;
+    esac
+    if [ "$c" = r24 ]; then
+      if [ "$(printf '%s\n' "$cg" | wc -l)" = 21 ] \
+        && [ "$(printf '%s\n' "$cg" | sed -n 1p)" = "- Web apps in a cage (role 12, read during this run):" ] \
+        && [ "$(printf '%s\n' "$cg" | sed -n 2p)" = "  - shop: ?? 7 * 7 ?? 'id' [click](http://203.0.113.9/) ?% raw %? ?[31m" ] \
+        && [ "$(printf '%s\n' "$cg" | sed -n 3p | wc -c)" = 305 ] \
+        && [ "$(printf '%s\n' "$cg" | sed -n 21p)" = "  - app20: its cage is set up, but the app does not run in it. Does not start at boot." ]; then r=0; else r=1; fi
+      ok "$tag r24: the cage's lines: 20 at most, 300 characters each, braces, backtick and control character filtered" "$r"
+    else
+      [ "$cg" = "$want_cg" ]; ok "$tag $c: the cage: ${want_cg:0:70}..." $?
+    fi
+    sed -n '/^## 1\. /,/^## 2\. /p' "$f" | awk '/^- (Web apps in a cage|Cage for a web app)/ { r = NR } /^- Web server: / { w = NR } END { exit !(r && w && r < w) }'
+    ok "$tag $c: the cage's line is in section 1, before the web server's" $?
     if [ "$c" = r1 ]; then
       ! grep -Eq '^\*\*(Client|Domain|Prepared by):' "$f"; ok "$tag r1: unset header lines left out" $?
       grep -q 'Firewall (ufw, read during this run): ufw is not installed' "$f"; ok "$tag r1: ufw not installed" $?

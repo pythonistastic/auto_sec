@@ -11,7 +11,11 @@
 # and its look at root's password, role 02's `sshd -T`, role 03's fail2ban
 # and ufw lines, role 08's lines about login alerts and break-in alerts
 # with what the break-in watcher learned, its line about the buttons with
-# the last lines of what they did, and the two reads below).
+# the last lines of what they did, role 12's line about the cage for a web
+# app (_cage_report: what role 12 read on the server at the end of its
+# work, or at the start when only its plan ran; built from the app's names
+# in cage_sites and fixed words), and the two reads below). site.yml runs
+# this layer last, so that it can state what the layers before it did.
 # Everything else says "not checked by auto_sec". Host output is filtered
 # (printable ASCII, backtick -> ', braces -> ?) before it reaches the
 # file. The local tasks set ansible_become: false as a task variable: an

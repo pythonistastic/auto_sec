@@ -43,12 +43,15 @@ _plan_do_words:
 # computer (the report), so it is not a server change. remove (a file of
 # auto_sec's own goes) and stop (a unit of auto_sec's own stops) are counted
 # on their own: role 08's removals use both, role 12's removal of a cage
-# (-e cage_remove) uses remove.
+# (-e cage_remove) uses remove. enable (a boot link: role 12's caged app
+# starts at boot) starts nothing now, so it is not a "(re)started"
+# service: summary.yml counts it on its own, as "set to start at boot".
 _plan_count_files: [write, replace, sudoers, cron]
-_plan_count_services: [start, restart, reload, daemon-reload, enable, timer]
+_plan_count_services: [start, restart, reload, daemon-reload, timer]
 _plan_count_rules: [add-rule, policy]
 
-# One line per role, in run order.
+# One line per role, in the order of their numbers (the run order, but for
+# layer 10, the report, which runs last).
 #   sel:  facts or play vars that say the tags select the role (any of them)
 #   cfg:  the play var that says the layer is configured (site.yml _layer_NN)
 #   off_text: the line when it is not configured

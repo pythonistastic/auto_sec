@@ -169,7 +169,9 @@ _cage_read_sh: |
   # systemd's setting for refused calls; rstart: the app runs, and its main
   # process started after (or before) that file was last written. A unit
   # writes down its refused calls only when it started after the setting.
+  # rdir: the folder of that setting (main.yml makes it when it is absent).
   echo "refused $(ours "$rf" "$H" 1)"
+  echo "rdir $(kind "${rf%/*}")"
   rs=-
   case $(systemctl show -p ActiveState --value -- "$u" 2>/dev/null) in
     active | activating | reloading)

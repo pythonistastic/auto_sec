@@ -5,9 +5,9 @@
 # When unit files auto-sec-cage-*.service with auto_sec's header are on the
 # server, one note in the plan says that the cage of an earlier run stays,
 # and how to take it out. Sets _cage_left (site.yml's _cage_cfg then shows
-# role 12's line in the plan: "no change" with the note), _plan_12 ([]) and
-# _plan_12_notes. Names read from the host are shown only after a pattern
-# check.
+# role 12's line in the plan: "no change" with the note), _plan_12 ([]),
+# _plan_12_notes and _cage_report (the report's line: left or off). Names
+# read from the host are shown only after a pattern check.
 
 - name: "Cage: is the cage of an earlier run still on this server? (read-only)"
   ansible.builtin.command:
@@ -30,6 +30,26 @@
         nothing): {{ _cage_left_text }}.
         To take it out, name the apps in cage_sites and run once with -e cage_remove=all: the plan then
         lists everything that goes.
+  vars:
+    _cage_left_units: >-
+      {{ (_cage_left_read.stdout_lines | default([])) | select('match', '^ours ') | map('regex_replace', '^ours ', '') | list }}
+    _cage_left_shown: "{{ _cage_left_units | select('match', _cage_unit_name_re) | list }}"
+    _cage_left_text: >-
+      {%- set more = (_cage_left_units | length) - ([_cage_left_shown | length, 5] | min) -%}
+      {%- set parts = _cage_left_shown[:5] | list -%}
+      {%- if more > 0 -%}{%- set _ = parts.append('and ' ~ more ~ ' more') -%}{%- endif -%}
+      {{ parts | join(', ') }}
+
+# The report's line (role 10): left (with the unit names as above) or off.
+# A read that failed tells nothing: then no line is set ("not checked").
+- name: "Cage: the line in the report"
+  when: (_cage_left_read.rc | default(1)) == 0
+  ansible.builtin.set_fact:
+    _cage_report: >-
+      {{ {'kind': 'left',
+          'lines': ['off in the settings (cage_enabled is false), but the cage of an earlier run is still on this server and keeps working: '
+                    ~ _cage_left_text]}
+         if _cage_left_units | length > 0 else {'kind': 'off', 'lines': []} }}
   vars:
     _cage_left_units: >-
       {{ (_cage_left_read.stdout_lines | default([])) | select('match', '^ours ') | map('regex_replace', '^ours ', '') | list }}

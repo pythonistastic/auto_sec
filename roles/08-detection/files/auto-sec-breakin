@@ -4376,6 +4376,13 @@ PLACES = tuple(
     + [("boot", "/etc/systemd/system/*.wants/*"), ("boot", "/etc/systemd/system/*.requires/*"),
        ("service", "/etc/init.d/*"), ("service", "/etc/rc.local"), ("service", "/etc/systemd/system-generators/*"),
        ("service", "/etc/systemd/user/*"),
+       # systemd's own settings: a file there can hand a setting or an environment (a library to
+       # preload, say) to every service; an environment generator is a program systemd runs itself
+       ("auto", "/etc/systemd/system.conf"), ("auto", "/etc/systemd/system.conf.d/*"),
+       ("auto", "/run/systemd/system.conf.d/*"),
+       ("auto", "/etc/systemd/user.conf"), ("auto", "/etc/systemd/user.conf.d/*"), ("auto", "/run/systemd/user.conf.d/*"),
+       ("auto", "/etc/systemd/system-environment-generators/*"),
+       ("auto", "/etc/systemd/user-environment-generators/*"),
        ("preload", "/etc/ld.so.preload"), ("auto", "/etc/ld.so.conf"), ("auto", "/etc/ld.so.conf.d/*"),
        ("pam", "/etc/environment"), ("pam", "/etc/pam.d/*"), ("pam", "/etc/security/pam_env.conf"),
        ("login", "/etc/profile"), ("login", "/etc/profile.d/*"), ("login", "/etc/bash.bashrc"), ("login", "/etc/zsh/*")]

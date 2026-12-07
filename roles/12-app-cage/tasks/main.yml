@@ -18,6 +18,8 @@
 #
 #   M12-1  the host must be as the plan saw it
 #   M12-2  every started web app must stay up
+# At its end it reads the host once more (read-only) for the report's line
+# (_cage_report, report.yml).
 # A run with -e cage_remove does not come here: remove.yml takes apps out
 # of their cage (M12-1, M12-3).
 
@@ -101,9 +103,12 @@
 # every service started after the daemon-reload below, so it comes before
 # the start of the apps.
 # The folder for systemd's own settings is not there on every server, and
-# copy does not make it.
+# copy does not make it. It is made only when the plan saw that it is
+# missing (and said so): a folder that is there is left as it is.
 - name: "Cage: the folder for systemd's own settings"
-  when: _cage_plan.refused in ['write', 'replace']
+  when:
+    - _cage_plan.refused in ['write', 'replace']
+    - _cage_plan.refused_dir_new | bool
   ansible.builtin.file:
     path: "{{ _cage_refused_file | dirname }}"
     state: directory
@@ -241,3 +246,13 @@
       {{ _cage_up.results | default([]) | rejectattr('skipped', 'defined')
          | rejectattr('stdout', 'match', '^up') | list }}
     _cage_down_lines: "{{ (_cage_down[0].stdout_lines[1:9]) if _cage_down | length > 0 else [] }}"
+
+# The report's line (role 10) tells the state after the run: read again
+# (read-only, also in --check).
+- name: "Cage: what is there after the run, for the report"
+  ansible.builtin.include_tasks:
+    file: read.yml
+
+- name: "Cage: the line in the report"
+  ansible.builtin.include_tasks:
+    file: report.yml

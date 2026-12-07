@@ -41,6 +41,10 @@ In scope, roughly in order of severity:
   a press from an account that may press, to make a button do something other than its
   alert said, or to make it stop a unit or lock a key that the never-stop list and the
   quiet keys protect. See "What the buttons read, write and do" below.
+- **A way out of the cage (0.10)** — a caged app in refuse mode that can start a program
+  that is not on its list or write outside its folders, or a way to lead the helper or
+  the way back (`-e cage_remove`) to a file outside the app's folders. The app reading
+  its own secrets is not one: see "What the cage reads, writes and does" below.
 - **Secret disclosure** — tokens or keys reaching logs, `ps`, world-readable files, or a
   client-facing report.
 - **False assurance** — the tool, or the generated client report, claiming a control is
@@ -309,7 +313,8 @@ a strict pattern check or a filter (printable ASCII, braces replaced by `?`).
   report, under the same filter: what the break-in watcher learned and the watched
   places that changed. See "What break-in alerts read and write" below. 0.9 adds one
   more: the last 10 lines of what the buttons did. See "What the buttons read, write and
-  do" below.)
+  do" below. 0.10 adds a line about the cage, made of fixed words: see "What the cage
+  reads, writes and does".)
 
 ### What login alerts read and write (role 08, 0.7)
 
@@ -535,8 +540,10 @@ What it reads:
   settings; `/etc/passwd`, `/etc/group`, `/etc/shadow`; the sudo, doas and polkit rules;
   cron and at jobs; systemd's unit files, timers and boot links; the files that run at
   every start or login (`/etc/ld.so.preload`, `/etc/profile.d`, `/etc/pam.d` and
-  others); and the system's hook folders (modprobe, tmpfiles, sysctl, binfmt, xinetd
-  and inetd, network hooks, bash completion). The full table is `PLACES` in the
+  others); the system's hook folders (modprobe, tmpfiles, sysctl, binfmt, xinetd
+  and inetd, network hooks, bash completion); and systemd's own settings
+  (`system.conf`, `user.conf`, their `.d` folders and the environment generators: 0.10,
+  since auto_sec writes a file there itself). The full table is `PLACES` in the
   program. Keys that a program hands out (`AuthorizedKeysCommand`) are not seen;
   `status` says so. Before it touches a path that an
   account can shape, the watcher reads the mount table and stays away from a file
@@ -865,6 +872,161 @@ and was not done. Every value is cut to printable ASCII and a fixed length first
 - The tests never call the real Telegram, and in the lab nothing is really stopped,
   ended or blocked: every tool that acts is a stand-in there.
 
+### What the cage reads, writes and does (role 12, 0.10)
+
+The cage is off unless `cage_enabled: true` is set. It runs a web app as a service of
+auto_sec's own, as an account of its own, with systemd's limits and a short list (an
+AppArmor profile) of what the app may start and write. Code is in
+`roles/12-app-cage`.
+
+**What you name.** `cage_sites` holds one entry per app (20 at most): a name, the app's
+folder, the node program, what node starts and its arguments, the folders the app writes,
+the files with its secrets, the mode, an account and `active`. These values become parts
+of a unit file (`User=`, `ExecStart=`, `ReadWritePaths=`), of the AppArmor list and of
+command lines. So before any connection (pre-task 2) each one must match a narrow
+pattern: a name of small letters, digits and `-`; full paths of letters, digits, `.`, `_`
+and `-` only (no space, no `%`, `$`, `*`, quote or brace); paths inside the app's folder
+without `.` or `..`; arguments of letters, digits and `@ + = : . _ / -`. The app's folder
+may not be in a home folder, in `/tmp` or in a folder of the system. `root` is never the
+app's account. `node_modules` is never a writable folder. A file with secrets may not lie
+in a writable folder. Two apps may not share a name, an account or a folder. The
+`tests/site/semantics` cases s25 to s36 show each message.
+
+**What a run reads**, as root, through one read-only shell script per app
+(`_cage_read_sh` in the role's defaults; the values go to it as separate arguments):
+whether AppArmor is on, `apparmor_parser` is there and `fs.protected_hardlinks` is 1;
+systemd's version; the account (number and shell) and its group's name; the kind of each
+named path (absent, folder, file, link); who owns node and every folder above it, the
+app's folder and the folders above each writable folder; for auto_sec's own files (unit
+file, list, helper, setting for refused calls) a SHA-256 and a yes or no about the header
+line; where the boot link points; the unit's state from `systemctl show`; in which mode
+the kernel holds the list; owner, group, mode and number of names of each secrets file;
+the names, groups and modes of `.env*` files in the app's folder that not everybody may
+read (8 at most);
+counts of what in the app's folder everybody may write or is not root's, with the path
+and owner number of one of them. The plan also asks systemd which units have edits it has
+not loaded yet (R12-7), and `apparmor_parser -Q -K` reads each new list from a scratch
+copy in `/run/auto-sec/cage-sim` (tmpfs, root only, removed again) without loading it.
+
+All of it is **only compared, shown, or used to refuse a run.** It is read line by line
+against fixed keys; a name or a path from the server is shown only after a strict
+pattern, and the parser's and the app's own words (R12-6, M12-2) only after a filter to
+letters, digits and a few signs, cut short. **One documented exception**, in a removal
+only: the number of the app's account (digits, above 0) and the name of its group (a
+strict pattern), as the server gave them, go back to the same server as arguments. The
+number tells `find -uid` and `chown --from` which files are the account's; the group
+name is only compared with a secrets file's group before that file goes back to root.
+
+**What a run writes and changes** is in the plan before anything changes, and M12-1
+reads the server again right before the change: if anything is not as the plan saw it,
+nothing is written.
+
+- the account: a system account without login (`/usr/sbin/nologin`, no home folder),
+  only when there is none of that name;
+- the list `/etc/apparmor.d/auto-sec-cage-<name>` (loaded with `apparmor_parser -r`),
+  the unit file `/etc/systemd/system/auto-sec-cage-<name>.service`, the boot link in
+  `multi-user.target.wants` and the helper `/usr/local/sbin/auto-sec-cage-prepare`: all
+  root's, nobody else may write them;
+- with `cage_log_refused_calls: true`, systemd's setting
+  `/etc/systemd/system.conf.d/90-auto-sec-refused-calls.conf`, and that folder (root's,
+  0755) only when it is missing (the plan says so; a folder that is there is left as it
+  is); then a `daemon-reload`, which also runs when a unit that systemd has loaded
+  changed;
+- once, the folders in `writable` and what is in them go to the app's account
+  (`chown -R -h`, which follows no link); each file in `secrets` stays root's and gets the
+  app's group and mode 0640 (group first, so it is never open to more accounts);
+- it starts an app that does not run (not with `active: false`). **It never stops or
+  restarts an app that runs,** and never kills one. The one stop: an app it has just started that does not stay up
+  for ten seconds is stopped again (M12-2), so that it does not go round.
+- **Never:** it never deletes or changes an existing account or group (R12-3). A file of
+  auto_sec's name that does not carry auto_sec's header line, and a boot link that
+  points elsewhere, is never replaced or removed (R12-4). It never changes the app's code.
+
+**What runs as root at every start of a caged app.** Only the helper
+(`ExecStartPre=+` in the unit); the app itself runs as its account. The helper gets the
+account, the app's folder and the writable folders, all from the unit file, which only
+root can write. It trusts that file, the account database and
+`/proc/sys/fs/protected_hardlinks`; nothing in the app's folders. For each writable
+folder it checks that it lies inside the app's folder as a plain path, and walks from `/`
+down to the folder above it: each one must be a real folder of root's that nobody else
+can write. The folder itself must not be a link. Then it makes the folder when it is
+missing, gives it to the account (`chown -h`, mode 0700), and hands over what root wrote
+in there (`chown -R -h --from=0`), only while `fs.protected_hardlinks` is 1. Why a link
+cannot lead it out: the app cannot change any folder on the way (they are root's), a link
+in the last step is refused, `-h` and `-R` do not follow links, and with
+`protected_hardlinks` the app cannot give a file of somebody else a second name in its
+folder. Anything else stops the helper, and the app does not start.
+
+**Refusals and checks:**
+
+- R12-1: AppArmor is on, `apparmor_parser` is there, systemd is 249 or newer, and
+  `fs.protected_hardlinks` is 1.
+- R12-2: the app's folder, node and the program node starts are there as named, no
+  links; node and the folders above it are root's.
+- R12-3: an existing account is a system account without login and with a group of its
+  own name; no group of that name without the account.
+- R12-4: the unit file, the list, the boot link and the helper are absent or auto_sec's.
+- R12-5: only root can change the app's folder and the folders above it and above each
+  writable folder; a writable folder is a real folder or not there yet.
+- R12-6: `apparmor_parser` accepts each new list.
+- R12-7: a `daemon-reload` would load unit edits of yours that systemd has not loaded.
+- R12-8: a secrets file is a plain file of root's with one name.
+- R12-9: `-e cage_remove` names apps of `cage_sites` (or `all` with `cage_enabled:
+  false`), and the tags select layer 12.
+- R12-10: an app that is to be taken out still runs (role 12 never stops it).
+- M12-1: the server is as the plan saw it, right before the change.
+- M12-2: a started app stays up for ten seconds, or it is stopped again.
+- M12-3: after a removal, everything the plan listed is gone and the hand-backs hold.
+
+**systemd's setting for refused calls** (`ManagerEnvironment=SYSTEMD_LOG_SECCOMP=1`)
+counts for every service of the server that starts after it, not only for the caged
+apps: a call that systemd's call filter refuses is still refused, and now leaves one
+audit record (`type=SECCOMP`). A record holds the process's numbers, account and audit
+session, its program and name, the call's number, and its AppArmor label (`subj=`, which
+for a caged app names its list). No argument of the call, no file content.
+
+**The way back** (`-e cage_remove`): one script on the server (`_cage_rm_sh`) proves
+each step right before it: the list is taken out of the kernel only while it is
+loaded; what the account owns in a writable folder goes to root only below folders that
+only root can change and only in a real folder, with `chown -R -h --from=+<number>`,
+which follows no link; a secrets file goes back to root (mode 0600 first, then group
+root) only while it is a plain file of root's with one name and the account's group,
+below such folders; the boot link goes only while it points at auto_sec's unit file;
+a file goes only while it carries auto_sec's header; AppArmor's stored copies of the
+list go only as plain files, not links. What it did not do it says
+("left"), and M12-3 reads the server again. The account stays. The app is not started
+again.
+
+**The messages** about what a cage reports or refuses come from the break-in watcher.
+How it reads the kernel's audit messages is in "What break-in alerts read and write"
+above.
+
+**The report** (role 10) has one line per caged app. Role 12 builds it from the app's
+name in `cage_sites` and fixed words chosen by what it read; the only text from the
+server in it is a unit name of an earlier cage, after a pattern check.
+
+**The limits, said plainly.**
+
+- Code that runs inside the app can still do what the app does: read the app's own
+  secrets, use its database, send mail.
+- The network is not limited: the app may open connections to anywhere.
+- In try-out mode (`mode: report`) the list refuses nothing; it only reports. Only
+  systemd's limits count then.
+- The cage does not close the hole in the app. It makes the next step harder.
+- Root, the kernel, systemd, AppArmor and node themselves are outside of it. A flaw in
+  any of them is a flaw of the cage.
+- What the list lets the app read: every file that its account may read by the usual
+  rights (`/ r` and `/** r`), apart from what systemd hides from it (the home folders,
+  `/etc/auto-sec`, the other processes, the system's `/tmp`). It may map the system's
+  libraries (`/usr/lib`, and what AppArmor's base abstraction allows) and its own
+  `node_modules`, so it can load native code from there. Its account cannot write in
+  either place unless the file rights let it: the plan notes what in the app's folder
+  everybody may write or is not root's. It may start
+  node again, under the same list, so it can run any JavaScript it can write into its
+  own folders: that runs in the same cage. In refuse mode it may write only in its
+  writable folders and its own `/tmp`, in files it owns (and the few places of the base
+  abstraction, like `/dev/null`).
+
 A new use of host data as an argument, a value or file content needs the same kind of
 written exception here, and a review. Treat anything else that crosses this line as a
 high-severity bug.
@@ -892,3 +1054,8 @@ openly in [docs/RETROSPECTIVE.md](docs/RETROSPECTIVE.md) and the README's Known
 limitations. The 0.1–0.5 detectors that did not work as documented are issue #18; 0.6 no
 longer installs them. Reading those first may save you a report about something already
 known.
+
+The cage for a web app (role 12) is a limit, not a fix. Code that runs inside the app can
+still read the app's secrets, use its database and reach the network. In try-out mode
+its list refuses nothing. It is tested with one kind of app (Next.js on Node 22, on
+Ubuntu 22.04 and 24.04), and an app under pm2 or in Docker is not covered.

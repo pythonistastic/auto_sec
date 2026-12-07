@@ -27,7 +27,7 @@
       {%- for r in _cage_read.results -%}
       {%- set one = {'w': [], 's': [], 'hid': []} -%}
       {%- for ln in r.stdout_lines | default([]) -%}
-      {%- if ln is match('^(aa|parser|systemd|hl|acct|grp|dir|node|nodesafe|script|unit|profile|prepare|link|state|loaded|chain|loose|alien|alien1|refused|rstart) ') -%}
+      {%- if ln is match('^(aa|parser|systemd|hl|acct|grp|dir|node|nodesafe|script|unit|profile|prepare|link|state|loaded|chain|loose|alien|alien1|refused|rdir|rstart) ') -%}
       {%- set f = ln.split(' ', 1) -%}
       {%- set _ = one.update({f[0]: f[1]}) -%}
       {%- elif ln is match('^w ') -%}

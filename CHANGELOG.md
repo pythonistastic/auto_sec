@@ -51,7 +51,30 @@ changes. auto_sec is a personal research project, not a production service — s
     account stays. Every change is checked afterwards (M12-3).
     `cage_enabled: false` alone removes nothing; the plan then notes the
     cage that stays.
+  - The report has a line about the cage: for each app what role 12 read
+    at the end of its work (runs in its cage, in try-out mode or
+    refusing; set up but not running; taken out), and whether it starts
+    at boot; or that the cage is off, or that the cage of an earlier run
+    stays. The report (layer 10) now runs last, after layers 11 and 12.
+  - The plan says when the folder `/etc/systemd/system.conf.d` is new
+    (auto_sec makes it for its setting for refused calls, and only then).
+    Its totals count a boot link on its own ("N set to start at boot"),
+    not among the services "(re)started": nothing is started by it.
+  - The break-in watcher also watches systemd's own settings
+    (`system.conf`, `user.conf`, their `.d` folders in `/etc/systemd`
+    and `/run/systemd`, and the environment generators): a file there
+    can hand a setting or an environment to every service. On a server
+    that runs the watcher already, its first look after the update
+    writes down what is in these new places without a message.
+  - Tests of the cage's settings, and a section about role 12 in
+    SECURITY.md.
   - Not there yet: apps under pm2.
+
+### Changed
+
+- The report (layer 10) is written last, after the CVE watch and the
+  cage, so it can say what they did. A run that fails in one of them
+  writes no report.
 
 ## [0.9.0] - 2026-12-02
 

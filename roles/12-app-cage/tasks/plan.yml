@@ -38,9 +38,12 @@
 # refuses for a service into the audit log; it counts for every service
 # started after the daemon-reload. A file of that name that is not
 # auto_sec's is left alone (a note). false: auto_sec's file is removed.
+# When its folder (/etc/systemd/system.conf.d) is missing, main.yml makes
+# it, and the note of the plan's write line says so.
 #
 # Sets _plan_12 (list of {role, part, do, what, note}; [] = no change),
-# _plan_12_notes and _cage_plan (what main does).
+# _plan_12_notes, _cage_plan (what main does) and _cage_report (the
+# report's line, report.yml).
 
 - name: "Cage plan: variable checks"
   ansible.builtin.include_tasks:
@@ -84,6 +87,12 @@
 - name: "Cage plan: what is there now"
   ansible.builtin.include_tasks:
     file: read.yml
+
+# The report's line (role 10): the state at the start of the run. main.yml
+# sets it again at its end.
+- name: "Cage plan: the line in the report"
+  ansible.builtin.include_tasks:
+    file: report.yml
 
 - name: "Cage plan R12-1 to R12-5: the host, the app and auto_sec's files"
   ansible.builtin.assert:
@@ -187,6 +196,8 @@
       refused_why: >-
         {{ '' if not (_cage_ref_want | bool) else ('old' if not (_cage_ref_new | bool)
            else ('foreign' if _cage_ref_now is not match('^(absent|ours [0-9a-f]{64})$') else '')) }}
+      # The folder of that setting is not there: main.yml makes it.
+      refused_dir_new: "{{ ((_cage_now[_cage_want[0].name].rdir | default('?')) if _cage_want | length > 0 else '?') == 'absent' }}"
   vars:
     _cage_prep_sha: "{{ lookup('ansible.builtin.file', 'auto-sec-cage-prepare', rstrip=false) | hash('sha256') }}"
     _cage_prep_now: "{{ (_cage_now[_cage_want[0].name].prepare | default('absent')) if _cage_want | length > 0 else 'absent' }}"
@@ -374,7 +385,8 @@
       {%- if _cage_plan.refused in ['write', 'replace'] -%}
       {%- set _ = out.append({'role': '12', 'part': 'cage', 'do': _cage_plan.refused,
                               'what': _cage_refused_file ~ ': systemd writes every system call it refuses for a service into the audit log'
-                                      ~ ' (the call is still refused; for every service started after this, not only the caged web apps)', 'note': ''}) -%}
+                                      ~ ' (the call is still refused; for every service started after this, not only the caged web apps)',
+                              'note': ('the folder ' ~ (_cage_refused_file | dirname) ~ " is new (root's, mode 0755)") if (_cage_plan.refused_dir_new | bool) else ''}) -%}
       {%- elif _cage_plan.refused == 'remove' -%}
       {%- set _ = out.append({'role': '12', 'part': 'cage', 'do': 'remove',
                               'what': _cage_refused_file ~ ': systemd no longer writes the system calls it refuses into the audit log'

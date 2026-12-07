@@ -101,7 +101,9 @@
       {%- if loop.first -%}{%- set _ = bad.append(label ~ ': dir is the folder of another web app, or inside it') -%}{%- endif -%}
       {%- endfor -%}
       {%- endif -%}
-      {%- set _ = seen.dirs.append(dir) -%}
+      {#- Only a dir of the right shape counts for the entries after it: a
+          wrong one (like /srv) would make every later app look nested. -#}
+      {%- if dir is match(_cage_dir_re) -%}{%- set _ = seen.dirs.append(dir) -%}{%- endif -%}
       {%- if (s.node | default('') | string) is not match(_cage_node_re) -%}
       {%- set _ = bad.append(label ~ ': node is the full path of the node program') -%}
       {%- endif -%}

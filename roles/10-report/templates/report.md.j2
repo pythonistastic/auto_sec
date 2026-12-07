@@ -163,6 +163,41 @@ Anything else says "not checked by auto_sec".
 {% if paranoia_level | default('standard') == "high" %}
 - Single Packet Authorization (fwknop): not checked by auto_sec
 {% endif %}
+{# The cage for a web app (0.10): role 12's _cage_report, {kind, lines}.
+    Its plan sets it at the start of the run, and its main.yml (or
+    remove.yml) again at the end, from what it read on the server; the
+    report runs after role 12. kind apps: one line per web app of this run;
+    left: the cage of an earlier run is still there (one line); off: none
+    is there. Role 12 builds a line from the app's name in cage_sites and
+    fixed words, and from unit names only after a pattern check. Here each
+    line is filtered once more (printable ASCII, backtick -> ', braces ->
+    ?) and cut to 300 characters; 20 lines at most. A fact of another
+    shape (not a mapping, an unknown kind, lines that are not a list of
+    texts, no line where one is needed) counts as not there: "not
+    checked". -#}
+{% set _cg = _cage_report | default({}, true) %}
+{% set _cg = _cg if _cg is mapping else {} %}
+{% set _cg_raw = _cg.lines | default(none) %}
+{% set _cg_list = _cg_raw is sequence and _cg_raw is not string and _cg_raw is not mapping
+                  and (_cg_raw | reject('string') | list | length) == 0 %}
+{% set _cg_lines = [] %}
+{% for _line in (_cg_raw if _cg_list else [])[:20] %}
+{% set _ = _cg_lines.append((_line | regex_replace('[^ -~]', '?') | replace('`', "'") | regex_replace('[{}]', '?'))[:300]) %}
+{% endfor %}
+{% set _cg_kind = (_cg.kind | default('')) if (_cg_list and (_cg.kind | default('')) is string) else '' %}
+{% set _cg_kind = _cg_kind if (_cg_kind == 'off' or (_cg_kind in ['apps', 'left'] and _cg_lines | length > 0)) else '' %}
+{% if _cg_kind == 'apps' %}
+- Web apps in a cage (role 12, read during this run):
+{% for _line in _cg_lines %}
+  - {{ _line }}
+{% endfor %}
+{% elif _cg_kind == 'left' %}
+- Cage for a web app (role 12, read during this run): {{ _cg_lines[0] }}
+{% elif _cg_kind == 'off' %}
+- Cage for a web app (role 12, read during this run): off (cage_enabled is false), and no cage of an earlier run is on this server
+{% else %}
+- Cage for a web app: not checked in this run
+{% endif %}
 - Web server: not checked by auto_sec
 
 ## 2. Data protection

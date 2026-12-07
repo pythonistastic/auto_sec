@@ -1,0 +1,54 @@
+---
+# roles/12-app-cage/tasks/report.yml - the cage's line in the report (role
+# 10). No host access: it uses what read.yml read. Included by plan.yml and
+# plan-remove.yml (the state at the start of the run), and by main.yml at
+# its end, after a fresh read (the state after the run). Needs _cage_want
+# and _cage_now.
+#
+# Sets _cage_report: {kind: apps, lines: [<one line per web app of this
+# run>]}. A line is built only from the app's name in cage_sites (it passed
+# the name pattern) and from fixed words, chosen by what read.yml read: is
+# auto_sec's unit there, does it run, in which mode its list is loaded, is
+# the boot link there. No text from the host goes into a line.
+# (left.yml sets kind left or off, remove.yml the lines after a removal.)
+
+- name: "Cage: the line in the report (what was read)"
+  ansible.builtin.set_fact:
+    _cage_report:
+      kind: apps
+      lines: "{{ _cage_report_lines }}"
+  vars:
+    _cage_report_lines: >-
+      {%- set out = [] -%}
+      {%- for c in _cage_want -%}
+      {%- set now = _cage_now[c.name] | default({}) -%}
+      {%- set unit = now.unit | default('?') | string -%}
+      {%- set act = (((now.state | default('? ? ?')) | string).split(' ') + ['?', '?'])[1] -%}
+      {%- set runs = act in ['active', 'activating', 'reloading'] -%}
+      {%- set aa = now.loaded | default('?') | string -%}
+      {%- set boot = ' Starts at boot.' if (now.link | default('') | string) == c.unit_file else ' Does not start at boot.' -%}
+      {%- if unit is match('^ours [0-9a-f]{64}$') -%}
+      {%- if not runs -%}
+      {%- set _ = out.append(c.name ~ ': its cage is set up, but the app does not run in it.' ~ boot) -%}
+      {%- elif aa == 'enforce' -%}
+      {%- set _ = out.append(c.name ~ ': runs in its cage. What is not on its short list is refused.' ~ boot) -%}
+      {%- elif aa == 'complain' -%}
+      {%- set _ = out.append(c.name ~ ': runs in its cage in try-out mode: nothing is refused, the list only reports.' ~ boot) -%}
+      {%- elif aa == 'absent' -%}
+      {%- set _ = out.append(c.name ~ ": runs under auto_sec's unit, but its short list is not loaded: nothing is refused.") -%}
+      {%- else -%}
+      {%- set _ = out.append(c.name ~ ": runs under auto_sec's unit, and its short list is loaded in a mode that auto_sec does not set.") -%}
+      {%- endif -%}
+      {%- elif unit == 'absent' -%}
+      {%- if (now.profile | default('?')) == 'absent' and (now.link | default('?')) == 'absent' and aa == 'absent' -%}
+      {%- set _ = out.append(c.name ~ ': nothing of its cage is on this server.') -%}
+      {%- else -%}
+      {%- set _ = out.append(c.name ~ ': parts of its cage are on this server, but not its unit: the app does not run in its cage.') -%}
+      {%- endif -%}
+      {%- elif unit in ['foreign', 'other'] -%}
+      {%- set _ = out.append(c.name ~ ": a unit file of its name is on this server, but it is not auto_sec's.") -%}
+      {%- else -%}
+      {%- set _ = out.append(c.name ~ ': what of its cage is on this server could not be read.') -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ out }}

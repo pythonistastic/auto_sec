@@ -38,7 +38,8 @@
 # 12 never deletes or changes an account (a note says how).
 #
 # Sets _plan_12 (list of {role, part, do, what, note}; [] = no change),
-# _plan_12_notes and _cage_plan (remove: true; what remove.yml does).
+# _plan_12_notes, _cage_plan (remove: true; what remove.yml does) and
+# _cage_report (the report's line, report.yml).
 
 - name: "Cage removal plan: variable checks"
   ansible.builtin.include_tasks:
@@ -80,6 +81,12 @@
 - name: "Cage removal plan: what is there now"
   ansible.builtin.include_tasks:
     file: read.yml
+
+# The report's line (role 10): the state at the start of the run, for the
+# apps that go. remove.yml sets it again after the work.
+- name: "Cage removal plan: the line in the report"
+  ansible.builtin.include_tasks:
+    file: report.yml
 
 - name: "Cage removal plan: what the accounts own, and the units of caged apps"
   ansible.builtin.include_tasks:

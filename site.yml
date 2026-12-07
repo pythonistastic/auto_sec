@@ -1,5 +1,6 @@
 ---
-# Master playbook. Runs every layer in order, one host at a time.
+# Master playbook. Runs every layer in order, one host at a time; the
+# report (layer 10) runs last.
 # Usage: ansible-playbook -i inventory/<server>.yml site.yml -l <server>
 #
 # Every run starts with checks that only read (pre_tasks), and then prints
@@ -598,13 +599,6 @@
       tags: ["watcher"]
       when: not (_l09_done | default(false) | bool)
 
-    - name: "Layer 10: security report (written on this computer)"
-      ansible.builtin.include_role:
-        name: 10-report
-        apply: { tags: ["report"] }
-      tags: ["report"]
-      when: _layer_10 | bool
-
     - name: "Layer 11: CVE watch (off unless cve_watch_enabled: true)"
       ansible.builtin.include_role:
         name: 11-cve-watch
@@ -630,3 +624,11 @@
         apply: { tags: ["cage"] }
       tags: ["cage"]
       when: _cage_rm | bool
+
+    # Last: the report states what the layers before it measured.
+    - name: "Layer 10: security report (written on this computer)"
+      ansible.builtin.include_role:
+        name: 10-report
+        apply: { tags: ["report"] }
+      tags: ["report"]
+      when: _layer_10 | bool

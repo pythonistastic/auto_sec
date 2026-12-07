@@ -1151,6 +1151,7 @@ Once a minute the watcher compares them with what it saw the last time.
 | Services, also the units and timers users keep in their own homes | "A new service", "A service was changed", "A service was set to start at boot" |
 | Files that run at every start or login: `/etc/ld.so.preload`, `/etc/profile.d`, `.bashrc`, `/etc/pam.d`, `~/.ssh/environment`, `~/.pam_environment`, `~/.forward`, `~/.procmailrc` and others | "A file that every program loads was changed", "The login settings were changed", "A new file that runs at every login" |
 | The system's own hook folders: kernel modules (`modprobe.d`), `tmpfiles.d`, sysctl, `binfmt.d`, xinetd and inetd, network hooks, `bash_completion.d` | "A new file that runs by itself", "A file that runs by itself was changed" |
+| systemd's own settings, which hand a setting or an environment to every service: `system.conf` and `user.conf`, their folders `system.conf.d` and `user.conf.d` (in `/etc/systemd` and `/run/systemd`), and the environment generators | "A new file that runs by itself", "A file that runs by itself was changed" |
 
 ```
 auto_sec break-in alert: myserver
@@ -2360,7 +2361,11 @@ break-in alerts said about themselves during the run. With break-in
 alerts on it also lists what the watcher learned so far: which service
 starts which program. With the buttons on it says how many accounts may
 press (a count, not their numbers) and shows the last 10 lines of what
-the buttons did. Everything else says "not
+the buttons did. For the cage of a web app (role 12) it says, for each
+app, what role 12 read at the end of its work: runs in its cage (in
+try-out mode or refusing), set up but not running, taken out; and
+whether it starts at boot. The report runs last, after every other
+layer. Everything else says "not
 checked by auto_sec". Lines for `client_name`, `client_domain` and
 `report_prepared_by` are left out when they are not set. Old
 `/root/security-report-*.md` files from 0.1–0.5 stay on the servers;
