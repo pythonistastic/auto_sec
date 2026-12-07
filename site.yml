@@ -38,6 +38,14 @@
     _layer_10: true
     _layer_11: "{{ (cve_watch_enabled | default(false) | string | lower) in ['true', 'yes', '1', 'on'] }}"
     _layer_12: "{{ (cage_enabled | default(false) | string | lower) in ['true', 'yes', '1', 'on'] }}"
+    # Role 12 takes web apps out of their cage (-e cage_remove; R12-9 checks
+    # it), with cage_enabled true or false. Such a run does nothing else in
+    # layer 12.
+    _cage_rm: "{{ (cage_remove | default('', true) | string | length) > 0 }}"
+    # Role 12 has something to say in the plan: the layer is on, a removal,
+    # or the cage of an earlier run is still on the server (_cage_left, set
+    # by roles/12-app-cage/tasks/left.yml).
+    _cage_cfg: "{{ (_layer_12 | bool) or (_cage_rm | bool) or (_cage_left | default(false) | bool) }}"
     # Whether --tags/--skip-tags select a layer. The plan includes run with
     # tags always, so they check it here: a layer the tags leave out plans
     # nothing and installs nothing.
@@ -311,7 +319,7 @@
 
     # The cage for a web app (role 12): cage_enabled, and with it the shape
     # of every entry in cage_sites (names and paths go into a unit file and
-    # into an AppArmor profile).
+    # into an AppArmor profile); -e cage_remove (R12-9).
     - name: "Preflight: cage variable checks"
       ansible.builtin.import_role:
         name: 12-app-cage
@@ -480,10 +488,29 @@
       tags: [always]
 
     - name: "Plan: layer 12 (the cage for a web app)"
-      when: (_layer_12 | bool) and (_sel_12 | bool)
+      when: (_layer_12 | bool) and not (_cage_rm | bool) and (_sel_12 | bool)
       ansible.builtin.include_role:
         name: 12-app-cage
         tasks_from: plan
+        apply: { tags: [always] }
+      tags: [always]
+
+    # -e cage_remove: the plan of a run that takes web apps out of their
+    # cage, instead of the plan above.
+    - name: "Plan: layer 12, take web apps out of their cage (-e cage_remove)"
+      when: (_cage_rm | bool) and (_sel_12 | bool)
+      ansible.builtin.include_role:
+        name: 12-app-cage
+        tasks_from: plan-remove
+        apply: { tags: [always] }
+      tags: [always]
+
+    # The cage off: say so when the cage of an earlier run is still there.
+    - name: "Preflight: the cage of an earlier run (read-only)"
+      when: not (_layer_12 | bool) and not (_cage_rm | bool) and (_sel_12 | bool)
+      ansible.builtin.include_role:
+        name: 12-app-cage
+        tasks_from: left
         apply: { tags: [always] }
       tags: [always]
 
@@ -593,4 +620,13 @@
         name: 12-app-cage
         apply: { tags: ["cage"] }
       tags: ["cage"]
-      when: _layer_12 | bool
+      when: (_layer_12 | bool) and not (_cage_rm | bool)
+
+    # -e cage_remove: only what its plan listed; nothing is set up.
+    - name: "Layer 12: take web apps out of their cage (-e cage_remove)"
+      ansible.builtin.include_role:
+        name: 12-app-cage
+        tasks_from: remove
+        apply: { tags: ["cage"] }
+      tags: ["cage"]
+      when: _cage_rm | bool

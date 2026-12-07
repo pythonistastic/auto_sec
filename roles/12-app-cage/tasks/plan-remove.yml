@@ -1,0 +1,338 @@
+---
+# roles/12-app-cage/tasks/plan-remove.yml - the read-only plan of a run that
+# takes web apps out of their cage (-e cage_remove=all or =<names>).
+#
+# site.yml includes this in pre_tasks (tags always) instead of plan.yml when
+# cage_remove is set (vars.yml, R12-9, has checked it). Read-only; also runs
+# in --check. Such a run only takes out: for no app, also not for those that
+# stay, anything is written, loaded, enabled or started.
+#
+#   R12-10 an app that is to go still runs in its cage (its unit is active,
+#          activating, reloading or deactivating, or systemd does not say
+#          that it is stopped). Role 12 never stops an app.
+#   R12-4  the unit file, the list or the boot link under auto_sec's name
+#          is not auto_sec's: auto_sec never removes it
+#   R12-7  a daemon-reload must not load unit edits of yours
+#
+# What goes for each app, in this order (the plan lines and the work in
+# remove.yml):
+#   a  its list out of the kernel, when it is loaded
+#   b  what the app's account owns in each writable folder goes back to
+#      root (nothing else in there changes owner, no link is followed); each
+#      file in secrets whose group is the account's: mode 0600, then group
+#      root
+#   c  the boot link (while it points at auto_sec's unit file), the unit
+#      file, the list, and AppArmor's stored copies of the list
+# then for all:
+#   d  the helper and systemd's setting for refused calls (each while it is
+#      auto_sec's), when no unit file auto-sec-cage-*.service of another app
+#      is left (also one that cage_sites does not name). The folder
+#      /etc/systemd/system.conf.d stays.
+#   e  a daemon-reload, when a unit that systemd had loaded goes or the
+#      setting goes; then reset-failed for those units (no plan line)
+# What is odd or gone is no refusal: a folder or file that is missing has
+# nothing to give back; one that is not safe to touch (a folder above it
+# that others can change, not a real folder, a secrets file that is not a
+# plain file of root's with one name, an account that no longer exists) is
+# left out, and a note says so with the command. The account stays: role
+# 12 never deletes or changes an account (a note says how).
+#
+# Sets _plan_12 (list of {role, part, do, what, note}; [] = no change),
+# _plan_12_notes and _cage_plan (remove: true; what remove.yml does).
+
+- name: "Cage removal plan: variable checks"
+  ansible.builtin.include_tasks:
+    file: vars.yml
+
+- name: "Cage removal plan: start from a safe value"
+  ansible.builtin.set_fact:
+    _plan_12: []
+    _plan_12_notes: []
+    _cage_plan: {}
+    _cage_want: []
+    _cage_rm_names: >-
+      {{ (cage_sites | map(attribute='name') | map('string') | list)
+         if (cage_remove | default('', true) | string) == 'all'
+         else ((cage_remove | default('', true) | string).split(',')) }}
+
+- name: "Cage removal plan: the web apps that go"
+  when: (_cs.name | string) in _cage_rm_names
+  ansible.builtin.set_fact:
+    _cage_want: >-
+      {%- set c = {'name': _cs.name | string,
+                   'account': (_cs.account | default('site-' ~ _cs.name)) | string,
+                   'dir': _cs.dir | string,
+                   'node': _cs.node | string,
+                   'script': (_cs.dir | string) ~ '/' ~ (_cs.start[0] | string),
+                   'writable': (_cs.writable | default([])) | map('string') | map('regex_replace', '^', (_cs.dir | string) ~ '/') | list,
+                   'secrets': (_cs.secrets | default([])) | map('string') | map('regex_replace', '^', (_cs.dir | string) ~ '/') | list,
+                   'unit': 'auto-sec-cage-' ~ _cs.name ~ '.service',
+                   'unit_file': _cage_unit_dir ~ '/auto-sec-cage-' ~ _cs.name ~ '.service',
+                   'profile': 'auto-sec-cage-' ~ _cs.name,
+                   'profile_file': _cage_profile_dir ~ '/auto-sec-cage-' ~ _cs.name,
+                   'link': _cage_wants_dir ~ '/auto-sec-cage-' ~ _cs.name ~ '.service'} -%}
+      {{ _cage_want + [c] }}
+  loop: "{{ cage_sites }}"
+  loop_control:
+    loop_var: _cs
+    label: "{{ _cs.name }}"
+
+- name: "Cage removal plan: what is there now"
+  ansible.builtin.include_tasks:
+    file: read.yml
+
+- name: "Cage removal plan: what the accounts own, and the units of caged apps"
+  ansible.builtin.include_tasks:
+    file: read-remove.yml
+
+- name: "Cage removal plan R12-10 and R12-4: every app is stopped, and auto_sec's files are auto_sec's"
+  ansible.builtin.assert:
+    quiet: true
+    that: _cage_refusals | length == 0
+    fail_msg: >-
+      The cage cannot be taken out on {{ inventory_hostname }}: {{ _cage_refusals | join(' ') }}
+      Nothing has been changed.
+  vars:
+    _cage_refusals: >-
+      {%- set out = [] -%}
+      {%- for c in _cage_want -%}
+      {%- set now = _cage_now[c.name] | default({}) -%}
+      {%- set who = 'The web app ' ~ c.name -%}
+      {%- set act = ((now.state | default('? ? ?')).split(' ') + ['?', '?'])[1] -%}
+      {%- if act in ['active', 'activating', 'reloading', 'deactivating'] -%}
+      {%- set _ = out.append('[R12-10] ' ~ who ~ ' still runs in its cage (' ~ c.unit ~ ' is ' ~ act ~ '). Role 12 never stops an app.'
+                             ~ ' Stop it yourself (sudo systemctl stop ' ~ c.unit ~ '), start the app your own way, then run again.') -%}
+      {%- elif act not in ['inactive', 'failed'] -%}
+      {%- set _ = out.append('[R12-10] ' ~ who ~ ': systemd does not say that ' ~ c.unit ~ ' is stopped'
+                             ~ ((' (it is ' ~ act ~ ')') if act is match('^[a-z-]{1,20}$') else '') ~ '. Role 12 never stops an app.'
+                             ~ ' Stop it yourself (sudo systemctl stop ' ~ c.unit ~ '), start the app your own way, then run again.') -%}
+      {%- endif -%}
+      {%- for f in [['unit', c.unit_file], ['profile', c.profile_file]] -%}
+      {%- set v = now[f[0]] | default('absent') -%}
+      {%- if v != 'absent' and v is not match('^ours [0-9a-f]{64}$') -%}
+      {%- set _ = out.append('[R12-4] ' ~ who ~ ': ' ~ f[1] ~ " is not auto_sec's (no auto_sec header, or not a plain file): auto_sec never removes it."
+                             ~ ' Move it away yourself if it should go, then run again.') -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- if (now.link | default('absent')) not in ['absent', c.unit_file] -%}
+      {%- set _ = out.append('[R12-4] ' ~ who ~ ': ' ~ c.link ~ ' is not a link to ' ~ c.unit_file ~ ': auto_sec never removes it.'
+                             ~ ' Move it away yourself if it should go, then run again.') -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ out }}
+
+- name: "Cage removal plan: decide"
+  ansible.builtin.set_fact:
+    _cage_plan:
+      remove: true
+      now: "{{ _cage_now }}"
+      rm_now: "{{ _cage_rm_now }}"
+      units: "{{ _cage_units }}"
+      sites: "{{ _cage_rm_sites }}"
+      others: "{{ _cage_rm_others }}"
+      prepare: "{{ 'remove' if (_cage_rm_others | length == 0 and _cage_rm_prep is match('^ours [0-9a-f]{64}$')) else '' }}"
+      prepare_now: "{{ _cage_rm_prep }}"
+      refused: "{{ 'remove' if (_cage_rm_others | length == 0 and _cage_rm_ref is match('^ours [0-9a-f]{64}$')) else '' }}"
+      refused_now: "{{ _cage_rm_ref }}"
+      reload: >-
+        {{ (_cage_rm_sites | selectattr('reload') | list | length > 0)
+           or (_cage_rm_others | length == 0 and _cage_rm_ref is match('^ours [0-9a-f]{64}$')) }}
+  vars:
+    # The first site's read holds the host's values (helper, setting).
+    _cage_rm_prep: "{{ (_cage_now[_cage_want[0].name].prepare | default('absent')) if _cage_want | length > 0 else 'absent' }}"
+    _cage_rm_ref: "{{ (_cage_now[_cage_want[0].name].refused | default('absent')) if _cage_want | length > 0 else 'absent' }}"
+    # Unit files of caged apps that this run does not take out: a line of
+    # the host whose name is not one of the units that go (a line that is
+    # not "<kind> <name>" counts too).
+    _cage_rm_others: >-
+      {%- set mine = _cage_want | map(attribute='unit') | list -%}
+      {%- set out = [] -%}
+      {%- for ln in _cage_units -%}
+      {%- set f = ln.split(' ', 1) -%}
+      {%- if not (f | length == 2 and f[0] in ['ours', 'other'] and f[1] in mine) -%}
+      {%- set _ = out.append(f[1] if (f | length == 2 and f[1] is match(_cage_unit_name_re)) else '?') -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ out }}
+    _cage_rm_sites: >-
+      {%- set out = [] -%}
+      {%- for c in _cage_want -%}
+      {%- set now = _cage_now[c.name] | default({}) -%}
+      {%- set rm = _cage_rm_now[c.name] | default({}) -%}
+      {%- set acct = now.acct | default('absent') | string -%}
+      {%- set uid = (acct.split(' ')[0]) if (acct is match('^[0-9]{1,10} ') and (acct.split(' ')[0] | int) > 0) else '' -%}
+      {%- set grp = (now.grp | default('?') | string) if (uid != '' and (now.grp | default('?') | string) is match(_cage_group_re)) else '' -%}
+      {%- set st = (now.state | default('? ? ?')).split(' ') -%}
+      {%- set notes = [] -%}
+      {%- set give = [] -%}
+      {%- for w in c.writable -%}
+      {%- set k = (now.w[loop.index0] | default('absent -')).split(' ')[0] -%}
+      {%- set r = ((rm.rw | default([]))[loop.index0] | default('bad -')).split(' ') -%}
+      {%- if k == 'absent' -%}
+      {%- elif k != 'dir' -%}
+      {%- set _ = notes.append(w ~ ' is not a real folder (a link or a file): auto_sec gives nothing back there. Look at it by hand.') -%}
+      {%- elif uid == '' -%}
+      {%- set _ = notes.append(w ~ ': the account ' ~ c.account ~ ' is not there (any more), so auto_sec cannot tell what was its own in there, and leaves it as it is (sudo chown -R root: ' ~ w ~ ' gives all of it to root).') -%}
+      {%- elif (r[1] | default('-')) is not match('^[0-9]{1,4}$') or (r[1] | int) == 0 -%}
+      {%- elif r[0] != 'ok' -%}
+      {%- set _ = notes.append(w ~ ': a folder above it can be changed by somebody else than root, so auto_sec does not give back what ' ~ c.account ~ ' owns in there. Look at it, then: sudo chown -R root: ' ~ w) -%}
+      {%- else -%}
+      {%- set _ = give.append({'path': w, 'i': loop.index0}) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- set fix = [] -%}
+      {%- for f in c.secrets -%}
+      {%- set v = (now.s[loop.index0] | default('absent - - - -')).split(' ') -%}
+      {%- set safe_above = ((rm.rs | default([]))[loop.index0] | default('bad')) == 'ok' -%}
+      {%- set by_hand = ' Look at it by hand (sudo chmod 0600 ' ~ f ~ '; sudo chgrp root ' ~ f ~ ').' -%}
+      {%- if v[0] == 'absent' -%}
+      {%- elif v[0] != 'file' -%}
+      {%- set _ = notes.append(f ~ ' is a link or not a plain file: auto_sec does not change it.' ~ by_hand) -%}
+      {%- elif uid == '' -%}
+      {%- if (v[2] | default('')) in [c.account, 'UNKNOWN'] -%}
+      {%- set _ = notes.append(f ~ ': the account ' ~ c.account ~ ' is not there (any more): auto_sec leaves the file as it is.' ~ by_hand) -%}
+      {%- endif -%}
+      {%- elif (v[2] | default('')) != grp -%}
+      {%- elif (v[1] | default('')) != '0' or (v[4] | default('')) != '1' -%}
+      {%- set _ = notes.append(f ~ " is not a plain file of root's with one name: auto_sec does not change it." ~ by_hand) -%}
+      {%- elif not safe_above -%}
+      {%- set _ = notes.append(f ~ ': a folder above it can be changed by somebody else than root: auto_sec does not change it.' ~ by_hand) -%}
+      {%- else -%}
+      {%- set _ = fix.append({'path': f, 'i': loop.index0,
+                              'was': ('now: group ' ~ v[2] ~ ', mode ' ~ v[3]) if ((v[3] | default('')) is match('^[0-7]{3,4}$')) else ''}) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- set unit_rm = (now.unit | default('absent')) is match('^ours [0-9a-f]{64}$') -%}
+      {%- set profile_rm = (now.profile | default('absent')) is match('^ours [0-9a-f]{64}$') -%}
+      {%- set link_rm = (now.link | default('absent')) == c.unit_file -%}
+      {%- set cache = (rm.cache | default('0') | string) is match('^[0-9]{1,4}$') and (rm.cache | int) > 0 -%}
+      {%- set unload = (now.loaded | default('absent')) != 'absent' -%}
+      {%- set _ = out.append({
+            'name': c.name, 'account': c.account, 'unit': c.unit, 'unit_file': c.unit_file, 'profile': c.profile,
+            'profile_file': c.profile_file, 'link': c.link, 'uid': uid, 'group': grp, 'acct': acct != 'absent',
+            'unload': unload, 'give': give, 'secret_fix': fix,
+            'link_rm': link_rm, 'unit_rm': unit_rm, 'profile_rm': profile_rm, 'cache': cache,
+            'reload': (unit_rm or link_rm) and st[0] != 'not-found',
+            'any': unload or give | length > 0 or fix | length > 0 or link_rm or unit_rm or profile_rm or cache,
+            'notes': notes}) -%}
+      {%- endfor -%}
+      {{ out }}
+
+# A daemon-reload loads every unit file edit on the host, not only auto_sec's
+# (the same query as plan.yml's R12-7).
+- name: "Cage removal plan: unit edits systemd has not loaded yet"
+  when: _cage_plan.reload | bool
+  ansible.builtin.command:
+    argv:
+      - sh
+      - -c
+      - |
+        systemctl list-units --all --no-legend --plain --full 2>/dev/null \
+          | awk '$2 == "loaded" { print $1 }' \
+          | xargs -r -d '\n' systemctl show -p Id,NeedDaemonReload -- 2>/dev/null \
+          | awk 'function flush() { if (nd == "yes" && id != "") print "U " id; id = ""; nd = "" }
+                 /^Id=/ { id = substr($0, 4) }
+                 /^NeedDaemonReload=/ { nd = substr($0, 18) }
+                 /^$/ { flush() }
+                 END { flush() }'
+        exit 0
+  register: _cage_pf_ndr
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: "Cage removal plan R12-7: a daemon-reload must not load edits of yours"
+  when: _cage_plan.reload | bool
+  ansible.builtin.assert:
+    quiet: true
+    that: _cage_pending | length == 0
+    fail_msg: >-
+      [R12-7] {{ inventory_hostname }} has unit edits systemd has not loaded yet: {{ _cage_pending | join(', ') }}.
+      Taking the cage out needs a daemon-reload (a unit systemd had loaded goes, or systemd's setting
+      for refused calls), which would load them too. Check them, run sudo systemctl daemon-reload
+      yourself, then run again; or drop -e cage_remove. Nothing has been changed.
+  vars:
+    _cage_pending: >-
+      {{ _cage_pf_ndr.stdout_lines | default([]) | select('match', '^U ') | map('regex_replace', '^U ', '')
+         | select('match', '^[A-Za-z0-9@._:\\\\-]{1,128}$') | reject('match', '^auto-sec-') | unique | list }}
+
+- name: "Cage removal plan: plan lines"
+  ansible.builtin.set_fact:
+    _plan_12: >-
+      {%- set out = [] -%}
+      {%- for s in _cage_plan.sites -%}
+      {%- if s.unload -%}
+      {%- set _ = out.append({'role': '12', 'part': 'cage', 'do': 'reload', 'what': 'AppArmor: the list ' ~ s.profile ~ ' is taken out of the kernel', 'note': ''}) -%}
+      {%- endif -%}
+      {%- for w in s.give -%}
+      {%- set _ = out.append({'role': '12', 'part': 'cage', 'do': 'write',
+                              'what': w.path ~ ' and what is in it: given back to root (what ' ~ s.account ~ ' owns in there; no link is followed)', 'note': ''}) -%}
+      {%- endfor -%}
+      {%- for f in s.secret_fix -%}
+      {%- set _ = out.append({'role': '12', 'part': 'cage', 'do': 'write',
+                              'what': f.path ~ ': only root may read it again (group root, mode 0600)', 'note': f.was}) -%}
+      {%- endfor -%}
+      {%- if s.link_rm -%}
+      {%- set _ = out.append({'role': '12', 'part': 'cage', 'do': 'remove', 'what': s.link ~ ': the web app ' ~ s.name ~ ' no longer starts at boot', 'note': ''}) -%}
+      {%- endif -%}
+      {%- if s.unit_rm -%}
+      {%- set _ = out.append({'role': '12', 'part': 'cage', 'do': 'remove', 'what': s.unit_file ~ ': the unit of the web app ' ~ s.name, 'note': ''}) -%}
+      {%- endif -%}
+      {%- if s.profile_rm or s.cache -%}
+      {%- set _ = out.append({'role': '12', 'part': 'cage', 'do': 'remove',
+                              'what': s.profile_file ~ ': the short list of the web app ' ~ s.name ~ " (and AppArmor's stored copy of it in " ~ _cage_aa_cache ~ ', if there is one)', 'note': ''}) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- if _cage_plan.prepare == 'remove' -%}
+      {%- set _ = out.append({'role': '12', 'part': 'cage', 'do': 'remove',
+                              'what': _cage_prepare ~ ' (root ran it before a caged app started; no caged web app is left)', 'note': ''}) -%}
+      {%- endif -%}
+      {%- if _cage_plan.refused == 'remove' -%}
+      {%- set _ = out.append({'role': '12', 'part': 'cage', 'do': 'remove',
+                              'what': _cage_refused_file ~ ': systemd no longer writes the system calls it refuses into the audit log'
+                                      ~ ' (no caged web app is left; a service that runs keeps writing them until its next restart)', 'note': ''}) -%}
+      {%- endif -%}
+      {%- if _cage_plan.reload | bool -%}
+      {%- set why = [] -%}
+      {%- set gone = _cage_plan.sites | selectattr('reload') | map(attribute='unit') | list -%}
+      {%- if gone | length > 0 -%}{%- set _ = why.append('it forgets ' ~ (gone | join(', '))) -%}{%- endif -%}
+      {%- if _cage_plan.refused == 'remove' -%}{%- set _ = why.append('it reads the changed setting in ' ~ _cage_refused_file) -%}{%- endif -%}
+      {%- set _ = out.append({'role': '12', 'part': 'cage', 'do': 'daemon-reload', 'what': 'systemd (' ~ (why | join('; ')) ~ ')', 'note': ''}) -%}
+      {%- endif -%}
+      {{ out }}
+    _plan_12_notes: >-
+      {%- set out = [] -%}
+      {%- set by_name = (cage_remove | default('', true) | string) != 'all' and (cage_enabled | string | lower) in _cage_yes_words -%}
+      {%- for s in _cage_plan.sites -%}
+      {%- if not s.any -%}
+      {%- set _ = out.append(s.name ~ ': nothing of its cage is on this server (no change)') -%}
+      {%- else -%}
+      {%- set _ = out.append(s.name ~ ': auto_sec does not start the app again: start it your own way') -%}
+      {%- endif -%}
+      {%- for n in s.notes -%}
+      {%- set _ = out.append(s.name ~ ': ' ~ n) -%}
+      {%- endfor -%}
+      {%- if s.acct -%}
+      {%- set _ = out.append(s.name ~ ': the account ' ~ s.account ~ ' stays (role 12 never deletes an account). sudo userdel ' ~ s.account ~ ' removes it when nothing of it is needed any more') -%}
+      {%- endif -%}
+      {%- if by_name -%}
+      {%- set _ = out.append(s.name ~ ': cage_enabled is true and cage_sites names it: take its entry out of cage_sites now, or the next run without -e cage_remove sets its cage up again') -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- set kept = [] -%}
+      {%- if _cage_plan.prepare_now is match('^ours [0-9a-f]{64}$') and _cage_plan.prepare != 'remove' -%}{%- set _ = kept.append(_cage_prepare) -%}{%- endif -%}
+      {%- if _cage_plan.refused_now is match('^ours [0-9a-f]{64}$') and _cage_plan.refused != 'remove' -%}{%- set _ = kept.append(_cage_refused_file) -%}{%- endif -%}
+      {%- if kept | length > 0 -%}
+      {%- set named = _cage_plan.others | reject('equalto', '?') | unique | list -%}
+      {%- set more = (_cage_plan.others | length) - ([named | length, 5] | min) -%}
+      {%- set shown = named[:5] + ((['and ' ~ more ~ ' more']) if more > 0 else []) -%}
+      {%- set _ = out.append((kept | join(' and ')) ~ ' stay' ~ ('s' if kept | length == 1 else '') ~ ': the unit file of another caged web app is still here ('
+                             ~ (shown | join(', ')) ~ '); ' ~ ('they go' if kept | length > 1 else 'it goes') ~ ' with the last one') -%}
+      {%- endif -%}
+      {%- if _cage_plan.others | length == 0 and _cage_plan.prepare_now not in ['absent'] and _cage_plan.prepare_now is not match('^ours [0-9a-f]{64}$') -%}
+      {%- set _ = out.append(_cage_prepare ~ " is not auto_sec's (no auto_sec header, or not a plain file): auto_sec leaves it alone") -%}
+      {%- endif -%}
+      {%- if _cage_plan.others | length == 0 and _cage_plan.refused_now not in ['absent'] and _cage_plan.refused_now is not match('^ours [0-9a-f]{64}$') -%}
+      {%- set _ = out.append(_cage_refused_file ~ " is not auto_sec's (no auto_sec header, or not a plain file): auto_sec leaves it alone") -%}
+      {%- endif -%}
+      {{ out }}

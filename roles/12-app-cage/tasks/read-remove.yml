@@ -1,0 +1,59 @@
+---
+# roles/12-app-cage/tasks/read-remove.yml - what a removal (-e cage_remove)
+# reads on top of read.yml. Read-only. plan-remove.yml includes it, and
+# remove.yml right before the change and once more after it. Needs
+# _cage_want and _cage_now (read.yml). Sets:
+#   _cage_rm_now  {<name>: {cache: <n>, rw: ["<ok|bad> <n|->", ...],
+#                  rs: ["<ok|bad>", ...]}}  (_cage_rm_read_sh)
+#   _cage_units   the lines of _cage_units_sh: the unit files of every caged
+#                 app on the host, "<ours|other> <name>"
+# The values come from the host: they are compared, and shown only after a
+# pattern check.
+
+- name: "Cage: what each account owns in its writable folders, and AppArmor's stored copies (read-only)"
+  ansible.builtin.command:
+    argv: >-
+      {{ ['sh', '-c', _cage_rm_read_sh, 'sh', _cage_uid, item.profile, _cage_aa_cache, item.writable | length | string]
+         + item.writable + item.secrets }}
+  environment:
+    LC_ALL: C
+  loop: "{{ _cage_want }}"
+  loop_control:
+    label: "{{ item.name }}"
+  vars:
+    _cage_acct: "{{ (_cage_now[item.name] | default({})).acct | default('absent') | string }}"
+    _cage_uid: >-
+      {{ _cage_acct.split(' ')[0]
+         if (_cage_acct is match('^[0-9]{1,10} ') and (_cage_acct.split(' ')[0] | int) > 0) else '-' }}
+  register: _cage_rm_read
+  changed_when: false
+  check_mode: false
+
+- name: "Cage: the unit files of caged web apps on this server (read-only)"
+  ansible.builtin.command:
+    argv: [sh, -c, "{{ _cage_units_sh }}", sh, "{{ _cage_header }}", "{{ _cage_unit_dir }}"]
+  environment:
+    LC_ALL: C
+  register: _cage_units_read
+  changed_when: false
+  check_mode: false
+
+- name: "Cage: remember what a removal finds"
+  ansible.builtin.set_fact:
+    _cage_units: "{{ _cage_units_read.stdout_lines | default([]) }}"
+    _cage_rm_now: >-
+      {%- set out = {} -%}
+      {%- for r in _cage_rm_read.results -%}
+      {%- set one = {'cache': '?', 'rw': [], 'rs': []} -%}
+      {%- for ln in r.stdout_lines | default([]) -%}
+      {%- if ln is match('^cache ') -%}
+      {%- set _ = one.update({'cache': ln[6:]}) -%}
+      {%- elif ln is match('^rw ') -%}
+      {%- set _ = one.rw.append(ln[3:]) -%}
+      {%- elif ln is match('^rs ') -%}
+      {%- set _ = one.rs.append(ln[3:]) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- set _ = out.update({r.item.name: one}) -%}
+      {%- endfor -%}
+      {{ out }}

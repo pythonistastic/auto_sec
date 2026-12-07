@@ -31,6 +31,13 @@
 #           (R08-13), a key that is no fingerprint (R08-14) or a service
 #           that is no unit name (R08-15) stops at pre-task 2 (no
 #           connection); with login alerts on the checks pass
+#       s25-s30  the way back out of the cage (role 12, -e cage_remove):
+#           a bad shape or a name twice, all with cage_enabled true, a
+#           name that is not in cage_sites, an empty cage_sites, a bad
+#           entry (checked also with cage_enabled false), or tags that
+#           leave the cage out stop at pre-task 2 with R12-9 (no
+#           connection); all with cage_enabled false and --tags cage
+#           passes
 #   p*  the plan summary (tests/site/semantics/plan.yml) with fixture facts
 #       p1  the canary: every line, "no change", no approval needed
 #       p2-p5  same input: same id; a changed note: same id; a changed item
@@ -209,6 +216,38 @@ for PB in "${ANSIBLES[@]}"; do
   [ "$rc" != 0 ] && has "$L" "[R08-14] detection_buttons_never_lock item 1 is not a fingerprint" \
     && has "$L" "[R08-15] detection_buttons_never_stop item 1 is not a unit name" && ! has "$L" UNREACHABLE
   ok "$tag s24: a key that is no fingerprint and a service that is no unit name: R08-14 and R08-15, no connection" $?
+  # The way back out of the cage (role 12, -e cage_remove): R12-9 is part
+  # of the same pre-task.
+  SHOP='{"cage_sites": [{"name": "shop", "dir": "/srv/shop", "node": "/usr/bin/node", "start": ["server.js"]}]}'
+  L=$W/$tag-s25.log; rc=$(site "$L" three.yml -l h1 -e "$SHOP" -e 'cage_remove=shop;reboot')
+  [ "$rc" != 0 ] && has "$L" "[R12-9] cage_remove is all (every web app in cage_sites) or the names" && ! has "$L" UNREACHABLE
+  ok "$tag s25: cage_remove of a bad shape: R12-9, no connection" $?
+  L=$W/$tag-s25b.log; rc=$(site "$L" three.yml -l h1 -e "$SHOP" -e cage_remove=shop,shop)
+  [ "$rc" != 0 ] && has "$L" "[R12-9] cage_remove is all (every web app in cage_sites) or the names" && ! has "$L" UNREACHABLE
+  ok "$tag s25b: a name twice in cage_remove: R12-9, no connection" $?
+  L=$W/$tag-s26.log; rc=$(site "$L" three.yml -l h1 -e "$SHOP" -e cage_enabled=true -e cage_remove=all)
+  [ "$rc" != 0 ] && has "$L" "[R12-9] cage_remove is all and cage_enabled is true for h1. To take the cage out, set cage_enabled: false" \
+    && ! has "$L" UNREACHABLE
+  ok "$tag s26: cage_remove=all with cage_enabled true: R12-9, no connection" $?
+  L=$W/$tag-s27.log; rc=$(site "$L" three.yml -l h1 -e "$SHOP" -e cage_remove=shop,blog)
+  [ "$rc" != 0 ] && has "$L" "[R12-9] cage_remove names blog, and cage_sites has no web app of that name" && ! has "$L" UNREACHABLE
+  ok "$tag s27: a name that is not in cage_sites: R12-9, no connection" $?
+  L=$W/$tag-s28.log; rc=$(site "$L" three.yml -l h1 -e cage_remove=all)
+  [ "$rc" != 0 ] && has "$L" "[R12-9] cage_remove is set, but cage_sites is empty" && ! has "$L" UNREACHABLE
+  ok "$tag s28: cage_remove with an empty cage_sites: R12-9, no connection" $?
+  L=$W/$tag-s28b.log
+  rc=$(site "$L" three.yml -l h1 -e cage_remove=all -e '{"cage_sites": [{"name": "shop", "dir": "/tmp/shop", "node": "/usr/bin/node", "start": ["server.js"]}]}')
+  [ "$rc" != 0 ] && has "$L" "dir cannot be in a home folder, in /tmp" && ! has "$L" UNREACHABLE
+  ok "$tag s28b: with cage_remove every entry is checked, also with cage_enabled false: no connection" $?
+  L=$W/$tag-s29.log; rc=$(site "$L" three.yml -l h1 -e "$SHOP" -e cage_remove=all --tags base)
+  [ "$rc" != 0 ] && has "$L" "[R12-9] cage_remove is set, but --tags or --skip-tags leave layer 12 (cage) out" && ! has "$L" UNREACHABLE
+  ok "$tag s29: cage_remove while --tags leave the cage out: R12-9, no connection" $?
+  L=$W/$tag-s29b.log; rc=$(site "$L" three.yml -l h1 -e "$SHOP" -e cage_remove=all --skip-tags cage)
+  [ "$rc" != 0 ] && has "$L" "[R12-9] cage_remove is set, but --tags or --skip-tags leave layer 12 (cage) out" && ! has "$L" UNREACHABLE
+  ok "$tag s29b: cage_remove with --skip-tags cage: R12-9, no connection" $?
+  L=$W/$tag-s30.log; rc=$(site "$L" three.yml -l h1 -e "$SHOP" -e cage_remove=all --tags cage)
+  [ "$rc" != 0 ] && ! has "$L" "[R12-" && first_connect_task "$L" | grep -q 'R00-3'
+  ok "$tag s30: cage_remove=all with cage_enabled false and --tags cage: the checks pass; first connection at R00-3" $?
 
   # --- p: the plan summary ---------------------------------------------------------
   rc=$(plan p1 canary -e @cases/canary.json); F=$W/$tag-p1.json

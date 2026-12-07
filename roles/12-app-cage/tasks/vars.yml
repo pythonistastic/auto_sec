@@ -1,7 +1,14 @@
 ---
 # roles/12-app-cage/tasks/vars.yml - role 12 variable checks. No host access.
-# Included by plan.yml (layer 12 on); site.yml also imports it in pre_tasks,
-# so a wrong value is told before anything is read.
+# Included by plan.yml (layer 12 on) and plan-remove.yml (-e cage_remove);
+# site.yml also imports it in pre_tasks, so a wrong value is told before
+# anything is read.
+#
+#   R12-9  -e cage_remove (a one-off switch) is all or names of web apps in
+#          cage_sites; all only together with cage_enabled: false;
+#          cage_sites is not empty (auto_sec takes out only web apps named
+#          there); the tags select layer 12. With cage_remove set, every
+#          entry of cage_sites is checked also with cage_enabled: false.
 
 - name: "Cage: cage_enabled and cage_sites have a safe shape"
   ansible.builtin.assert:
@@ -17,8 +24,40 @@
       cage_enabled and cage_log_refused_calls are true or false, and cage_sites is a list with one
       entry per web app (20 at most). Nothing has been changed.
 
+# Before the shape of each entry: with an empty cage_sites R12-9 says what
+# is wrong. The names it shows passed the name pattern.
+- name: "Cage R12-9: -e cage_remove names web apps of cage_sites"
+  when: (cage_remove | default('', true) | string | length) > 0
+  ansible.builtin.assert:
+    quiet: true
+    that: _cage_rm_bad | length == 0
+    fail_msg: "[R12-9] {{ _cage_rm_bad | join(' ') }} Nothing has been changed."
+  vars:
+    _cage_rm_bad: >-
+      {%- set out = [] -%}
+      {%- set v = cage_remove | default('', true) -%}
+      {%- set names = (v | string).split(',') -%}
+      {%- set known = [] -%}
+      {%- for s in cage_sites if s is mapping -%}{%- set _ = known.append(s.name | default('') | string) -%}{%- endfor -%}
+      {%- if v is not string or (v != 'all' and (names | length > 20 or (names | reject('match', _cage_name_re) | list | length > 0)
+                                                 or (names | unique | list | length) != (names | length))) -%}
+      {%- set _ = out.append('cage_remove is all (every web app in cage_sites) or the names of web apps in cage_sites, joined by commas without spaces, like shop or shop,blog (20 at most, each once).') -%}
+      {%- elif cage_sites | length == 0 -%}
+      {%- set _ = out.append('cage_remove is set, but cage_sites is empty. auto_sec takes out only the web apps named there: it needs their folders to give back what the app wrote. Put the entries back into cage_sites and run again.') -%}
+      {%- elif v == 'all' and (cage_enabled | string | lower) in _cage_yes_words -%}
+      {%- set _ = out.append('cage_remove is all and cage_enabled is true for ' ~ inventory_hostname ~ '. To take the cage out, set cage_enabled: false in host_vars and run once with -e cage_remove=all. To keep it, drop -e cage_remove.') -%}
+      {%- elif v != 'all' and (names | reject('in', known) | list | length > 0) -%}
+      {%- set _ = out.append('cage_remove names ' ~ (names | reject('in', known) | join(', ')) ~ ', and cage_sites has no web app of that name. auto_sec takes out only the web apps named there.') -%}
+      {%- endif -%}
+      {%- if not (_sel_12 | default(true) | bool) -%}
+      {%- set _ = out.append('cage_remove is set, but --tags or --skip-tags leave layer 12 (cage) out, so nothing would be taken out. Run with --tags cage, or without --tags.') -%}
+      {%- endif -%}
+      {{ out }}
+
 - name: "Cage: every web app in cage_sites has a safe shape"
-  when: (cage_enabled | string | lower) in _cage_yes_words
+  when: >-
+    (cage_enabled | string | lower) in _cage_yes_words
+    or (cage_remove | default('', true) | string | length) > 0
   ansible.builtin.assert:
     quiet: true
     that: _cage_bad | length == 0

@@ -1,0 +1,156 @@
+---
+# roles/12-app-cage/tasks/remove.yml - take web apps out of their cage
+# (-e cage_remove=all or =<names>).
+#
+# site.yml includes this instead of main.yml when cage_remove is set. It
+# follows plan-remove.yml (site.yml pre_tasks) and does only what that plan
+# listed, in its order:
+#   M12-1  the host must be as the plan saw it
+#   a-d    one script on the host (_cage_rm_sh) proves each thing right
+#          before it changes or deletes it: the list out of the kernel; what
+#          the app's account owns in its writable folders back to root; the
+#          files with secrets back to root only; the boot link (only while it
+#          points at auto_sec's unit file), the unit file and the list (only
+#          while their first line is auto_sec's header), AppArmor's stored
+#          copies of the list; the helper (header on line 2) and systemd's
+#          setting for refused calls
+#   e      a daemon-reload, then reset-failed for the units that went
+#   M12-3  read again: everything the plan listed is gone, no list of these
+#          apps is loaded, and the hand-backs hold
+# It never stops, starts or restarts an app, and never changes an account.
+# In --check nothing changes.
+
+- name: "Cage removal: the removal plan must have run in this play"
+  ansible.builtin.assert:
+    quiet: true
+    that: _cage_plan is defined and (_cage_plan.remove | default(false) | bool)
+    fail_msg: >-
+      Taking the cage out needs its plan (site.yml includes roles/12-app-cage/tasks/plan-remove.yml
+      in pre_tasks when -e cage_remove is set). Nothing has been changed.
+
+- name: "Cage removal: what is there now"
+  ansible.builtin.include_tasks:
+    file: read.yml
+
+- name: "Cage removal: what the accounts own, and the units of caged apps"
+  ansible.builtin.include_tasks:
+    file: read-remove.yml
+
+- name: "Cage removal M12-1: the host must be as the plan saw it"
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - _cage_now == _cage_plan.now
+      - _cage_rm_now == _cage_plan.rm_now
+      - _cage_units == _cage_plan.units
+    fail_msg: >-
+      [M12-1] An account, a file or a unit of the cage on {{ inventory_hostname }} changed during
+      this run. Nothing was changed by layer 12. Run again.
+
+- name: "Cage removal: check mode"
+  when: ansible_check_mode
+  ansible.builtin.debug:
+    msg: >-
+      Check mode: the real run takes {{ _cage_plan.sites | selectattr('any') | map(attribute='name') | join(', ') or 'nothing' }}
+      out of the cage, as the plan lists.
+
+- name: "Cage removal: take it out"
+  when: not ansible_check_mode
+  block:
+    - name: "Cage removal a-d: the lists, the hand-backs and auto_sec's files"
+      when: _cage_rm_specs | length > 0
+      ansible.builtin.command:
+        argv: "{{ ['sh', '-c', _cage_rm_sh, 'sh', _cage_header, _cage_header2, _cage_aa_cache] + _cage_rm_specs }}"
+      environment:
+        LC_ALL: C
+      register: _cage_rm_out
+      changed_when: "'done ' in _cage_rm_out.stdout"
+      vars:
+        _cage_rm_specs: >-
+          {%- set out = [] -%}
+          {%- for s in _cage_plan.sites -%}
+          {%- if s.unload -%}{%- set _ = out.append('a=' ~ s.profile ~ '=' ~ s.profile_file) -%}{%- endif -%}
+          {%- for w in s.give -%}{%- set _ = out.append('w=' ~ s.uid ~ '=' ~ w.path) -%}{%- endfor -%}
+          {%- for f in s.secret_fix -%}{%- set _ = out.append('s=' ~ s.group ~ '=' ~ f.path) -%}{%- endfor -%}
+          {%- if s.link_rm -%}{%- set _ = out.append('l=' ~ s.link ~ '=' ~ s.unit_file) -%}{%- endif -%}
+          {%- if s.unit_rm -%}{%- set _ = out.append('1=' ~ s.unit_file) -%}{%- endif -%}
+          {%- if s.profile_rm -%}{%- set _ = out.append('1=' ~ s.profile_file) -%}{%- endif -%}
+          {%- if s.cache -%}{%- set _ = out.append('c=' ~ s.profile) -%}{%- endif -%}
+          {%- endfor -%}
+          {%- if _cage_plan.prepare == 'remove' -%}{%- set _ = out.append('2=' ~ _cage_prepare) -%}{%- endif -%}
+          {%- if _cage_plan.refused == 'remove' -%}{%- set _ = out.append('1=' ~ _cage_refused_file) -%}{%- endif -%}
+          {{ out }}
+
+    - name: "Cage removal e: systemd forgets the units that went, or reads its changed setting"
+      when: _cage_plan.reload | bool
+      ansible.builtin.command:
+        argv: [systemctl, daemon-reload]
+      changed_when: true
+
+    # A unit that had failed would stay in systemd's list with its file
+    # gone. A name systemd no longer knows only gets a line on stderr.
+    - name: "Cage removal e: forget the last state of the units that went"
+      when: _cage_gone | length > 0
+      ansible.builtin.command:
+        argv: "{{ ['systemctl', 'reset-failed', '--'] + _cage_gone }}"
+      changed_when: false
+      failed_when: false
+      vars:
+        _cage_gone: "{{ _cage_plan.sites | selectattr('reload') | map(attribute='unit') | list }}"
+
+    - name: "Cage removal M12-3: what is there now"
+      ansible.builtin.include_tasks:
+        file: read.yml
+
+    - name: "Cage removal M12-3: what the accounts own now"
+      ansible.builtin.include_tasks:
+        file: read-remove.yml
+
+    - name: "Cage removal M12-3: everything the plan listed is gone, and the hand-backs hold"
+      ansible.builtin.assert:
+        quiet: true
+        that: _cage_left | length == 0
+        fail_msg: >-
+          [M12-3] After the removal, this is still on {{ inventory_hostname }}: {{ _cage_left | join('; ') }}{{
+          (' (' ~ (_cage_said | join('; ')) ~ ')') if _cage_said | length > 0 else '' }}.
+          A file that is no longer auto_sec's own is left alone. Look at it by hand.
+      vars:
+        _cage_said: >-
+          {{ (_cage_rm_out.stdout_lines | default([])) | select('match', '^left ') | map('regex_replace', '[^ -~]', '?')
+             | map('regex_replace', '[{}]', '?') | map('truncate', 160, true, '...') | list }}
+        _cage_left: >-
+          {%- set out = [] -%}
+          {%- for s in _cage_plan.sites -%}
+          {%- set now = _cage_now[s.name] | default({}) -%}
+          {%- set rm = _cage_rm_now[s.name] | default({}) -%}
+          {%- if (now.loaded | default('?')) != 'absent' -%}{%- set _ = out.append('the list ' ~ s.profile ~ ' is loaded') -%}{%- endif -%}
+          {%- for w in s.give -%}
+          {%- if ((rm.rw | default([]))[w.i] | default('? ?')).split(' ')[1] | default('?') != '0' -%}
+          {%- set _ = out.append(w.path ~ ' (' ~ s.account ~ ' still owns something in there)') -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- for f in s.secret_fix -%}
+          {%- set v = ((now.s | default([]))[f.i] | default('? ? ? ? ?')).split(' ') -%}
+          {%- if not (v[0] == 'file' and v[1] == '0' and v[2] == 'root' and v[3] == '600') -%}
+          {%- set _ = out.append(f.path ~ ' (not group root, mode 0600)') -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- if s.link_rm and (now.link | default('?')) != 'absent' -%}{%- set _ = out.append(s.link) -%}{%- endif -%}
+          {%- if s.unit_rm and (now.unit | default('?')) != 'absent' -%}{%- set _ = out.append(s.unit_file) -%}{%- endif -%}
+          {%- if s.profile_rm and (now.profile | default('?')) != 'absent' -%}{%- set _ = out.append(s.profile_file) -%}{%- endif -%}
+          {%- if s.cache and (rm.cache | default('?') | string) != '0' -%}
+          {%- set _ = out.append("AppArmor's stored copy of " ~ s.profile ~ ' in ' ~ _cage_aa_cache) -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- set first = _cage_now[_cage_plan.sites[0].name] | default({}) if _cage_plan.sites | length > 0 else {} -%}
+          {%- if _cage_plan.prepare == 'remove' and (first.prepare | default('?')) != 'absent' -%}{%- set _ = out.append(_cage_prepare) -%}{%- endif -%}
+          {%- if _cage_plan.refused == 'remove' and (first.refused | default('?')) != 'absent' -%}{%- set _ = out.append(_cage_refused_file) -%}{%- endif -%}
+          {{ out }}
+
+    - name: "Cage removal: result"
+      when: _cage_plan.sites | selectattr('any') | list | length > 0
+      ansible.builtin.debug:
+        msg: >-
+          {{ _cage_plan.sites | selectattr('any') | map(attribute='name') | join(', ') }}: out of the cage on
+          {{ inventory_hostname }}. auto_sec did not start the app: start it your own way. The account stays
+          (sudo userdel removes it).

@@ -1,0 +1,41 @@
+---
+# roles/12-app-cage/tasks/left.yml - read-only. For a run with
+# cage_enabled: false and no -e cage_remove that selects layer 12:
+# setting cage_enabled to false removes nothing, as everywhere in auto_sec.
+# When unit files auto-sec-cage-*.service with auto_sec's header are on the
+# server, one note in the plan says that the cage of an earlier run stays,
+# and how to take it out. Sets _cage_left (site.yml's _cage_cfg then shows
+# role 12's line in the plan: "no change" with the note), _plan_12 ([]) and
+# _plan_12_notes. Names read from the host are shown only after a pattern
+# check.
+
+- name: "Cage: is the cage of an earlier run still on this server? (read-only)"
+  ansible.builtin.command:
+    argv: [sh, -c, "{{ _cage_units_sh }}", sh, "{{ _cage_header }}", "{{ _cage_unit_dir }}"]
+  environment:
+    LC_ALL: C
+  register: _cage_left_read
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: "Cage: the cage of an earlier run stays (a note in the plan)"
+  when: _cage_left_units | length > 0
+  ansible.builtin.set_fact:
+    _cage_left: true
+    _plan_12: []
+    _plan_12_notes:
+      - >-
+        the cage of an earlier run stays on this server and keeps working (cage_enabled: false removes
+        nothing): {{ _cage_left_text }}.
+        To take it out, name the apps in cage_sites and run once with -e cage_remove=all: the plan then
+        lists everything that goes.
+  vars:
+    _cage_left_units: >-
+      {{ (_cage_left_read.stdout_lines | default([])) | select('match', '^ours ') | map('regex_replace', '^ours ', '') | list }}
+    _cage_left_shown: "{{ _cage_left_units | select('match', _cage_unit_name_re) | list }}"
+    _cage_left_text: >-
+      {%- set more = (_cage_left_units | length) - ([_cage_left_shown | length, 5] | min) -%}
+      {%- set parts = _cage_left_shown[:5] | list -%}
+      {%- if more > 0 -%}{%- set _ = parts.append('and ' ~ more ~ ' more') -%}{%- endif -%}
+      {{ parts | join(', ') }}

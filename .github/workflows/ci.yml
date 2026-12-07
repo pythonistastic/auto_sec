@@ -1044,7 +1044,12 @@ jobs:
   # list; cage_log_refused_calls: false removes it); the messages: role 08's
   # break-in alerts with a fake Telegram on the runner tell what the cage
   # reports (try-out) and refuses, counted, not one message per event, and
-  # nothing for a healthy restart. It cannot show a real server's app or pm2.
+  # nothing for a healthy restart; last, the way back (-e cage_remove): an
+  # app that runs is refused, one app is taken out by name while the other
+  # runs on, then all: the files go, the lists are unloaded, what the app's
+  # account owns is root's again, the account stays, a second removal
+  # changes nothing, and an ordinary run puts the app back into its cage.
+  # It cannot show a real server's app or pm2.
   cage-live:
     name: cage-live (${{ matrix.os }})
     strategy:

@@ -2133,33 +2133,70 @@ log. `sudo auto-sec-breakin cage` lists what each app's cage reported.
 
 ### Going back
 
-There is no run that takes the cage out yet. By hand:
+**When the site is down, the fast way is by hand.** Stop the cage's
+unit, take it out of the start at boot, and start the app the old way:
 
 ```bash
 sudo systemctl stop auto-sec-cage-shop
 sudo rm /etc/systemd/system/multi-user.target.wants/auto-sec-cage-shop.service
 ```
 
-Then start the app the old way, and set `cage_enabled: false` (or
-`active: false` for that app), or the next run starts the cage's unit
-again. The old start works as before: root can still read and write
-everything. To remove the rest as well:
+The old start works as before: root can still read and write everything.
+Then set `cage_enabled: false` (or `active: false` for that app), or the
+next run starts the cage's unit again.
+
+**Then one run takes the rest out.** Keep the app in `cage_sites`
+(auto_sec needs its folders), set `cage_enabled: false`, and run once
+with:
 
 ```bash
-sudo rm /etc/systemd/system/auto-sec-cage-shop.service
-sudo rm /etc/systemd/system.conf.d/90-auto-sec-refused-calls.conf
-sudo systemctl daemon-reload
-sudo apparmor_parser -R /etc/apparmor.d/auto-sec-cage-shop
-sudo rm /etc/apparmor.d/auto-sec-cage-shop
-sudo chown -R root:root /srv/shop
-sudo chmod 0600 /srv/shop/.env.local
-sudo userdel site-shop
+ansible-playbook -i inventory site.yml -l myserver --tags cage -e cage_remove=all
 ```
+
+Or name one app, and keep the others in their cage:
+`-e cage_remove=shop` (several: `shop,blog`). Then take its entry out of
+`cage_sites`. `cage_enabled: false` alone removes nothing.
+
+Each app must be stopped first. Role 12 never stops an app: while one
+still runs, the run stops before it changes anything (R12-10). The plan
+lists everything that goes:
+
+```
+12 cage:      reload: AppArmor: the list auto-sec-cage-shop is taken out of the kernel
+              write: /srv/shop/.next/cache and what is in it: given back to root (what site-shop owns in there; no link is followed)
+              write: /srv/shop/.next/server/route-cache and what is in it: given back to root (what site-shop owns in there; no link is followed)
+              write: /srv/shop/.env.local: only root may read it again (group root, mode 0600)
+              remove: /etc/systemd/system/multi-user.target.wants/auto-sec-cage-shop.service: the web app shop no longer starts at boot
+              remove: /etc/systemd/system/auto-sec-cage-shop.service: the unit of the web app shop
+              remove: /etc/apparmor.d/auto-sec-cage-shop: the short list of the web app shop (and AppArmor's stored copy of it in /var/cache/apparmor, if there is one)
+              remove: /usr/local/sbin/auto-sec-cage-prepare (root ran it before a caged app started; no caged web app is left)
+              remove: /etc/systemd/system.conf.d/90-auto-sec-refused-calls.conf: systemd no longer writes the system calls it refuses into the audit log (no caged web app is left; a service that runs keeps writing them until its next restart)
+              daemon-reload: systemd (it forgets auto-sec-cage-shop.service; it reads the changed setting in /etc/systemd/system.conf.d/90-auto-sec-refused-calls.conf)
+```
+
+The helper and systemd's setting for refused calls go with the last
+caged app: while the unit file of another one is still there, they stay,
+and a note says so. A file of auto_sec's name that is not auto_sec's is
+never removed (R12-4). A second run with the same switch changes nothing.
+
+What stays:
+
+- **The account** (`site-shop`). Role 12 never deletes an account. The
+  plan's notes say so; `sudo userdel site-shop` removes it.
+- **The app's files.** The folders the app wrote are root's again, and
+  its settings files are for root only (mode 0600). If the app ran as
+  another account than root before, give its folders and its settings
+  files back to that account yourself
+  (`sudo chown -R <account>: <folder>`).
+- A folder or a file that is not safe to touch (a folder above it that
+  others can change, a link, a file with a second name) is left as it
+  is. The plan's notes name it, with the command.
+
+auto_sec does not start the app again. Start it your own way.
 
 ### Not there yet
 
 - An app that pm2 starts, kept under pm2.
-- A run that takes the cage out again.
 - Apps in Docker.
 
 ## The detectors of auto_sec 0.1–0.5 (roles 08 and 09)

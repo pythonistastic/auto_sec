@@ -2,7 +2,7 @@
 # roles/12-app-cage/tasks/plan.yml - role 12's read-only plan (opt-in).
 #
 # site.yml includes this in pre_tasks (tags always) when cage_enabled is
-# true (_layer_12). Read-only; also runs in --check. It writes only scratch
+# true (_layer_12) and -e cage_remove is not set. Read-only; also runs in --check. It writes only scratch
 # copies of the lists under /run/auto-sec/cage-sim (tmpfs, root only,
 # removed), so that apparmor_parser can read them without loading them.
 #
@@ -25,6 +25,8 @@
 #          calls) must not load unit edits of yours
 #   R12-8  a file with the app's secrets is a plain file of root's with one
 #          name (the folders above it fall under R12-5)
+# R12-9 (-e cage_remove) is in vars.yml; a run with -e cage_remove plans in
+# plan-remove.yml instead (R12-10, and R12-4 and R12-7 for the removal).
 #
 # Role 12 never builds the app, never changes its code, and never stops or
 # restarts an app that runs: a changed unit file counts from the app's next

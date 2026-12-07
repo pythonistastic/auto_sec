@@ -42,7 +42,16 @@ changes. auto_sec is a personal research project, not a production service — s
     what a cage reports or refuses ("auto_sec cage alert"), counted per
     app, not one message per event. `auto-sec-breakin cage` lists them.
     No button. The plan of role 12 notes when nothing would tell you.
-  - Not there yet: apps under pm2, and a run that takes the cage out.
+  - The way back: `-e cage_remove=all` (with `cage_enabled: false`) or
+    `-e cage_remove=<names>` takes apps out of their cage. The app must
+    be stopped first (R12-10: role 12 never stops an app). Its list is
+    unloaded, its unit file, boot link and list go, what its account owns
+    in its folders and its `secrets` files are root's again; the helper
+    and the setting for refused calls go with the last caged app. The
+    account stays. Every change is checked afterwards (M12-3).
+    `cage_enabled: false` alone removes nothing; the plan then notes the
+    cage that stays.
+  - Not there yet: apps under pm2.
 
 ## [0.9.0] - 2026-12-02
 

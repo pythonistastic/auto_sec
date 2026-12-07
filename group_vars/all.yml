@@ -577,6 +577,16 @@ cage_sites: []
 # An app that runs already logs them from its next restart. false: auto_sec
 # removes its file again (with cage_enabled: true).
 cage_log_refused_calls: true
+# One-off switch: pass with -e on one run, never in host_vars. Takes web
+# apps of cage_sites out of their cage again: -e cage_remove=all (only with
+# cage_enabled: false), or one or more by name, joined by commas without
+# spaces (-e cage_remove=shop). Each app must be stopped first: role 12
+# never stops an app. Its list, its unit file and its boot link go; what
+# its account owns in its writable folders and its files in secrets are
+# root's again. The helper and the setting for refused calls go with the
+# last caged app. The account stays. The plan lists each thing first.
+# cage_enabled: false alone removes nothing.
+cage_remove: ""
 
 # Let's Encrypt registration email for certbot
 letsencrypt_email: "CHANGE_ME@example.com"

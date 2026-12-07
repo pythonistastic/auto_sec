@@ -44,6 +44,18 @@
 #      restart of the app sends no message (node's clone3 is only counted).
 #      The plan of role 12 notes, before, that nothing tells what a cage
 #      reports, and no longer once the break-in alerts are on.
+#   z  the way back (-e cage_remove), last: an app that runs is refused
+#      (R12-10); twin stopped and taken out by name: its link, unit file
+#      and list go and its list is unloaded, while shop runs on untouched
+#      and the helper and the setting stay for it (a note says why); all
+#      with cage_enabled: true is refused (R12-9); cage_enabled: false
+#      alone changes nothing and notes the cage that stays; then shop,
+#      stopped, with a set-user-ID file of its account planted in its
+#      folder: everything goes, the folders and the settings file are
+#      root's again (the planted file is no longer set-user-ID), the code
+#      is unchanged, the account stays, systemd forgets the unit; a second
+#      removal changes nothing; and an ordinary run puts the app back into
+#      its cage with the same account. --check changes nothing.
 set -u -o pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
@@ -73,7 +85,13 @@ LINK=/etc/systemd/system/multi-user.target.wants/$UNIT
 HELPER=/usr/local/sbin/auto-sec-cage-prepare
 REFUSED=/etc/systemd/system.conf.d/90-auto-sec-refused-calls.conf   # systemd's setting for refused calls
 LOGCALLS=                        # cage_log_refused_calls in the vars: empty = not named (the default, true)
+CAGE_ON=true                     # cage_enabled in the vars (part z: false)
 TWIN_UNIT=auto-sec-cage-twin.service
+TWIN_FILE=/etc/systemd/system/$TWIN_UNIT
+TWIN_PROFILE=auto-sec-cage-twin
+TWIN_PROFILE_FILE=/etc/apparmor.d/$TWIN_PROFILE
+TWIN_LINK=/etc/systemd/system/multi-user.target.wants/$TWIN_UNIT
+TWIN_ACCT=site-twin
 ARMED=/etc/ci-cage-test-hole     # the hole of the test site answers only while this file is there
 ENVF=$SITE/.env.local            # the test site's settings file: a test word, no real secret
 SECRETS='[.env.local]'           # the field secrets of the first app
@@ -186,7 +204,7 @@ write_vars() { # mode [a file with more entries for cage_sites]
       office_static_ip: ""
       paranoia_level: standard
       $logcalls
-      cage_enabled: true
+      cage_enabled: $CAGE_ON
       cage_sites:
         - name: shop
           dir: $SITE
@@ -258,6 +276,32 @@ dash_times() { # base: the sum of the counts of "start a program: /usr/bin/dash"
     | awk '{ n += $1 } END { print n + 0 }'
 }
 mplay() { play "$@" --tags detection; }
+# part z (the way back): what the cage has on the server, to compare before
+# and after a run that must change nothing
+cage_state() {
+  local f
+  for f in "$UNIT_FILE" "$TWIN_FILE" "$PROFILE_FILE" "$TWIN_PROFILE_FILE" "$LINK" "$TWIN_LINK" "$HELPER" "$REFUSED" "$ENVF"; do
+    printf '%s %s %s\n' "$f" "$(sudo -n stat -c '%F %U %G %a %N' -- "$f" 2>/dev/null || echo absent)" "$(sudo -n sha256sum -- "$f" 2>/dev/null | cut -c1-16)"
+  done
+  sudo -n grep -E '^auto-sec-cage-' /sys/kernel/security/apparmor/profiles 2>/dev/null | sort
+  getent passwd "$ACCT" "$TWIN_ACCT" | cut -d: -f1,3
+  sudo -n find "$SITE/.next/cache" "$SITE/.next/server/route-cache" -printf '%u %g %m %p\n' 2>/dev/null | sort | sha256sum | cut -c1-16
+  systemctl show -p Id,ActiveState,MainPID -- "$UNIT" "$TWIN_UNIT" | paste -sd' ' -
+}
+same_state() { # case what before-file
+  local now
+  now=$(cage_state)
+  if [ "$now" = "$(cat "$3")" ]; then pass "$1" "$2"; else fail "$1" "$2: $(diff "$3" <(printf '%s\n' "$now") | grep '^[<>]' | head -n 4 | cut -c1-200 | paste -sd'#' -)"; fi
+}
+code_sum() { # one checksum over the app's code outside its writable folders and its settings file: names, owners, modes, contents
+  {
+    sudo -n find "$SITE" -xdev \( -path "$SITE/.next/cache" -o -path "$SITE/.next/server/route-cache" -o -path "$ENVF" \) -prune \
+      -o -printf '%y %u %g %m %p\n' 2>/dev/null | sort
+    sudo -n find "$SITE" -xdev \( -path "$SITE/.next/cache" -o -path "$SITE/.next/server/route-cache" -o -path "$ENVF" \) -prune \
+      -o -type f -print0 2>/dev/null | sudo -n xargs -0 -r sha256sum | sort -k2
+  } | sha256sum | cut -c1-16
+}
+loaded_lists() { sudo -n grep -c -E "^$1 " /sys/kernel/security/apparmor/profiles 2>/dev/null || true; }   # list: 1 while loaded
 
 # --- setup ---------------------------------------------------------------------------
 echo "== setup"
@@ -631,5 +675,140 @@ expect l "with false and that file: ansible-playbook rc" "$rc" 0
 log_has l l-again "12 cage:      no change" "the plan changes nothing"
 expect l "the file that is not auto_sec's is still there" "$(sudo -n head -n 1 "$REFUSED" 2>/dev/null)" "# a test file of the runner, not auto_sec's"
 sudo -n rm -f "$REFUSED"
+
+# --- z: the way back (-e cage_remove) -------------------------------------------------------
+echo "== z: the way back"
+# Part l took systemd's setting for refused calls out: an ordinary run puts it back.
+LOGCALLS=
+write_vars refuse "$WORK/twin.yml"
+rc=0
+dplay z-setting || rc=$?
+expect z "systemd's setting for refused calls is back (an ordinary run): rc" "$rc" 0
+expect z "... it is there" "$(sudo -n ls "$REFUSED" 2>/dev/null | wc -l | tr -d ' ')" 1
+
+# 1. twin still runs: R12-10, nothing changed
+cage_state >"$WORK/z-state0"
+rc=0
+dplay z-busy -e cage_remove=twin || rc=$?
+if [ "$rc" != 0 ]; then pass z "twin still runs: the run refuses"; else fail z "twin still runs: the run refuses (rc 0)"; fi
+log_has z z-busy "[R12-10] The web app twin still runs in its cage ($TWIN_UNIT is active)" "R12-10 names the app"
+log_has z z-busy "Stop it yourself (sudo systemctl stop $TWIN_UNIT)" "... and says how to stop it"
+same_state z "nothing changed" "$WORK/z-state0"
+
+# 2. twin stopped: only twin's pieces go; the helper and the setting stay for shop
+sudo -n systemctl stop "$TWIN_UNIT"
+pid0=$(main_pid "$UNIT")
+cage_state >"$WORK/z-state1"
+rc=0
+dplay z-twin-check -e cage_remove=twin --check || rc=$?
+expect z "twin, --check: ansible-playbook rc" "$rc" 0
+for s in "reload: AppArmor: the list $TWIN_PROFILE is taken out of the kernel" \
+  "remove: $TWIN_LINK: the web app twin no longer starts at boot" \
+  "remove: $TWIN_FILE: the unit of the web app twin" \
+  "remove: $TWIN_PROFILE_FILE: the short list of the web app twin" \
+  "daemon-reload: systemd (it forgets $TWIN_UNIT)" \
+  "stay: the unit file of another caged web app is still here ($UNIT)" \
+  "twin: the account $TWIN_ACCT stays"; do
+  log_has z z-twin-check "$s" "the plan says '${s:0:60}...'"
+done
+log_lacks z z-twin-check "remove: $HELPER" "the plan keeps the helper"
+log_lacks z z-twin-check "remove: $REFUSED" "the plan keeps systemd's setting for refused calls"
+same_state z "--check changed nothing" "$WORK/z-state1"
+rc=0
+dplay z-twin -e cage_remove=twin || rc=$?
+expect z "twin: the run: ansible-playbook rc" "$rc" 0
+expect z "twin's link, unit file and list are gone" "$(sudo -n ls "$TWIN_LINK" "$TWIN_FILE" "$TWIN_PROFILE_FILE" 2>/dev/null | wc -l | tr -d ' ')" 0
+expect z "twin's list is not loaded" "$(loaded_lists "$TWIN_PROFILE")" 0
+expect z "shop is untouched (the same process)" "$(main_pid "$UNIT")" "$pid0"
+expect z "shop still answers" "$(code "http://127.0.0.1:$PORT/")" 200
+expect z "the helper and the setting are still there" "$(sudo -n ls "$HELPER" "$REFUSED" 2>/dev/null | wc -l | tr -d ' ')" 2
+expect z "twin's account is still there" "$(getent passwd "$TWIN_ACCT" >/dev/null && echo there || echo none)" there
+
+# 3. all with cage_enabled: true: R12-9 (no connection is needed for it)
+rc=0
+dplay z-all-on -e cage_remove=all || rc=$?
+if [ "$rc" != 0 ]; then pass z "cage_remove=all with cage_enabled true: refused"; else fail z "cage_remove=all with cage_enabled true: refused (rc 0)"; fi
+log_has z z-all-on "[R12-9] cage_remove is all and cage_enabled is true" "R12-9 says why"
+
+# 4. cage_enabled: false and no switch: a note, no change
+CAGE_ON=false
+write_vars refuse "$WORK/twin.yml"
+rc=0
+dplay z-off || rc=$?
+expect z "cage_enabled false: ansible-playbook rc" "$rc" 0
+log_has z z-off "12 cage:      no change" "the plan changes nothing"
+log_has z z-off "the cage of an earlier run stays on this server and keeps working (cage_enabled: false removes nothing): $UNIT. To take it out" \
+  "the plan notes the cage that stays, and how to take it out"
+expect z "cage_enabled false changes nothing" "$(changed_tasks z-off | tr '\n' ';')" ""
+
+# 5. shop still runs: R12-10
+cage_state >"$WORK/z-state2"
+rc=0
+dplay z-all-busy -e cage_remove=all || rc=$?
+if [ "$rc" != 0 ]; then pass z "shop still runs: the run refuses"; else fail z "shop still runs: the run refuses (rc 0)"; fi
+log_has z z-all-busy "[R12-10] The web app shop still runs in its cage" "R12-10 names the app"
+same_state z "nothing changed" "$WORK/z-state2"
+
+# 6. a set-user-ID file of the app's account in one of its folders
+PLANT=$SITE/.next/cache/ci-planted
+sudo -n -u "$ACCT" touch "$PLANT" && sudo -n -u "$ACCT" chmod 4755 "$PLANT"
+expect z "planted: a set-user-ID file of the app's account" "$(owner_of "$PLANT")" "$ACCT 4755"
+
+# 7. shop stopped: everything goes
+sudo -n systemctl stop "$UNIT"
+code0=$(code_sum)
+cage_state >"$WORK/z-state3"
+rc=0
+dplay z-all-check -e cage_remove=all --check || rc=$?
+expect z "all, --check: ansible-playbook rc" "$rc" 0
+for s in "reload: AppArmor: the list $PROFILE is taken out of the kernel" \
+  "write: $SITE/.next/cache and what is in it: given back to root" \
+  "write: $SITE/.next/server/route-cache and what is in it: given back to root" \
+  "write: $ENVF: only root may read it again (group root, mode 0600)" \
+  "now: group $ACCT, mode 640" \
+  "remove: $LINK: the web app shop no longer starts at boot" \
+  "remove: $UNIT_FILE: the unit of the web app shop" \
+  "remove: $PROFILE_FILE: the short list of the web app shop" \
+  "remove: $HELPER (root ran it before a caged app started; no caged web app is left)" \
+  "remove: $REFUSED: systemd no longer writes the system calls it refuses into the audit log" \
+  "daemon-reload: systemd (it forgets $UNIT; it reads the changed setting in $REFUSED)" \
+  "shop: the account $ACCT stays (role 12 never deletes an account)" \
+  "twin: nothing of its cage is on this server"; do
+  log_has z z-all-check "$s" "the plan says '${s:0:60}...'"
+done
+same_state z "--check changed nothing" "$WORK/z-state3"
+rc=0
+dplay z-all -e cage_remove=all || rc=$?
+expect z "all: the run: ansible-playbook rc" "$rc" 0
+expect z "every file of the cage is gone" "$(sudo -n ls "$LINK" "$UNIT_FILE" "$PROFILE_FILE" "$HELPER" "$REFUSED" 2>/dev/null | wc -l | tr -d ' ')" 0
+expect z "AppArmor keeps no copy of the list" "$(sudo -n find /var/cache/apparmor -name "$PROFILE" 2>/dev/null | wc -l | tr -d ' ')" 0
+expect z "the list is not loaded" "$(loaded_lists "$PROFILE")" 0
+expect z "nothing in the two folders is anybody's but root's" \
+  "$(sudo -n find "$SITE/.next/cache" "$SITE/.next/server/route-cache" ! -user root 2>/dev/null | wc -l | tr -d ' ')" 0
+expect z "the planted file is root's and no longer set-user-ID" "$(owner_of "$PLANT")" "root 755"
+expect z "the settings file is for root only again" "$(rights_of "$ENVF")" "root root 600"
+expect z "the app's code is unchanged" "$(code_sum)" "$code0"
+expect z "the account is still there" "$(getent passwd "$ACCT" >/dev/null && echo there || echo none)" there
+expect z "systemd no longer knows the unit" "$(systemctl show -p LoadState --value -- "$UNIT")" not-found
+expect z "no unit of a cage has failed" "$(systemctl list-units --all --failed --no-legend --plain 'auto-sec-cage-*' 2>/dev/null | wc -l | tr -d ' ')" 0
+
+# 8. the same run again: no change
+rc=0
+dplay z-all-again -e cage_remove=all || rc=$?
+expect z "again: ansible-playbook rc" "$rc" 0
+log_has z z-all-again "12 cage:      no change" "a second removal plans no change"
+log_has z z-all-again "shop: nothing of its cage is on this server" "... and says that nothing is there"
+expect z "a second removal changes nothing" "$(changed_tasks z-all-again | tr '\n' ';')" ""
+
+# 9. back into the cage: the way back left a clean state
+CAGE_ON=true
+write_vars refuse "$WORK/twin.yml"
+rc=0
+dplay z-back || rc=$?
+expect z "back into the cage: ansible-playbook rc" "$rc" 0
+log_lacks z z-back "user: create system user $ACCT" "the account is used again (no new one)"
+log_has z z-back "write: $UNIT_FILE: the web app shop as $ACCT" "the plan sets the cage up again"
+if answers "$PORT"; then pass z "the app comes up in its cage and answers"; else fail z "the app comes up in its cage and answers"; sudo -n journalctl -u "$UNIT" -n 20 --no-pager -o cat | cut -c1-200; fi
+expect z "it runs as its own account" "$(ps -o user= -p "$(main_pid "$UNIT")" 2>/dev/null | tr -d ' ')" "$ACCT"
 
 finish

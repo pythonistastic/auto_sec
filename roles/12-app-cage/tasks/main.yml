@@ -15,11 +15,16 @@
 # systemd like a daemon-reload). A daemon-reload runs only when a unit that
 # systemd has loaded changed, or systemd's setting for refused calls
 # (cage_log_refused_calls). In --check nothing is written or started.
+#
+#   M12-1  the host must be as the plan saw it
+#   M12-2  every started web app must stay up
+# A run with -e cage_remove does not come here: remove.yml takes apps out
+# of their cage (M12-1, M12-3).
 
 - name: "Cage: the plan must have run in this play"
   ansible.builtin.assert:
     quiet: true
-    that: _cage_plan is defined and _cage_plan | length > 0
+    that: _cage_plan is defined and _cage_plan | length > 0 and not (_cage_plan.remove | default(false) | bool)
     fail_msg: >-
       Role 12 needs its plan (site.yml includes roles/12-app-cage/tasks/plan.yml in
       pre_tasks). Nothing has been changed.
