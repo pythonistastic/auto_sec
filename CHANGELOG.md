@@ -33,10 +33,23 @@ changes. auto_sec is a personal research project, not a production service — s
     every service started after it logs its refused calls, not only the
     caged apps. An app that runs already logs them from its next restart
     (a note in the plan). `false` removes auto_sec's file again.
-  - It stops before any change when the app's code or a folder above it
-    is not root's (R12-2, R12-5), when a file of its names is not
-    auto_sec's (R12-4), and when AppArmor is off or systemd is older
-    than 249 (R12-1).
+  - It stops before any change when somebody else than root can change
+    node, the app's folder or a folder above them or above a writable
+    folder (R12-2, R12-5), when a file of its names is not auto_sec's
+    (R12-4), and when AppArmor is off or systemd is older than 249
+    (R12-1). Files of the app that are not root's, or that everybody may
+    write, do not stop it: the plan's notes count them.
+  - The settings are checked before any connection: the account's name
+    starts with `site-` (never `www-data` or another account that
+    something else uses), and `writable` holds neither `.next` nor
+    `.next/server` themselves, nor the folder of the program in `start`
+    (the app could rewrite what it runs).
+  - When a started app does not stay up, M12-2 shows its last log lines
+    marked `app> `: the app's own words, not auto_sec's.
+  - A new build: remove the app's writable folders first, then build as
+    root, then restart. They belong to the app's account, and a build as
+    root must not follow its links or trust its cache. The README
+    ("After a new build") says how; auto_sec does not check it.
   - Messages: with the break-in alerts on, the watcher reads the
     kernel's audit messages (a third source, `CAP_AUDIT_READ`) and tells
     what a cage reports or refuses ("auto_sec cage alert"), counted per
@@ -50,7 +63,11 @@ changes. auto_sec is a personal research project, not a production service — s
     and the setting for refused calls go with the last caged app. The
     account stays. Every change is checked afterwards (M12-3).
     `cage_enabled: false` alone removes nothing; the plan then notes the
-    cage that stays.
+    cage that stays. In the folders it gives back, the access lists
+    (ACLs) are cleared and nobody but root may write any more; links in
+    there stay, and a note counts them (another note when `setfacl` is
+    not installed). R12-10 now says: stop the app, run again, and start
+    it your own way when you need it up.
   - The report has a line about the cage: for each app what role 12 read
     at the end of its work (runs in its cage, in try-out mode or
     refusing; set up but not running; taken out), and whether it starts
@@ -68,6 +85,12 @@ changes. auto_sec is a personal research project, not a production service — s
     writes down what is in these new places without a message.
   - Tests of the cage's settings, and a section about role 12 in
     SECURITY.md.
+  - An independent security read of role 12 was done before the
+    release. It led to the stricter `account` and `writable` checks, the
+    marked log lines, the cleaner way back, the build order above, and
+    plainer limits in the README and SECURITY.md (how the watcher reads
+    the kernel's audit messages, and what a cage message does not
+    prove).
   - Not there yet: apps under pm2.
 
 ### Changed

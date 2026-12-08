@@ -25,9 +25,11 @@
 #      process); a command line, a program and a program the app brings
 #      along are refused; the app still writes its own two folders; after
 #      a restart its code is read-only for it; a second run changes nothing
-#   b  root builds the app again while it runs (a build removes one of the
-#      two folders) and restarts it: it starts, the folder is back, and
-#      what root wrote into the app's folders is the app's (no link followed)
+#   b  root builds the app again while it runs, as the README says: first
+#      it removes the app's two writable folders, then it builds (what the
+#      build made there is root's), then it restarts the app: it starts,
+#      the folders are back and the app's, and what root wrote into them
+#      is the app's (no link followed)
 #   g  what role 12 refuses: a folder above a writable folder that others
 #      can change (R12-5), a secrets file that is a link (R12-8), a unit
 #      file that is not auto_sec's (R12-4), the helper on a link, and an app
@@ -56,8 +58,12 @@
 #      with cage_enabled: true is refused (R12-9); cage_enabled: false
 #      alone changes nothing and notes the cage that stays; then shop,
 #      stopped, with a set-user-ID file of its account planted in its
-#      folder: everything goes, the folders and the settings file are
-#      root's again (the planted file is no longer set-user-ID), the code
+#      folder (and a folder and a file everybody may write, a link, and
+#      access lists where the runner has setfacl): everything goes, the
+#      folders and the settings file are root's again (the planted file
+#      is no longer set-user-ID, only root may write the planted folder
+#      and file, their access lists are gone, the link stays and the
+#      result names it, the file it names is untouched), the code
 #      is unchanged, the account stays, systemd forgets the unit; a second
 #      removal changes nothing; and an ordinary run puts the app back into
 #      its cage with the same account. --check changes nothing.
@@ -584,17 +590,30 @@ info m "node's clone3 calls that were only counted at the restart: $(( $(int_of 
 
 # --- b: a new build -------------------------------------------------------------------
 echo "== b: root builds the app again"
+# The README's order: the app's writable folders go first (they are the
+# app's: a build as root must not follow its links or read its cache).
+sudo -n rm -rf "$SITE/.next/cache" "$SITE/.next/server/route-cache"
+expect b "root removed the app's writable folders before the build" \
+  "$(owner_of "$SITE/.next/cache") $(owner_of "$SITE/.next/server/route-cache")" "absent absent"
 if build build2; then pass b "root builds the app again while it runs"; else fail b "root builds the app again while it runs"; tail -n 20 "$LOGS/build2.log"; fi
 expect b "the app answers during and after the build" "$(code "http://127.0.0.1:$PORT/")" 200
-expect b "the build removed one of the two folders" "$(owner_of "$SITE/.next/server/route-cache")" absent
+case $(owner_of "$SITE/.next/cache") in
+  "root "*) pass b "the cache folder the build made is root's (the app had no hand in it)" ;;
+  absent) info b "the build made no cache folder" ;;
+  *) fail b "the cache folder the build made is root's (got '$(owner_of "$SITE/.next/cache")')" ;;
+esac
+expect b "nothing in the writable folders is the app's before the restart" \
+  "$(sudo -n find "$SITE/.next/cache" "$SITE/.next/server/route-cache" -user "$ACCT" 2>/dev/null | wc -l | tr -d ' ')" 0
 info b "what the build left as root's in the app's cache folder: $(sudo -n find "$SITE/.next/cache" -user root 2>/dev/null | wc -l | tr -d ' ') file(s) or folder(s)"
+sudo -n mkdir -p "$SITE/.next/cache"
 sudo -n touch "$SITE/.next/cache/ci-roots-file"
 sudo -n ln -s /etc/hostname "$SITE/.next/cache/ci-link"
 hostname0=$(rights_of /etc/hostname)
 t0=$(date +%s)
 sudo -n systemctl restart "$UNIT"
 if answers "$PORT"; then pass b "the app starts with the new build"; else fail b "the app starts with the new build"; sudo -n journalctl -u "$UNIT" -n 20 --no-pager -o cat | cut -c1-200; fi
-expect b "the folder is back, the app's own" "$(owner_of "$SITE/.next/server/route-cache")" "$ACCT 700"
+expect b "the folders are back, the app's own" \
+  "$(owner_of "$SITE/.next/cache") $(owner_of "$SITE/.next/server/route-cache")" "$ACCT 700 $ACCT 700"
 expect b "what root wrote into the app's folders is the app's now" "$(sudo -n find "$SITE/.next/cache" "$SITE/.next/server/route-cache" ! -user "$ACCT" 2>/dev/null | wc -l | tr -d ' ')" 0
 expect b "a link in there was not followed" "$(rights_of /etc/hostname)" "$hostname0"
 sudo -n rm -f "$SITE/.next/cache/ci-link" "$SITE/.next/cache/ci-roots-file"
@@ -664,6 +683,7 @@ dplay g-busy || rc=$?
 if [ "$rc" != 0 ]; then pass g "an app whose port is taken: the run fails"; else fail g "an app whose port is taken: the run fails (rc 0)"; fi
 log_has g g-busy "[M12-2] $TWIN_UNIT" "M12-2 names the unit"
 log_has g g-busy "EADDRINUSE" "M12-2 shows the app's own words"
+log_has g g-busy "in the app's own words (each after app>): app> " "... each line marked as the app's"
 case $(sudo -n systemctl is-active "$TWIN_UNIT") in
   inactive | failed) pass g "the app that did not stay up was stopped again" ;;
   *) fail g "the app that did not stay up was stopped again (it is $(sudo -n systemctl is-active "$TWIN_UNIT"))" ;;
@@ -728,7 +748,8 @@ rc=0
 dplay z-busy -e cage_remove=twin || rc=$?
 if [ "$rc" != 0 ]; then pass z "twin still runs: the run refuses"; else fail z "twin still runs: the run refuses (rc 0)"; fi
 log_has z z-busy "[R12-10] The web app twin still runs in its cage ($TWIN_UNIT is active)" "R12-10 names the app"
-log_has z z-busy "Stop it yourself (sudo systemctl stop $TWIN_UNIT)" "... and says how to stop it"
+log_has z z-busy "Stop it yourself (sudo systemctl stop $TWIN_UNIT), then run again; start the app your own way when you need it up." \
+  "... and says how to stop it, and to start it again only after the run"
 same_state z "nothing changed" "$WORK/z-state0"
 
 # 2. twin stopped: only twin's pieces go; the helper and the setting stay for shop
@@ -789,6 +810,38 @@ same_state z "nothing changed" "$WORK/z-state2"
 PLANT=$SITE/.next/cache/ci-planted
 sudo -n -u "$ACCT" touch "$PLANT" && sudo -n -u "$ACCT" chmod 4755 "$PLANT"
 expect z "planted: a set-user-ID file of the app's account" "$(owner_of "$PLANT")" "$ACCT 4755"
+# ... and, as the app's account: a folder everybody may write, a file
+# everybody may write, and a link. The link names a file outside the app's
+# folders that is the account's and that everybody may write: a way back
+# that followed the link would give that file to root and take its rights.
+OPEN=$SITE/.next/cache/ci-open
+OPENF=$SITE/.next/cache/ci-open-file
+OPENL=$SITE/.next/cache/ci-link
+AWAY=$WORK/z-link-target
+sudo -n install -o "$ACCT" -g "$ACCT" -m 0666 /dev/null "$AWAY"
+sudo -n -u "$ACCT" mkdir -m 0777 "$OPEN"
+sudo -n -u "$ACCT" touch "$OPENF" && sudo -n -u "$ACCT" chmod 0666 "$OPENF"
+sudo -n -u "$ACCT" ln -s "$AWAY" "$OPENL"
+away0=$(rights_of "$AWAY")
+expect z "planted: a folder and a file everybody may write, and a link" \
+  "$(owner_of "$OPEN"), $(owner_of "$OPENF"), $(sudo -n test -L "$OPENL" && echo link || echo none)" "$ACCT 777, $ACCT 666, link"
+expect z "... the link names a file of the app's account that everybody may write" "$(owner_of "$AWAY")" "$ACCT 666"
+nlinks=$(sudo -n find "$SITE/.next/cache" -xdev -type l 2>/dev/null | wc -l | tr -d ' ')
+info z "links in the app's cache folder now: $nlinks"
+# ... and access lists (ACLs) on that folder: one for another account, and
+# one that new files in there get
+ACLS=no
+acl_of() { # path: "named" when it has an entry for another account, "default" when it has entries for new files
+  sudo -n getfacl -c -p -- "$1" 2>/dev/null \
+    | awk '/^user:[^:]+:/ { u++ } /^default:/ { d++ } END { print (u ? "named" : "-") " " (d ? "default" : "-") }'
+}
+if command -v setfacl >/dev/null 2>&1 && command -v getfacl >/dev/null 2>&1; then
+  ACLS=yes
+  sudo -n -u "$ACCT" setfacl -m u:nobody:rwx "$OPEN" && sudo -n -u "$ACCT" setfacl -d -m u:nobody:rwx "$OPEN"
+  expect z "planted: access lists on that folder" "$(acl_of "$OPEN")" "named default"
+else
+  info z "setfacl or getfacl is not on this runner: no access lists planted"
+fi
 
 # 7. shop stopped: everything goes
 sudo -n systemctl stop "$UNIT"
@@ -809,7 +862,9 @@ for s in "reload: AppArmor: the list $PROFILE is taken out of the kernel" \
   "remove: $REFUSED: systemd no longer writes the system calls it refuses into the audit log" \
   "daemon-reload: systemd (it forgets $UNIT; it reads the changed setting in $REFUSED)" \
   "shop: the account $ACCT stays (role 12 never deletes an account)" \
-  "twin: nothing of its cage is on this server"; do
+  "twin: nothing of its cage is on this server" \
+  "shop: $SITE/.next/cache: $nlinks link(s) inside stay as they are" \
+  "and nobody but root may write in there (no access lists)"; do
   log_has z z-all-check "$s" "the plan says '${s:0:60}...'"
 done
 same_state z "--check changed nothing" "$WORK/z-state3"
@@ -822,6 +877,15 @@ expect z "the list is not loaded" "$(loaded_lists "$PROFILE")" 0
 expect z "nothing in the two folders is anybody's but root's" \
   "$(sudo -n find "$SITE/.next/cache" "$SITE/.next/server/route-cache" ! -user root 2>/dev/null | wc -l | tr -d ' ')" 0
 expect z "the planted file is root's and no longer set-user-ID" "$(owner_of "$PLANT")" "root 755"
+expect z "the folder everybody could write is root's, and only root may write it" "$(owner_of "$OPEN")" "root 755"
+expect z "the file everybody could write is root's, and only root may write it" "$(owner_of "$OPENF")" "root 644"
+expect z "the link is still a link" "$(sudo -n test -L "$OPENL" && echo link || echo none)" link
+expect z "the file the link names is untouched" "$(rights_of "$AWAY")" "$away0"
+log_has z z-all "$SITE/.next/cache: $nlinks link(s) inside were left as they are" "the result names the link in that folder"
+if [ "$ACLS" = yes ]; then
+  expect z "the access lists on that folder are gone" "$(acl_of "$OPEN")" "- -"
+  log_lacks z z-all "setfacl is not installed" "the result has no note about setfacl"
+fi
 expect z "the settings file is for root only again" "$(rights_of "$ENVF")" "root root 600"
 expect z "the app's code is unchanged" "$(code_sum)" "$code0"
 expect z "the account is still there" "$(getent passwd "$ACCT" >/dev/null && echo there || echo none)" there

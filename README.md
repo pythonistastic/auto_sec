@@ -1932,8 +1932,12 @@ whole server. The cage gives the app three things instead:
   It may start `node`. It may write the folders you name. It may read
   what its account may read. Nothing else.
 
-A hole in the app can then no longer start a shell, start a program it
-brought along, write a cron job or a key, or change the app's own code.
+In `mode: refuse` a hole in the app can no longer start a shell, start
+a program it brought along, write a cron job or a key, or change the
+app's own code. In the try-out (`mode: report`) the list only
+reports: a shell or a program it brought along still starts. The
+account and systemd's limits count in both modes (the app does not run
+as root).
 
 It is made for a Node.js app that one command starts, like Next.js with
 `next start`. It is tested with Next.js 16 on Node 22, on Ubuntu 22.04
@@ -1959,10 +1963,10 @@ cage_sites:
 | `dir` | The app's folder, as it is built. Not in a home folder and not in `/tmp` |
 | `node` | The node program: the real file, not a link (`readlink -f "$(command -v node)"`) |
 | `start` | What node starts: a path inside `dir`, then its arguments |
-| `writable` | The folders inside `dir` that the app writes while it runs |
+| `writable` | The folders inside `dir` that the app writes while it runs. Not `.next` or `.next/server` themselves, and no folder that holds the program in `start`: the app could rewrite what it runs |
 | `secrets` | Files inside `dir` that only root can read today and the app needs, like `.env.local` |
 | `mode` | `report` (the try-out) or `refuse`. Default: `report` |
-| `account` | Another account name. Default: `site-<name>` |
+| `account` | Another account name, which starts with `site-` (an account of the app's own, never one that something else uses, like `www-data`). Default: `site-<name>` |
 | `active` | `false`: everything is written, the app is not started. Default: `true` |
 
 `start` has no `npm` and no shell in it. `npm start` runs a shell, and
@@ -1988,10 +1992,13 @@ that sends mail.
 
 ### Switching it on
 
-1. **The app's code must be root's**, and node too:
-   `sudo chown -R root:root /srv/shop`. When the app, or anybody else
-   but root, can change the code or a folder above it, the run stops
-   before it changes anything (R12-2, R12-5).
+1. **The app's code should be root's**, and node too:
+   `sudo chown -R root:root /srv/shop`. The run stops before it changes
+   anything when somebody else than root can change node or a folder on
+   the way to it, or the app's folder, a folder above it, or a folder
+   above a writable folder (R12-2, R12-5). Files and folders inside the
+   app's folder that are not root's, or that everybody may write, do not
+   stop the run: the plan's notes count them.
 2. Set `cage_enabled: true` and `cage_sites` in the server's
    `host_vars`, with `mode: report`.
 3. Read the plan (`-e autosec_plan_only=true`):
@@ -2058,16 +2065,27 @@ next restart.
 
 ### After a new build
 
-Build as root, as before. Then restart the app:
+Before a build, remove the app's writable folders. Then build as root,
+as before. Then restart the app. For the example above:
 
 ```bash
+sudo rm -rf /srv/shop/.next/cache /srv/shop/.next/server/route-cache
+# now build as root, as before (for Next.js: next build)
 sudo systemctl restart auto-sec-cage-shop
 ```
 
-A build removes some of the folders the app writes, and writes files of
-root's into others. Before each start a small helper of root's makes
-those folders again and gives the app's account what is in them. It
-never follows a link.
+Why: the folders in `writable` belong to the app's account. Somebody
+who got into the app could have put links or a prepared build cache
+there. A build as root would follow those links and trust that cache.
+The build is slower without its cache.
+
+A writable folder with data that must stay (uploads) cannot be removed
+like that. It should not be one the build uses: keep it outside
+`.next`.
+
+Before each start a small helper of root's makes the writable folders
+again and gives the app's account what is in them. It never follows a
+link.
 
 ### What it puts on the server
 
@@ -2116,8 +2134,8 @@ log. `sudo auto-sec-breakin cage` lists what each app's cage reported.
 
 1. **Code that runs inside the app can still do what the app does**:
    read its secrets, use its database, send mail, call out to the
-   internet. The cage stops the step after that: a shell, a new
-   program, a way to stay on the server.
+   internet. In `mode: refuse` the cage stops the step after that: a
+   shell, a new program, a way to stay on the server.
 2. **The app may read what its account may read.** The list does not
    hide files that everybody may read.
 3. **Outgoing connections are not limited.**
@@ -2131,6 +2149,20 @@ log. `sudo auto-sec-breakin cage` lists what each app's cage reported.
 6. **AppArmor must be on** (it is on Ubuntu), and systemd must be 249 or
    newer (Ubuntu 22.04 and later). Otherwise the run stops before it
    changes anything (R12-1).
+7. **A cage message is a signal, not proof.** The watcher counts a
+   report for an app by the name of its list alone. Any account on the
+   server can start a program under a loaded list, so it can make
+   reports that read as the app's, and use up the limits below.
+8. **A message holds a sample.** At most 8 lines for each part, 40
+   kinds in one collection, 3 early messages an hour, 100 kinds kept for
+   each app. A flood of made-up reports can push a real one out of a
+   message and out of what `auto-sec-breakin cage` keeps. The audit log
+   (or `journalctl -k`) is the full record.
+9. **Some reports are lost without a word.** The watcher notices only
+   what is lost at its own socket. What the kernel drops before that
+   (its queue is full, a rate limit) is not told. To get these reports
+   the watcher may read every audit record of the server; it takes only
+   the two kinds about a cage.
 
 ### Going back
 
@@ -2145,6 +2177,12 @@ sudo rm /etc/systemd/system/multi-user.target.wants/auto-sec-cage-shop.service
 The old start works as before: root can still read and write everything.
 Then set `cage_enabled: false` (or `active: false` for that app), or the
 next run starts the cage's unit again.
+
+If somebody may have been in the app, take another order: stop the
+cage's unit, run the removal below, and remove the app's writable
+folders (as in "After a new build"). Only then start the app the old
+way. As root it would follow links and read files that were put into
+those folders.
 
 **Then one run takes the rest out.** Keep the app in `cage_sites`
 (auto_sec needs its folders), set `cage_enabled: false`, and run once
@@ -2164,8 +2202,8 @@ lists everything that goes:
 
 ```
 12 cage:      reload: AppArmor: the list auto-sec-cage-shop is taken out of the kernel
-              write: /srv/shop/.next/cache and what is in it: given back to root (what site-shop owns in there; no link is followed)
-              write: /srv/shop/.next/server/route-cache and what is in it: given back to root (what site-shop owns in there; no link is followed)
+              write: /srv/shop/.next/cache and what is in it: given back to root (what site-shop owns in there; no link is followed), and nobody but root may write in there (no access lists)
+              write: /srv/shop/.next/server/route-cache and what is in it: given back to root (what site-shop owns in there; no link is followed), and nobody but root may write in there (no access lists)
               write: /srv/shop/.env.local: only root may read it again (group root, mode 0600)
               remove: /etc/systemd/system/multi-user.target.wants/auto-sec-cage-shop.service: the web app shop no longer starts at boot
               remove: /etc/systemd/system/auto-sec-cage-shop.service: the unit of the web app shop
@@ -2184,11 +2222,13 @@ What stays:
 
 - **The account** (`site-shop`). Role 12 never deletes an account. The
   plan's notes say so; `sudo userdel site-shop` removes it.
-- **The app's files.** The folders the app wrote are root's again, and
-  its settings files are for root only (mode 0600). If the app ran as
-  another account than root before, give its folders and its settings
-  files back to that account yourself
-  (`sudo chown -R <account>: <folder>`).
+- **The app's files.** The folders the app wrote are root's again,
+  nobody but root may write in them, and their access lists (ACLs) are
+  cleared (a note says so when `setfacl` is not installed). Links in
+  them stay as they are: a note counts them. Its settings files are for
+  root only (mode 0600). If the app ran as another account than root
+  before, give its folders and its settings files back to that account
+  yourself (`sudo chown -R <account>: <folder>`).
 - A folder or a file that is not safe to touch (a folder above it that
   others can change, a link, a file with a second name) is left as it
   is. The plan's notes name it, with the command.

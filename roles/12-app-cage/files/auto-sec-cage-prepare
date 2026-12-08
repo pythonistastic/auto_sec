@@ -4,11 +4,13 @@
 # auto-sec-cage-prepare <account> <the app's folder> <folder>...
 #
 # Root runs this right before a caged web app starts (ExecStartPre=+ in its
-# unit). A new build removes some of the folders the app writes while it
-# runs; this makes each of them again and gives it to the app's account.
+# unit). It makes each folder the app writes while it runs, when it is not
+# there, and gives it to the app's account. A build as root should not run
+# over these folders: remove them first, then build (the README, "After a
+# new build"); this makes them again.
 #
-# What root wrote into such a folder meanwhile (a build writes into the
-# app's cache) goes to the app's account as well.
+# What is root's in such a folder (from before the cage, or from root since)
+# goes to the app's account as well.
 #
 # It works only below folders that nobody but root can change, and it never
 # follows a link: otherwise the app could point root at another place. When

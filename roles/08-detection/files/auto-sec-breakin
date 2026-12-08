@@ -204,9 +204,11 @@ More limits, for whoever reads this file to get around it:
     only by the dynamic loader between them: the name of the first can
     then be wrong. Every file of both is still judged.
   - What a cage in try-out mode lets through is told, not stopped. A
-    cage's messages say what the kernel reported; a report the kernel
-    dropped (too many at once) is counted and said, not named. Whoever
-    is root can switch the reports off.
+    cage's messages say what the kernel reported. Only reports lost at
+    this program's own socket (too many at once) are noticed: they are
+    counted and said, not named. What the kernel drops before that (its
+    own queue is full, a rate limit) is lost without a word. Whoever is
+    root can switch the reports off.
 
 Trust: it runs as root and reads the kernel's notifications, /proc and
 the host's files. What it reads there (a command line, a file's name, an

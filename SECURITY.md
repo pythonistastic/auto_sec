@@ -647,6 +647,39 @@ The limits:
   the program's path.
 - A secret that a message showed is in your Telegram chat. Change it.
 
+**The kernel's audit messages (0.10: what a web app's cage reports).** The watcher also
+listens to the kernel's audit messages (a netlink socket, the group "read the log"). It
+only receives: it sets no audit rule and asks the kernel for nothing.
+
+- **What it reads.** Only datagrams the kernel itself sent (sender 0: anybody may send to
+  such a socket). Of those only two record types: AppArmor's records (1400) and the
+  system calls that seccomp refused or wrote down (1326); a record of another type is
+  dropped before its text is read. A record is read strictly against a fixed shape, and
+  whatever does not fit is ignored. From an AppArmor record it takes the verdict
+  (refused, or let through in try-out mode), the list's name, the operation and, by its
+  kind, the file's or program's name, the right's name, or the network family and
+  address. From a seccomp record it takes the list's name, the call's number and the
+  answer code. Values the kernel writes as hex are decoded, then every value is cut to
+  printable ASCII and a fixed length, as for every other notice.
+- **A new right.** Its unit has `CAP_AUDIT_READ` for this. That right lets the watcher
+  read every audit record of the server, also typed keys when `pam_tty_audit` is on. The
+  watcher takes only the two types above, and keeps only what is about a cage.
+- **Whom a record is counted for: by the name of the list alone** (`auto-sec-cage-<name>`,
+  also with a child behind it). Any local account can start a program under a loaded
+  list, so it can make reports that are told as the app's, and it can use up the limits
+  below. A cage message is a signal, not proof of who did it.
+- **The limits of a message.** For each app: at most 8 lines for each verdict (the rest
+  is "... and N more kinds"), 40 kinds in one collection (more are only counted), 3
+  early messages an hour for kinds it has not told in a day, and 100 kinds kept in
+  `cage.json` (the oldest makes room); 20 apps are kept. A flood of made-up reports can
+  push a real line out of a message and out of the kept list. The audit log (with
+  auditd), or `journalctl -k`, is the full record.
+- **Losses.** The watcher notices only what is lost at its own socket (it is too full):
+  the next message says so, with a count. What the kernel drops before that (its own
+  queue is full, a rate limit) is lost without a word. systemd's setting for refused
+  calls (role 12) adds records of every service that has a call filter, not only of the
+  caged apps; the watcher drops them, but they pass the same queues.
+
 **The trust boundary.**
 
 - The watcher runs as root, with five capabilities and no other (fanotify marks, the
@@ -887,8 +920,10 @@ command lines. So before any connection (pre-task 2) each one must match a narro
 pattern: a name of small letters, digits and `-`; full paths of letters, digits, `.`, `_`
 and `-` only (no space, no `%`, `$`, `*`, quote or brace); paths inside the app's folder
 without `.` or `..`; arguments of letters, digits and `@ + = : . _ / -`. The app's folder
-may not be in a home folder, in `/tmp` or in a folder of the system. `root` is never the
-app's account. `node_modules` is never a writable folder. A file with secrets may not lie
+may not be in a home folder, in `/tmp` or in a folder of the system. The app's account
+starts with `site-`: never `root`, and never an account that something else uses
+(`www-data`). `node_modules`, `.next` and `.next/server` are never writable folders, and
+neither is a folder that holds the program node starts. A file with secrets may not lie
 in a writable folder. Two apps may not share a name, an account or a folder. The
 `tests/site/semantics` cases s25 to s36 show each message.
 
@@ -911,8 +946,9 @@ copy in `/run/auto-sec/cage-sim` (tmpfs, root only, removed again) without loadi
 All of it is **only compared, shown, or used to refuse a run.** It is read line by line
 against fixed keys; a name or a path from the server is shown only after a strict
 pattern, and the parser's and the app's own words (R12-6, M12-2) only after a filter to
-letters, digits and a few signs, cut short. **One documented exception**, in a removal
-only: the number of the app's account (digits, above 0) and the name of its group (a
+letters, digits and a few signs, cut short; each line of the app's log in M12-2 is marked
+`app> `, so that it cannot pass for auto_sec's words. **One documented exception**, in a
+removal only: the number of the app's account (digits, above 0) and the name of its group (a
 strict pattern), as the server gave them, go back to the same server as arguments. The
 number tells `find -uid` and `chown --from` which files are the account's; the group
 name is only compared with a secrets file's group before that file goes back to root.
@@ -932,9 +968,11 @@ nothing is written.
   0755) only when it is missing (the plan says so; a folder that is there is left as it
   is); then a `daemon-reload`, which also runs when a unit that systemd has loaded
   changed;
-- once, the folders in `writable` and what is in them go to the app's account
-  (`chown -R -h`, which follows no link); each file in `secrets` stays root's and gets the
-  app's group and mode 0640 (group first, so it is never open to more accounts);
+- the folders in `writable` and what is in them go to the app's account (`chown -R -h`,
+  which follows no link), on every run where the top of such a folder is not the
+  account's: at the first set-up, and after a build made the folder again; each file in
+  `secrets` stays root's and gets the app's group and mode 0640 (group first, so it is
+  never open to more accounts);
 - it starts an app that does not run (not with `active: false`). **It never stops or
   restarts an app that runs,** and never kills one. The one stop: an app it has just started that does not stay up
   for ten seconds is stopped again (M12-2), so that it does not go round.
@@ -989,13 +1027,18 @@ for a caged app names its list). No argument of the call, no file content.
 each step right before it: the list is taken out of the kernel only while it is
 loaded; what the account owns in a writable folder goes to root only below folders that
 only root can change and only in a real folder, with `chown -R -h --from=+<number>`,
-which follows no link; a secrets file goes back to root (mode 0600 first, then group
-root) only while it is a plain file of root's with one name and the account's group,
-below such folders; the boot link goes only while it points at auto_sec's unit file;
-a file goes only while it carries auto_sec's header; AppArmor's stored copies of the
-list go only as plain files, not links. What it did not do it says
-("left"), and M12-3 reads the server again. The account stays. The app is not started
-again.
+which follows no link; only when that worked, its access lists are cleared (`setfacl -R
+-P -b -k`, which follows no link; a note when `setfacl` is not installed), nobody but root
+may write in it any more (`chmod -R go-w`: GNU chmod does not follow the links it meets
+on the way), and the links in it are counted for a note (they stay; the note names the
+folder from `cage_sites` and a number, no text from the server); a secrets file goes
+back to root (mode 0600 first, then group root) only while it is a plain file of root's
+with one name and the account's group, below such folders; the boot link goes only
+while it points at auto_sec's unit file; a file goes only while it carries auto_sec's
+header; AppArmor's stored copies of the list go only as plain files, not links. What it
+did not do it says ("left"), and M12-3 reads the server again; access lists or write
+rights that could not be cleared fail M12-3 as well. The account stays. The app is not
+started again.
 
 **The messages** about what a cage reports or refuses come from the break-in watcher.
 How it reads the kernel's audit messages is in "What break-in alerts read and write"
@@ -1013,6 +1056,10 @@ server in it is a unit name of an earlier cage, after a pattern check.
 - In try-out mode (`mode: report`) the list refuses nothing; it only reports. Only
   systemd's limits count then.
 - The cage does not close the hole in the app. It makes the next step harder.
+- A build as root over folders the app can write is outside the cage's protection: the
+  app could have put links or a prepared build cache there, and root's build would follow
+  the links and trust the cache. The README ("After a new build") says how to build:
+  remove the app's writable folders first. auto_sec does not check it.
 - Root, the kernel, systemd, AppArmor and node themselves are outside of it. A flaw in
   any of them is a flaw of the cage.
 - What the list lets the app read: every file that its account may read by the usual

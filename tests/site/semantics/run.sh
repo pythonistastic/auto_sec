@@ -288,9 +288,10 @@ for PB in "${ANSIBLES[@]}"; do
  {"name": "e11", "dir": "/srv/e11", "node": "/usr/bin/node", "start": ["server.js", "-p 3000"]},
  {"name": "e12", "dir": "/srv/e12", "node": "/usr/bin/node", "start": ["server.js"], "writable": ["../up"]},
  {"name": "e13", "dir": "/srv/e13", "node": "/usr/bin/node", "start": ["server.js"], "writable": ["node_modules/x"]},
- {"name": "e14", "dir": "/srv/e14", "node": "/usr/bin/node", "start": ["server.js"], "writable": [".next", ".next/cache"]},
+ {"name": "e14", "dir": "/srv/e14", "node": "/usr/bin/node", "start": ["server.js"], "writable": [".next/cache", ".next/cache/images"]},
  {"name": "e15", "dir": "/srv/e15", "node": "/usr/bin/node", "start": ["server.js"], "writable": [".next/cache", ".next/cache"]},
- {"name": "e16", "dir": "/srv/e16", "node": "/usr/bin/node", "start": ["server.js"], "writable": ".next/cache"}
+ {"name": "e16", "dir": "/srv/e16", "node": "/usr/bin/node", "start": ["server.js"], "writable": ".next/cache"},
+ {"name": "e17", "account": "www-data", "dir": "/srv/e17", "node": "/usr/bin/node", "start": ["server.js"]}
 ]}
 EOF
   cat >"$W/s33b.json" <<'EOF'
@@ -302,15 +303,18 @@ EOF
  {"name": "e5", "dir": "/srv/e5", "node": "/usr/bin/node", "start": ["server.js"], "secrets": ".env"},
  {"name": "e6", "dir": "/srv/e6", "node": "/usr/bin/node", "start": ["server.js"], "mode": "enforce"},
  {"name": "e7", "dir": "/srv/e7", "node": "/usr/bin/node", "start": ["server.js"], "mode": true},
- {"name": "e8", "dir": "/srv/e8", "node": "/usr/bin/node", "start": ["server.js"], "active": "maybe"}
+ {"name": "e8", "dir": "/srv/e8", "node": "/usr/bin/node", "start": ["server.js"], "active": "maybe"},
+ {"name": "e9", "dir": "/srv/e9", "node": "/usr/bin/node", "start": ["dist/server.js"], "writable": ["dist"]},
+ {"name": "e10", "dir": "/srv/e10", "node": "/usr/bin/node", "start": ["server.js"], "writable": [".next"]},
+ {"name": "e11", "dir": "/srv/e11", "node": "/usr/bin/node", "start": ["server.js"], "writable": [".next/server", ".next/cache"]}
 ]}
 EOF
   L=$W/$tag-s33a.log; rc=$(site "$L" three.yml -l h1 -e "@$W/s33a.json")
   r=0
-  [ "$rc" != 0 ] && ! has "$L" UNREACHABLE && has "$L" "cage_sites has 16 wrong value(s): " || r=1
+  [ "$rc" != 0 ] && ! has "$L" UNREACHABLE && has "$L" "cage_sites has 17 wrong value(s): " || r=1
   for m in "entry 1 (e1): a field of that name is not known (colour)" \
     "entry 2: name is 1 to 20 small letters, digits or -, a letter first" \
-    "entry 3 (e3): account is a plain account name, not root" \
+    "entry 3 (e3): account is a name that starts with site- (an account of the app's own, not one that something else uses)" \
     "entry 4 (e4): dir is the full path of the app, two folders deep at least" \
     "entry 5 (e5): dir cannot be in a home folder, in /tmp or in a folder of the system" \
     "entry 6 (e6): dir cannot be in a home folder, in /tmp or in a folder of the system" \
@@ -321,15 +325,16 @@ EOF
     "entry 11 (e11): an argument in start has a space or a sign that is not allowed" \
     "entry 12 (e12): writable holds paths inside dir, like .next/cache" \
     "entry 13 (e13): node_modules cannot be writable" \
-    "entry 14 (e14): a writable folder is inside another one (.next/cache)" \
+    "entry 14 (e14): a writable folder is inside another one (.next/cache/images)" \
     "entry 15 (e15): a writable folder is named twice" \
-    "entry 16 (e16): writable is a list of folders inside dir (12 at most)"; do
+    "entry 16 (e16): writable is a list of folders inside dir (12 at most)" \
+    "entry 17 (e17): account is a name that starts with site- (an account of the app's own, not one that something else uses)"; do
     has "$L" "$m" || { r=1; echo "      missing in $L: $m"; }
   done
-  ok "$tag s33a: 16 entries, each wrong in one way: every message, in one run, no connection" "$r"
+  ok "$tag s33a: 17 entries, each wrong in one way: every message, in one run, no connection" "$r"
   L=$W/$tag-s33b.log; rc=$(site "$L" three.yml -l h1 -e "@$W/s33b.json")
   r=0
-  [ "$rc" != 0 ] && ! has "$L" UNREACHABLE && has "$L" "cage_sites has 8 wrong value(s): " || r=1
+  [ "$rc" != 0 ] && ! has "$L" UNREACHABLE && has "$L" "cage_sites has 11 wrong value(s): " || r=1
   for m in "entry 1 is not a set of fields" \
     "entry 2 (e2): secrets holds paths of files inside dir, like .env.local" \
     "entry 3 (e3): a file in secrets is inside a writable folder, where the app could swap it (.next/cache/.env)" \
@@ -337,10 +342,13 @@ EOF
     "entry 5 (e5): secrets is a list of files inside dir (12 at most)" \
     "entry 6 (e6): mode is report (try-out: nothing is refused) or refuse" \
     "entry 7 (e7): mode is report (try-out: nothing is refused) or refuse" \
-    "entry 8 (e8): active is true or false"; do
+    "entry 8 (e8): active is true or false" \
+    "entry 9 (e9): writable holds the app's own program (dist): the app could rewrite what it runs" \
+    "entry 10 (e10): .next and .next/server cannot be writable (the built app is in them)" \
+    "entry 11 (e11): .next and .next/server cannot be writable (the built app is in them)"; do
     has "$L" "$m" || { r=1; echo "      missing in $L: $m"; }
   done
-  ok "$tag s33b: 8 more entries (secrets, mode, the YAML value true as a mode, active): every message, no connection" "$r"
+  ok "$tag s33b: 11 more entries (secrets, mode, the YAML value true as a mode, active, writable and the app's own program): every message, no connection" "$r"
   # The pairs: a name twice, two apps with one account, a dir inside another app's dir.
   L=$W/$tag-s34.log
   rc=$(site "$L" three.yml -l h1 -e '{"cage_enabled": true, "cage_sites": [

@@ -537,15 +537,21 @@ cve_watch_hour: 6                # daily, local time, +random <1h
 # auto_sec's own (auto-sec-cage-<name>.service): with an account of its own
 # instead of root, with systemd's limits, and with a short list (an
 # AppArmor profile) of what it may run and write: node, and the folders you
-# name. A hole in the app can then no longer start a shell or another
-# program, or write outside those folders. What it does not stop: code that
-# runs inside the app can still use what the app itself uses (its secrets,
-# its database).
+# name. In mode: refuse a hole in the app can then no longer start a shell
+# or another program, or write outside those folders. In the try-out (mode:
+# report) the list only reports: a shell or another program still starts.
+# The account and systemd's limits count in both modes (the app does not
+# run as root). What it does not stop: code that runs inside the app can
+# still use what the app itself uses (its secrets, its database).
 #
 # Role 12 never builds the app, never changes its code, and never stops or
 # restarts an app that runs. You stop the old start of the app (pm2, your
-# own unit) yourself; two copies cannot share one port. The app's code, node
-# and the folders above them must belong to root.
+# own unit) yourself; two copies cannot share one port. Node, the app's
+# folder and the folders above them must be root's, and only root may
+# change them (the run stops otherwise). The files inside the app's folder
+# should be root's too: the plan's notes count those that are not.
+# Before a new build, remove the app's writable folders (the README,
+# "After a new build").
 cage_enabled: false
 # One entry per web app:
 #   name      a short name: small letters, digits and -
@@ -555,7 +561,9 @@ cage_enabled: false
 #             arguments. No npm and no shell: for Next.js this is
 #             [node_modules/next/dist/bin/next, start, -H, 127.0.0.1, -p, "3000"]
 #   writable  the folders inside dir that the app writes while it runs
-#             (for Next.js: .next/cache and .next/server/route-cache)
+#             (for Next.js: .next/cache and .next/server/route-cache). Not
+#             .next or .next/server themselves, and no folder that holds
+#             the program in start
 #   secrets   files inside dir with the app's secrets that only root can
 #             read today, like [.env.local]. Role 12 lets the app's account
 #             read each (group: the account, mode 0640); the file stays
@@ -564,8 +572,10 @@ cage_enabled: false
 #   mode      report: nothing is refused; what the list would refuse is only
 #             reported (the try-out). refuse: the list refuses, and the
 #             app's folder is read-only for it. Default: report
-#   account   the account the app runs as. Default: site-<name> (role 12
-#             creates it: a system account without login)
+#   account   the account the app runs as; its name starts with site- (an
+#             account of the app's own, never www-data or the like).
+#             Default: site-<name> (role 12 creates it: a system account
+#             without login)
 #   active    false: the files are written, the app is not started.
 #             Default: true
 cage_sites: []

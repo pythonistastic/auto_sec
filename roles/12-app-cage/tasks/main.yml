@@ -142,8 +142,10 @@
     argv: [systemctl, daemon-reload]
   changed_when: true
 
-# Once: what the app wrote as root so far goes to its own account. The
-# folder above is root's (R12-5), so nothing in here can lead chown out.
+# When the top of a writable folder is not the account's (the first set-up,
+# or a build made the folder again): what is in it goes to the app's own
+# account. The folder above is root's (R12-5), so nothing in here can lead
+# chown out.
 - name: "Cage: give each writable folder to the app's account"
   ansible.builtin.command:
     argv: [chown, -R, -h, --, "{{ item.0.account }}:{{ item.0.account }}", "{{ item.1 }}"]
@@ -237,8 +239,8 @@
     fail_msg: >-
       [M12-2] {{ _cage_down | map(attribute='item') | map(attribute='unit') | join(', ') }} on
       {{ inventory_hostname }} did not stay up, and auto_sec stopped it again. Whatever started
-      the app before is untouched. The last lines of its log:
-      {{ _cage_down_lines | map('regex_replace', '[^A-Za-z0-9 ._:/()=,@-]', '?') | map('truncate', 160, true, '...') | join(' | ') }}
+      the app before is untouched. The last lines of its log, in the app's own words (each after app>):
+      {{ _cage_down_shown | join(' | ') }}
       (Is the port still taken by the old start? sudo journalctl -u with the unit's name shows
       more.)
   vars:
@@ -246,6 +248,11 @@
       {{ _cage_up.results | default([]) | rejectattr('skipped', 'defined')
          | rejectattr('stdout', 'match', '^up') | list }}
     _cage_down_lines: "{{ (_cage_down[0].stdout_lines[1:9]) if _cage_down | length > 0 else [] }}"
+    # Each line after the filter, with a fixed mark: it cannot pass for
+    # auto_sec's own words.
+    _cage_down_shown: >-
+      {{ _cage_down_lines | map('regex_replace', '[^A-Za-z0-9 ._:/()=,@-]', '?') | map('truncate', 160, true, '...')
+         | map('regex_replace', '^', 'app> ') | list }}
 
 # The report's line (role 10) tells the state after the run: read again
 # (read-only, also in --check).

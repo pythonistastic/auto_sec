@@ -44,7 +44,10 @@ _cage_modes: [report, refuse]
 # AppArmor profile, so they hold no space and none of the characters that
 # mean something there (% $ * ? [ ] { } , " and so on).
 _cage_name_re: '^[a-z][a-z0-9-]{0,19}$'
-_cage_account_re: '^[a-z][a-z0-9_-]{0,30}$'
+# The account always starts with site-: an account of the app's own, never
+# one that something else uses (www-data, syslog). 32 characters at most;
+# site-<name> always fits.
+_cage_account_re: '^site-[a-z0-9][a-z0-9_-]{0,26}$'
 _cage_dir_re: '^(/[A-Za-z0-9][A-Za-z0-9._-]{0,63}){2,8}$'
 _cage_node_re: '^(/[A-Za-z0-9][A-Za-z0-9._-]{0,63}){2,10}$'
 _cage_rel_re: '^[A-Za-z0-9._][A-Za-z0-9._-]{0,63}(/[A-Za-z0-9._][A-Za-z0-9._-]{0,63}){0,7}$'
@@ -238,11 +241,12 @@ _cage_aa_cache: /var/cache/apparmor
 # Read-only. $1 the account's number (- when there is no account), $2 the
 # list (profile), $3 AppArmor's cache folder, $4 how many folders the app
 # may write; then those folders, then the files with the app's secrets.
-# "cache <n>": AppArmor's stored copies of the list. "rw <ok|bad> <n|->":
-# the folders above a writable folder are only root's (ok), and how many
-# things in it are the account's (counted up to 1000; - when it is not a
-# real folder or there is no account). "rs <ok|bad>": the same for the
-# folders above a file with secrets.
+# "cache <n>": AppArmor's stored copies of the list. "rw <ok|bad> <n|->
+# [<links>]": the folders above a writable folder are only root's (ok), how
+# many things in it are the account's (counted up to 1000; - when it is not
+# a real folder or there is no account), and, with a number, how many links
+# are in it (up to 1000). "rs <ok|bad>": the same for the folders above a
+# file with secrets.
 _cage_rm_read_sh: |
   u=$1; p=$2; c=$3; nw=$4
   shift 4
@@ -277,7 +281,7 @@ _cage_rm_read_sh: |
     if [ "$i" -gt "$nw" ]; then
       echo "rs $ok"
     elif [ "$u" != - ] && [ ! -L "$w" ] && [ -d "$w" ]; then
-      echo "rw $ok $(find "$w" -uid "$u" -printf 'x\n' 2>/dev/null | head -n 1000 | wc -l)"
+      echo "rw $ok $(find "$w" -uid "$u" -printf 'x\n' 2>/dev/null | head -n 1000 | wc -l) $(find "$w" -xdev -type l -printf 'x\n' 2>/dev/null | head -n 1000 | wc -l)"
     else
       echo "rw $ok -"
     fi
@@ -306,7 +310,14 @@ _cage_unit_name_re: '^auto-sec-cage-[a-z][a-z0-9-]{0,19}\.service$'
 #                        a real folder; no link is followed (chown -R -h,
 #                        which walks without following links). The kernel
 #                        also takes the set-user-ID bit off a file whose
-#                        owner changes.
+#                        owner changes. Then, only when that worked: the
+#                        access lists (ACLs) in there are cleared (setfacl
+#                        -R -P, which follows no link; "noacl <folder>"
+#                        when setfacl is not installed), nobody but root
+#                        may write in there (chmod -R go-w: GNU chmod -R
+#                        does not follow the links it meets), and the
+#                        links in there are counted ("links <n> <folder>",
+#                        up to 1000; they stay as they are)
 #   s=<group>=<file>     a file with secrets: a plain file of root's with
 #                        one name and that group, below folders that only
 #                        root can change: mode 0600 first, then group root
@@ -358,7 +369,16 @@ _cage_rm_sh: |
         fi ;;
       w)
         if [ -z "$(walk "${y%/*}")" ] && [ ! -L "$y" ] && [ -d "$y" ]; then
-          if chown -R -h --from="+$x" -- root:root "$y"; then echo "done gave back $y"; else echo "left $y"; fi
+          if chown -R -h --from="+$x" -- root:root "$y"; then
+            echo "done gave back $y"
+            # The access lists first: clearing them after chmod would bring
+            # back the group's old rights.
+            if ! command -v setfacl >/dev/null 2>&1; then echo "noacl $y"
+            elif ! setfacl -R -P -b -k -- "$y"; then echo "left the access lists in $y"; fi
+            chmod -R go-w -- "$y" || echo "left the rights in $y"
+            n=$(find "$y" -xdev -type l -printf 'x\n' 2>/dev/null | head -n 1000 | wc -l)
+            if [ "$n" -gt 0 ] 2>/dev/null; then echo "links $n $y"; fi
+          else echo "left $y"; fi
         else echo "left $y"; fi ;;
       s)
         if [ -z "$(walk "${y%/*}")" ] && [ ! -L "$y" ] && [ -f "$y" ] && [ "$(stat -c '%u %G %h' -- "$y")" = "0 $x 1" ]; then

@@ -86,7 +86,7 @@
       {%- set _ = seen.names.append(s.name | default('') | string) -%}
       {%- set acct = (s.account | default('site-' ~ (s.name | default('')))) | string -%}
       {%- if acct is not match(_cage_account_re) or acct == 'root' -%}
-      {%- set _ = bad.append(label ~ ': account is a plain account name, not root') -%}
+      {%- set _ = bad.append(label ~ ": account is a name that starts with site- (an account of the app's own, not one that something else uses)") -%}
       {%- elif acct in seen.accounts -%}
       {%- set _ = bad.append(label ~ ': two web apps cannot share one account') -%}
       {%- endif -%}
@@ -118,6 +118,7 @@
       {%- if loop.first -%}{%- set _ = bad.append(label ~ ': an argument in start has a space or a sign that is not allowed (letters, digits and @ + = : . _ / - are)') -%}{%- endif -%}
       {%- endfor -%}
       {%- endif -%}
+      {%- set start0 = (start[0] | string) if (start is not string and start is not mapping and start is sequence and start | length > 0) else '' -%}
       {%- set wr = s.writable | default([]) -%}
       {%- if wr is string or wr is mapping or wr is not sequence or wr | length > 12 -%}
       {%- set _ = bad.append(label ~ ': writable is a list of folders inside dir (12 at most)') -%}
@@ -127,6 +128,10 @@
       {%- set _ = bad.append(label ~ ': writable holds paths inside dir, like .next/cache') -%}
       {%- elif w == 'node_modules' or w.startswith('node_modules/') -%}
       {%- set _ = bad.append(label ~ ': node_modules cannot be writable (the app may run what is in it)') -%}
+      {%- elif w in ['.next', '.next/server'] -%}
+      {%- set _ = bad.append(label ~ ': .next and .next/server cannot be writable (the built app is in them): name the folders inside that the app writes, like .next/cache') -%}
+      {%- elif start0 != '' and (start0 == w or start0.startswith(w ~ '/')) -%}
+      {%- set _ = bad.append(label ~ ": writable holds the app's own program (" ~ w ~ '): the app could rewrite what it runs') -%}
       {%- else -%}
       {%- for x in wr | map('string') if x != w and (w ~ '/').startswith(x ~ '/') -%}
       {%- if loop.first -%}{%- set _ = bad.append(label ~ ': a writable folder is inside another one (' ~ w ~ ')') -%}{%- endif -%}

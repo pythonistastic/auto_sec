@@ -18,7 +18,9 @@
 # remove.yml):
 #   a  its list out of the kernel, when it is loaded
 #   b  what the app's account owns in each writable folder goes back to
-#      root (nothing else in there changes owner, no link is followed); each
+#      root (nothing else in there changes owner, no link is followed), its
+#      access lists are cleared and nobody but root may write in there (a
+#      note counts the links in there: they stay); each
 #      file in secrets whose group is the account's: mode 0600, then group
 #      root
 #   c  the boot link (while it points at auto_sec's unit file), the unit
@@ -108,11 +110,11 @@
       {%- set act = ((now.state | default('? ? ?')).split(' ') + ['?', '?'])[1] -%}
       {%- if act in ['active', 'activating', 'reloading', 'deactivating'] -%}
       {%- set _ = out.append('[R12-10] ' ~ who ~ ' still runs in its cage (' ~ c.unit ~ ' is ' ~ act ~ '). Role 12 never stops an app.'
-                             ~ ' Stop it yourself (sudo systemctl stop ' ~ c.unit ~ '), start the app your own way, then run again.') -%}
+                             ~ ' Stop it yourself (sudo systemctl stop ' ~ c.unit ~ '), then run again; start the app your own way when you need it up.') -%}
       {%- elif act not in ['inactive', 'failed'] -%}
       {%- set _ = out.append('[R12-10] ' ~ who ~ ': systemd does not say that ' ~ c.unit ~ ' is stopped'
                              ~ ((' (it is ' ~ act ~ ')') if act is match('^[a-z-]{1,20}$') else '') ~ '. Role 12 never stops an app.'
-                             ~ ' Stop it yourself (sudo systemctl stop ' ~ c.unit ~ '), start the app your own way, then run again.') -%}
+                             ~ ' Stop it yourself (sudo systemctl stop ' ~ c.unit ~ '), then run again; start the app your own way when you need it up.') -%}
       {%- endif -%}
       {%- for f in [['unit', c.unit_file], ['profile', c.profile_file]] -%}
       {%- set v = now[f[0]] | default('absent') -%}
@@ -185,6 +187,9 @@
       {%- set _ = notes.append(w ~ ': a folder above it can be changed by somebody else than root, so auto_sec does not give back what ' ~ c.account ~ ' owns in there. Look at it, then: sudo chown -R root: ' ~ w) -%}
       {%- else -%}
       {%- set _ = give.append({'path': w, 'i': loop.index0}) -%}
+      {%- if (r[2] | default('-')) is match('^[0-9]{1,4}$') and (r[2] | int) > 0 -%}
+      {%- set _ = notes.append(w ~ ': ' ~ ('1000 or more' if (r[2] | int) >= 1000 else r[2]) ~ ' link(s) inside stay as they are. The app could have put them there: look at them before a program of root\'s works in this folder (sudo find ' ~ w ~ ' -type l -ls)') -%}
+      {%- endif -%}
       {%- endif -%}
       {%- endfor -%}
       {%- set fix = [] -%}
@@ -273,7 +278,8 @@
       {%- endif -%}
       {%- for w in s.give -%}
       {%- set _ = out.append({'role': '12', 'part': 'cage', 'do': 'write',
-                              'what': w.path ~ ' and what is in it: given back to root (what ' ~ s.account ~ ' owns in there; no link is followed)', 'note': ''}) -%}
+                              'what': w.path ~ ' and what is in it: given back to root (what ' ~ s.account ~ ' owns in there; no link is followed),'
+                                      ~ ' and nobody but root may write in there (no access lists)', 'note': ''}) -%}
       {%- endfor -%}
       {%- for f in s.secret_fix -%}
       {%- set _ = out.append({'role': '12', 'part': 'cage', 'do': 'write',

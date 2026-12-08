@@ -8,7 +8,9 @@
 #   M12-1  the host must be as the plan saw it
 #   a-d    one script on the host (_cage_rm_sh) proves each thing right
 #          before it changes or deletes it: the list out of the kernel; what
-#          the app's account owns in its writable folders back to root; the
+#          the app's account owns in its writable folders back to root (then
+#          their access lists cleared, and nobody but root may write there;
+#          links stay, and the result counts them); the
 #          files with secrets back to root only; the boot link (only while it
 #          points at auto_sec's unit file), the unit file and the list (only
 #          while their first line is auto_sec's header), AppArmor's stored
@@ -140,8 +142,12 @@
         _cage_said: >-
           {{ (_cage_rm_out.stdout_lines | default([])) | select('match', '^left ') | map('regex_replace', '[^ -~]', '?')
              | map('regex_replace', '[{}]', '?') | map('truncate', 160, true, '...') | list }}
+        # The two "left the ..." lines are the script's own fixed words about
+        # a folder of the plan: a clean-up step that did not work is said,
+        # not passed over.
         _cage_left: >-
           {%- set out = [] -%}
+          {%- set lines = _cage_rm_out.stdout_lines | default([]) -%}
           {%- for s in _cage_plan.sites -%}
           {%- set now = _cage_now[s.name] | default({}) -%}
           {%- set rm = _cage_rm_now[s.name] | default({}) -%}
@@ -149,6 +155,12 @@
           {%- for w in s.give -%}
           {%- if ((rm.rw | default([]))[w.i] | default('? ?')).split(' ')[1] | default('?') != '0' -%}
           {%- set _ = out.append(w.path ~ ' (' ~ s.account ~ ' still owns something in there)') -%}
+          {%- endif -%}
+          {%- if ('left the access lists in ' ~ w.path) in lines -%}
+          {%- set _ = out.append(w.path ~ ' (its access lists were not cleared: sudo setfacl -R -P -b -k ' ~ w.path ~ ')') -%}
+          {%- endif -%}
+          {%- if ('left the rights in ' ~ w.path) in lines -%}
+          {%- set _ = out.append(w.path ~ ' (somebody else than root may still write in there: sudo chmod -R go-w ' ~ w.path ~ ')') -%}
           {%- endif -%}
           {%- endfor -%}
           {%- for f in s.secret_fix -%}
@@ -193,4 +205,26 @@
         msg: >-
           {{ _cage_plan.sites | selectattr('any') | map(attribute='name') | join(', ') }}: out of the cage on
           {{ inventory_hostname }}. auto_sec did not start the app: start it your own way. The account stays
-          (sudo userdel removes it).
+          (sudo userdel removes it).{{ (' Notes: ' ~ (_cage_rm_notes | join(' '))) if _cage_rm_notes | length > 0 else '' }}
+      vars:
+        # What the script said about a folder it gave back, through fixed
+        # patterns: the folder is the one of the plan (cage_sites), the count
+        # is digits; no other text of the host is shown.
+        _cage_rm_notes: >-
+          {%- set lines = _cage_rm_out.stdout_lines | default([]) -%}
+          {%- set out = [] -%}
+          {%- for s in _cage_plan.sites -%}
+          {%- for w in s.give -%}
+          {%- for ln in lines if ln is match('^links [0-9]{1,4} ') and ln.split(' ', 2)[2] == w.path -%}
+          {%- set n = ln.split(' ')[1] -%}
+          {%- set _ = out.append(w.path ~ ': ' ~ ('1000 or more' if (n | int) >= 1000 else n) ~ ' link(s) inside were left as they are.'
+                                 ~ " The app could have put them there: look at them before a program of root's works in this folder"
+                                 ~ ' (sudo find ' ~ w.path ~ ' -type l -ls).') -%}
+          {%- endfor -%}
+          {%- if ('noacl ' ~ w.path) in lines -%}
+          {%- set _ = out.append(w.path ~ ': its access lists (ACLs) were not cleared: setfacl is not installed'
+                                 ~ ' (sudo apt install acl, then sudo setfacl -R -P -b -k ' ~ w.path ~ ').') -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- endfor -%}
+          {{ out }}

@@ -3,7 +3,7 @@
 # reads on top of read.yml. Read-only. plan-remove.yml includes it, and
 # remove.yml right before the change and once more after it. Needs
 # _cage_want and _cage_now (read.yml). Sets:
-#   _cage_rm_now  {<name>: {cache: <n>, rw: ["<ok|bad> <n|->", ...],
+#   _cage_rm_now  {<name>: {cache: <n>, rw: ["<ok|bad> <n|-> [<links>]", ...],
 #                  rs: ["<ok|bad>", ...]}}  (_cage_rm_read_sh)
 #   _cage_units   the lines of _cage_units_sh: the unit files of every caged
 #                 app on the host, "<ours|other> <name>"
