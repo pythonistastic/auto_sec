@@ -10,6 +10,10 @@ changes. auto_sec is a personal research project, not a production service — s
 
 ## [Unreleased]
 
+_Nothing yet._
+
+## [0.10.0] - 2026-12-08
+
 ### Added
 
 - **The cage for a web app (role 12, opt-in: `cage_enabled: true`).**
@@ -1606,7 +1610,8 @@ Backups/restore, fwknop, app/DB/TLS roles, Telegram delivery, `active`
 mode, and non-Ubuntu-22.04 targets are shipped but **not yet validated
 end-to-end**. See [docs/RETROSPECTIVE.md](docs/RETROSPECTIVE.md).
 
-[Unreleased]: https://github.com/pythonistastic/auto_sec/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/pythonistastic/auto_sec/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/pythonistastic/auto_sec/releases/tag/v0.10.0
 [0.9.0]: https://github.com/pythonistastic/auto_sec/releases/tag/v0.9.0
 [0.8.1]: https://github.com/pythonistastic/auto_sec/releases/tag/v0.8.1
 [0.8.0]: https://github.com/pythonistastic/auto_sec/releases/tag/v0.8.0
